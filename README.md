@@ -1,0 +1,133 @@
+<img src="assets/logo-192.png" width="64" height="64" alt="">
+
+# auth.spherein.space
+
+One sign-in for every `*.spherein.space` site: **GitHub + YubiKey** (WebAuthn), or the
+YubiKey alone with its PIN. Each site's own "Sign in with GitHub" keeps working too.
+
+```
+browser ──► Cloudflare ──► cloudflared ──► sphere-auth (127.0.0.1:8700) ──► the site's own port
+                                              │  auth.spherein.space = portal
+                                              └─ signed in? add X-Sphere-Auth (signed, 60 s, per host)
+```
+
+It is written for one person's set of self-hosted apps on one Windows PC behind a
+Cloudflare Tunnel, but nothing in it is specific to that domain: copy
+`sphere.config.example.json` to `sphere.config.json` and fill in your own.
+
+## How it works
+
+- The tunnel sends every site hostname to the gateway; the gateway proxies each to the
+  site's local port (`sphere.config.json`), HTTP and websockets, keeping the `Host` header.
+- **Portal session** (`__Secure-sphere`, cookie on `.spherein.space`, 14 days). The gateway
+  strips it before anything reaches a site, and strips any `X-Sphere-Auth` a visitor sends.
+- **Signed in at the portal** → every proxied request carries `X-Sphere-Auth`
+  (`src/assertion.js`), which the site verifies and treats as signed in. Verifiers to copy
+  into a site: `clients/sphere_auth.py`, `clients/sphere-auth.mjs`.
+  - `v2` (per site, `"assertion": "v2"`): Ed25519. The gateway makes a fresh key pair on
+    every start, keeps the private half in memory only, and writes the public half to
+    `%LOCALAPPDATA%\sphere-auth\signing.pub`, which the verifiers read on every check. A site
+    that leaks its files can't forge anything.
+  - `v1` (the default, for sites not yet updated): HMAC with `shared.key`, which every v1 site
+    holds, so one leaking site can mint for all of them. Move sites to v2, and once none is
+    left on v1 the gateway stops making the key: delete `shared.key`. Test v1 with
+    `node scripts/mint.mjs <host>`.
+- **Not signed in** → the portal's sign-in page, on every site. `enforce` sites send any
+  page visit there (API calls get a 401). The `login` paths a site lists (its own `/login`,
+  `/auth/github`, ...) are sent there too, so even an `sso` site signs in at the portal.
+  With a portal session those paths pass through, so a site that doesn't trust the header
+  yet can still finish its own sign-in.
+
+Per-site settings:
+
+| Key | |
+| --- | --- |
+| `mode` | `enforce` (no portal session, no site, except the `open` paths; the home-screen manifest, `/favicon.ico` and `/robots.txt` are always open), `sso` (open to anyone; signed-in visitors get the header), `public` (no header, no wall) |
+| `open` | exact paths that skip the wall (icons, a manifest) |
+| `openFile` | a JSON file `{"open": [...]}` outside the repo for secret open paths (a tunnel client's websocket path); `%VARS%` expand, re-read when it changes |
+| `login` | the site's own sign-in paths, sent to the portal while signed out |
+| `guests` | `true` to allow guest links (off by default: never on an admin panel) |
+| `assertion` | `v1` (default) or `v2` |
+| `hidden` | left off the portal's app list |
+
+## Signing in
+
+1. **Security key**: discoverable credential, PIN required. One touch.
+2. **GitHub, then the security key**. GitHub on its own only works until the first key is
+   registered; after that it is never enough on its own.
+3. **Another device**, for a TV or phone that can't use the key: "Sign in with another
+   device" shows a code (valid 10 min). On a browser signed in with a key, open
+   `auth.spherein.space/link` (or "Sign in a device" in the portal), enter it and approve.
+   Only the browser that asked for the code can pick up the session. A session made this
+   way lasts `deviceSessionDays` (default 7) and can't approve other devices, add, rename
+   or remove keys, or sign other browsers out. Type the code yourself: `/link` never takes
+   it from the address, so nobody can send you a ready-to-approve link.
+
+Adding or removing keys needs a session that used a key. The last key can't be removed
+(that would quietly let GitHub alone sign in again): add the replacement first. Register at
+least two keys (a spare YubiKey, or a phone passkey) so losing one doesn't lock you out.
+
+**Enrolment without GitHub:** `npm run enroll` on the PC prints a one-time link (15 min)
+that signs you in for an hour, just long enough to register a key. It is also the way back
+in if every key is lost.
+
+## Guest links
+
+To let someone use one app (one with `"guests": true`) without an account: right-click it in the portal (or
+**Guest links → New link**), pick how long it works (1 hour to 30 days) and copy the link,
+`https://<site>/.sphere/pass/<token>`. Opening it leaves a host-only `__Host-sphere-pass`
+cookie on that site, so it lets them into that site and nothing else: no portal, no other
+app. **Turn off** in the portal stops it on their next request. The link works on any number
+of devices until then, and is shown only once (only its hash is stored).
+
+Sites only trust your GitHub id, so the assertion carries your id as `sub`, with
+`login: "guest"` and `amr: ["guest"]`. The verifiers in `clients/` turn guests away unless the
+site asks for them (`identity(token, host, { guests: true })` / `guests=True`), and a site
+that does must keep them out of settings and anything else only you should do. Making or
+turning off links needs a key-made session, like approving devices.
+
+## What the gateway enforces on the way through
+
+- Requests must use a plain `/path` target; for `enforce` sites without a session, `open`
+  paths match only exactly (no dot segments, encoded `.`/`/`/`\`, or `//`).
+- Visitor-sent `Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `X-Sphere-*` and any header with
+  `_` in its name are dropped; the gateway sets `X-Forwarded-Host`/`-Proto`/`-For` itself.
+- A site's `Set-Cookie` for the portal's cookies is dropped, and every site answer gets
+  HSTS if it has none.
+- Answers behind the wall (and anything an `sso` site sends a signed-in visitor) get
+  `CDN-Cache-Control: no-store` and lose `public`, so Cloudflare can't hand them to the next
+  visitor. Open paths and `public` sites keep the site's own caching.
+- A POST/PUT/DELETE or websocket whose `Origin` is not the site itself (a sibling subdomain
+  included) goes through without your identity, so an `enforce` site answers 401. Every site
+  shares the portal cookie, so this keeps one site's script-injection bug from acting as you
+  on the others. Requests with no `Origin` (scripts, tunnel and TV clients) are unaffected.
+- If several cookies carry the session's name (another subdomain can plant one for a
+  narrower path), each is tried, so a planted one can't sign you out.
+- Sign-in starts are rate limited per address, IPv6 per /64 (30 per 10 min; device codes 10
+  per 10 min, 3 waiting at once), and a site that hasn't started answering in 95 s gets a 504.
+
+## Running it
+
+| | |
+| --- | --- |
+| Service | scheduled task **SphereAuth** (`scripts/install-task.ps1`, hidden via `scripts/sphere-auth-hidden.vbs`) |
+| Config | `sphere.config.json` (not in git; start from `sphere.config.example.json`, or point `SPHERE_AUTH_CONFIG` elsewhere) |
+| Data | `%LOCALAPPDATA%\sphere-auth\` (`SPHERE_AUTH_DATA` overrides): `github.json`, `shared.key`, `signing.pub`, `state.json`, `gateway.log`, `ingress-backup.json` |
+| GitHub app | OAuth app with callback `https://<authHost>/auth/github/callback`; save `{"client_id","client_secret"}` as `github.json` |
+| Allowed accounts | `allowedGithubIds` in `sphere.config.json` (numeric ids, not logins) |
+
+```
+npm run tunnel:status     # what each hostname points at, and what it answers
+npm run tunnel:cutover    # back up the ingress, route the sites through the gateway (auto-rollback if anything gets worse)
+npm run tunnel:rollback   # put the tunnel back exactly as it was
+npm test
+```
+
+Cloudflare credentials come from `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`,
+`CLOUDFLARE_ZONE_ID` and `CLOUDFLARE_TUNNEL_ID`, or from a JSON file named by
+`CLOUDFLARE_CONFIG` (`cloudflare_key_file`, `cloudflare_account_id`, `cloudflare_zone_id`,
+`cloudflare_tunnel_id`).
+
+To add a site: add it to `sphere.config.json`, publish it on the tunnel, run
+`npm run tunnel:cutover`, restart the gateway, then (optionally) have the site trust
+`X-Sphere-Auth` using one of the verifiers in `clients/`.
