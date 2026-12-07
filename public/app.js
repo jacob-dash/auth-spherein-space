@@ -1,0 +1,415 @@
+(() => {
+  const { startAuthentication, startRegistration, browserSupportsWebAuthn } = SimpleWebAuthnBrowser;
+  const $ = (id) => document.getElementById(id);
+  const rd = new URLSearchParams(location.search).get('rd') || '';
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const post = (url, body) => fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) })
+    .then(async (r) => ({ ok: r.ok, status: r.status, data: await r.json().catch(() => ({})) }));
+
+  const I = {
+    key: '<svg viewBox="0 0 24 24"><path d="M2.6 17.4A2 2 0 0 0 2 18.8V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.2a2 2 0 0 0 1.4-.6l.8-.8a6.5 6.5 0 1 0-4-4Z"/><circle cx="16.5" cy="7.5" r="1.2" class="dotfill"/></svg>',
+    check: '<svg viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>',
+    laptop: '<svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="11" rx="1.5"/><path d="M2 19h20"/></svg>',
+    phone: '<svg viewBox="0 0 24 24"><rect x="7" y="2.5" width="10" height="19" rx="2.2"/><path d="M11 18.5h2"/></svg>',
+    pencil: '<svg viewBox="0 0 24 24"><path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16v4Z"/><path d="m13.5 6.5 4 4"/></svg>',
+    trash: '<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>',
+    chev: '<svg class="chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>',
+    plus: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
+    link: '<svg viewBox="0 0 24 24"><path d="M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1 1"/><path d="M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1"/></svg>',
+  };
+
+  // ---------- small UI pieces ----------
+  // TV mode (public/tv.js): put the remote's focus somewhere sensible after the view changes.
+  const tvFocus = () => { if (window.TV && TV.on) setTimeout(() => TV.focusFirst(), 50); };
+  let toastTimer;
+  function toast(text, bad) {
+    const t = $('toast');
+    // An open modal dialog covers the page (and its backdrop blurs it): show the toast inside it.
+    const host = document.querySelector('dialog[open]') || document.body;
+    if (t.parentElement !== host) host.appendChild(t);
+    t.textContent = text; t.className = 'toast' + (bad ? ' bad' : ''); t.hidden = false;
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.hidden = true; }, 3200);
+  }
+  function busy(btn, on, label) {
+    if (!btn) return;
+    const span = btn.querySelector('span');
+    if (on) { btn.dataset.label = span?.textContent || ''; if (span && label) span.textContent = label; }
+    else if (span && btn.dataset.label) span.textContent = btn.dataset.label;
+    btn.classList.toggle('busy', on); btn.disabled = on;
+  }
+  function ago(t) {
+    if (!t) return 'never';
+    const s = (Date.now() - t) / 1000;
+    if (s < 60) return 'just now';
+    if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+    if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+    if (s < 172800) return 'yesterday';
+    return new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: s > 300 * 86400 ? 'numeric' : undefined });
+  }
+  const method = (amr = []) => amr.includes('enroll') ? 'Enrolment link'
+    : amr.includes('device') ? 'Approved from another device'
+    : amr.includes('github') && amr.includes('hwk') ? 'GitHub + security key'
+      : amr.includes('hwk') ? 'Security key' : 'GitHub only';
+  const keyError = (e) => e?.name === 'NotAllowedError' ? 'Cancelled, or the key took too long. Try again.'
+    : e?.name === 'InvalidStateError' ? 'That key is already registered.'
+      : e?.name === 'SecurityError' ? 'This page can only use security keys over https://auth.spherein.space.'
+        // TV browsers claim WebAuthn but answer "Not implemented" / NotSupportedError.
+        : e?.name === 'NotSupportedError' || /not (implemented|supported)/i.test(e?.message || '')
+          ? 'This browser can’t use security keys. Choose “Sign in with another device” instead.'
+          : (e?.message || 'Something went wrong.');
+  const getJson = (url) => fetch(url, { credentials: 'same-origin', cache: 'no-store' })
+    .then(async (r) => ({ ok: r.ok, status: r.status, data: await r.json().catch(() => ({})) }));
+
+  // ---------- dialog ----------
+  // ask({ title, text, ok, danger, input, run }) -> resolves true when confirmed (and run() succeeded)
+  function ask({ title, text, ok = 'OK', danger = false, input = null, run = null }) {
+    const d = $('dialog'), okb = $('dialog-ok'), cancel = $('dialog-cancel'), field = $('dialog-field'), inp = $('dialog-input');
+    $('dialog-title').textContent = title;
+    $('dialog-text').textContent = text || ''; $('dialog-text').hidden = !text;
+    $('dialog-msg').hidden = true; $('dialog-touch').hidden = true;
+    field.hidden = input === null; if (input !== null) inp.value = input;
+    okb.innerHTML = `<span>${esc(ok)}</span>`; okb.className = 'btn ' + (danger ? 'danger' : 'primary'); okb.disabled = false; cancel.disabled = false;
+    d.showModal();
+    if (input !== null) setTimeout(() => { inp.focus(); inp.select(); }, 30);
+    return new Promise((resolve) => {
+      const finish = (v) => { $('dialog-form').onsubmit = null; d.onclose = null; if (d.open) d.close(); resolve(v); };
+      d.onclose = () => finish(false);
+      cancel.onclick = (e) => { e.preventDefault(); finish(false); };
+      $('dialog-form').onsubmit = async (e) => {
+        e.preventDefault();
+        if (!run) return finish(input === null ? true : inp.value.trim());
+        cancel.disabled = true; busy(okb, true);
+        const err = await run(input === null ? null : inp.value.trim()).catch((x) => keyError(x));
+        busy(okb, false); cancel.disabled = false;
+        if (err) { $('dialog-msg').textContent = err; $('dialog-msg').hidden = false; $('dialog-touch').hidden = true; return; }
+        finish(true);
+      };
+    });
+  }
+
+  // ---------- sign-in page ----------
+  async function keyLogin() {
+    const btn = $('key-login'), msg = $('msg');
+    msg.hidden = true;
+    busy(btn, true, 'Touch your key…');
+    try {
+      const opts = await post('/webauthn/login/options', { rd });
+      if (!opts.ok) throw new Error(opts.data.error || 'Could not start signing in.');
+      const resp = await startAuthentication({ optionsJSON: opts.data });
+      const v = await post('/webauthn/login/verify', resp);
+      if (!v.ok) throw new Error(v.data.error || 'That did not work.');
+      busy(btn, true, 'Signed in');
+      location.href = v.data.next || '/';
+    } catch (e) {
+      busy(btn, false);
+      msg.textContent = keyError(e); msg.hidden = false;
+    }
+  }
+
+  // ---------- sign in with another device ----------
+  // Ask for a code, show it, and check every few seconds until a signed-in browser approves it.
+  let deviceTimer = null, deviceRun = 0;
+  function stopDevice() { clearTimeout(deviceTimer); deviceTimer = null; deviceRun++; }
+  async function deviceLogin() {
+    const run = ++deviceRun;
+    $('msg').hidden = true;
+    $('choices-wrap').hidden = true; $('device').hidden = false; tvFocus();
+    $('device-code').textContent = '····-····';
+    $('device-status').textContent = 'Getting a code…';
+    const where = rd;   // empty after GitHub: the server takes it from the sign-in flow
+    const r = await getJson('/device/start' + (where ? '?rd=' + encodeURIComponent(where) : '')).catch(() => null);
+    if (run !== deviceRun) return;
+    if (!r?.ok) { $('device-status').textContent = r?.data?.error || 'Could not get a code. Check the connection and try again.'; return; }
+    $('device-code').textContent = r.data.code;
+    $('device-status').textContent = 'Waiting for approval…';
+    const until = Date.now() + r.data.expiresIn * 1000;
+    const tick = async () => {
+      if (run !== deviceRun) return;
+      if (Date.now() > until) return expired();
+      const p = await getJson('/device/poll').catch(() => null);
+      if (run !== deviceRun) return;
+      if (p?.ok && p.data.ok) { $('device-status').textContent = 'Approved. Signing in…'; location.href = p.data.next || '/'; return; }
+      if (p?.status === 410) return expired();
+      deviceTimer = setTimeout(tick, 3000);
+    };
+    const expired = () => {
+      $('device-code').textContent = '····-····';
+      $('device-status').textContent = 'That code expired. Getting a new one…';
+      deviceTimer = setTimeout(deviceLogin, 1500);
+    };
+    deviceTimer = setTimeout(tick, 3000);
+  }
+
+  function loginPage() {
+    const btn = $('key-login');
+    const gh = $('github-login');
+    if (gh && rd) gh.href = '/auth/github?rd=' + encodeURIComponent(rd);
+    $('device-login')?.addEventListener('click', deviceLogin);
+    $('device-back')?.addEventListener('click', () => { stopDevice(); $('device').hidden = true; $('choices-wrap').hidden = false; tvFocus(); });
+    // the remote's Back key leaves the code view rather than the page
+    window.addEventListener('tv-back', (e) => { if (!$('device').hidden) { e.preventDefault(); $('device-back').click(); } });
+    if (!browserSupportsWebAuthn()) {
+      if (btn) btn.disabled = true;
+      $('msg').textContent = 'This browser can’t use security keys. Sign in with another device instead.';
+      $('msg').hidden = false;
+      return;
+    }
+    btn?.addEventListener('click', keyLogin);
+    if (btn?.dataset.second && !(window.TV && TV.on)) setTimeout(keyLogin, 250);
+  }
+
+  // ---------- approving a device (/link) ----------
+  function linkPage() {
+    const form = $('link-form'), input = $('link-code'), msg = $('msg');
+    if (!form || form.hidden) return;
+    let code = '';
+    const fail = (text) => { msg.textContent = text; msg.hidden = false; };
+    const tidy = (v) => { const c = v.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8); return c.length > 4 ? c.slice(0, 4) + '-' + c.slice(4) : c; };
+    input.addEventListener('input', () => { input.value = tidy(input.value); });
+    // No ?code= pre-fill: the code must be read off a screen in front of you, never arrive in a link.
+    input.focus();
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      msg.hidden = true;
+      const b = $('link-check'); busy(b, true);
+      const r = await post('/api/device/check', { code: input.value });
+      busy(b, false);
+      if (!r.ok) return fail(r.data.error || 'That code did not work.');
+      code = r.data.code;
+      $('link-device').textContent = r.data.device + ' · ' + r.data.code;
+      $('link-where').textContent = [r.data.ip, r.data.country, r.data.site && 'for ' + r.data.site].filter(Boolean).join(' · ');
+      form.hidden = true; $('link-confirm').hidden = false;
+    };
+    $('link-cancel').onclick = () => { $('link-confirm').hidden = true; form.hidden = false; input.value = ''; input.focus(); };
+    $('link-approve').onclick = async () => {
+      const b = $('link-approve'); busy(b, true);
+      const r = await post('/api/device/approve', { code });
+      busy(b, false);
+      if (!r.ok) { $('link-confirm').hidden = true; form.hidden = false; return fail(r.data.error || 'Could not approve it.'); }
+      $('link-confirm').hidden = true; $('link-done').hidden = false;
+    };
+  }
+
+  // ---------- portal ----------
+  let me = null, loaded = false;
+
+  function addKey(suggest) {
+    if (!browserSupportsWebAuthn()) return toast('This browser can’t use security keys.', true);
+    return ask({
+      title: 'Add a security key', ok: 'Continue', input: suggest || (me.keys.length ? 'Backup key' : 'YubiKey'),
+      text: 'Name it so you can tell your keys apart, e.g. “YubiKey 5C” or “Phone”.',
+      run: async (name) => {
+        const opts = await post('/webauthn/register/options');
+        if (!opts.ok) return opts.data.error || 'Could not start.';
+        $('dialog-text').textContent = 'Insert your key and touch it when it blinks. You may be asked to set or enter its PIN.';
+        $('dialog-text').hidden = false; $('dialog-touch').hidden = false; $('dialog-field').hidden = true;
+        const response = await startRegistration({ optionsJSON: opts.data });
+        const v = await post('/webauthn/register/verify', { response, name });
+        $('dialog-field').hidden = false;
+        return v.ok ? null : (v.data.error || 'The key could not be registered.');
+      },
+    }).then((ok) => { if (ok) { toast('Security key added'); load(); } });
+  }
+
+  function renderSetup() {
+    const n = me.keys.length;
+    let snoozed = false;
+    try { snoozed = localStorage.getItem('sphere.backup-later') === '1'; } catch { /* storage unavailable */ }
+    const show = n === 0 || (n === 1 && !snoozed);
+    $('setup').hidden = !show;
+    if (!show) return;
+    const done = 1 + Math.min(n, 2);
+    $('setup-bar').style.width = `${(done / 3) * 100}%`;
+    $('setup-count').textContent = `${done} of 3`;
+    $('setup-sub').textContent = n === 0
+      ? 'Right now GitHub alone signs you in. Register your YubiKey to require it.'
+      : 'Your YubiKey is set. A second key keeps you from being locked out if you lose it.';
+    const steps = [
+      { done: true, title: 'Signed in', text: method(me.amr) },
+      { done: n >= 1, now: n === 0, title: 'Register your YubiKey', text: 'Afterwards GitHub sign-in asks for the key too.', action: n === 0 ? 'Add YubiKey' : null },
+      { done: n >= 2, now: n === 1, title: 'Add a backup key', text: 'A second YubiKey or your phone’s passkey.', action: n === 1 ? 'Add backup' : null, later: n === 1 },
+    ];
+    $('steps').innerHTML = steps.map((s, i) => `<li class="${s.done ? 'done' : s.now ? 'now' : ''}">
+      <span class="step-dot">${s.done ? I.check : i + 1}</span>
+      <span class="step-body"><b>${esc(s.title)}</b><span>${esc(s.text)}</span></span>
+      ${s.later ? '<button class="btn sm ghost" data-later>Later</button>' : ''}
+      ${s.action ? `<button class="btn sm primary" data-add>${I.key}<span>${esc(s.action)}</span></button>` : ''}</li>`).join('');
+    $('steps').querySelector('[data-add]')?.addEventListener('click', () => addKey());
+    $('steps').querySelector('[data-later]')?.addEventListener('click', () => {
+      try { localStorage.setItem('sphere.backup-later', '1'); } catch { /* fine */ }
+      renderSetup();
+    });
+  }
+
+  function renderSites() {
+    const up = me.sites.filter((s) => s.up).length;
+    $('apps-sub').textContent = `${up} of ${me.sites.length} online`;
+    $('sites').innerHTML = me.sites.map((s, i) => `<a class="app" href="${esc(s.url)}" data-host="${esc(s.host)}"${i === 0 ? ' data-tv-autofocus' : ''}>
+      <span class="app-icon">${s.icon ? `<img src="${esc(s.icon)}" alt="" loading="lazy" data-letter="${esc(s.name[0])}">` : esc(s.name[0])}</span>
+      <span class="app-text">
+        <b>${esc(s.name)}${s.mode === 'public' ? ' <span class="chip">Public</span>' : s.mode === 'sso' ? ' <span class="chip">Open to anyone</span>' : ''}</b>
+        <span>${esc(s.description || '')}</span>
+        <small>${esc(s.host)}</small>
+      </span>
+      <span class="dot${s.up ? '' : ' down'}" title="${s.up ? 'Online' : 'Not answering'}"></span>${I.chev}</a>`).join('');
+    // A site whose icon won't load gets its initial instead.
+    $('sites').querySelectorAll('img[data-letter]').forEach((img) => {
+      img.onerror = () => { img.parentElement.textContent = img.dataset.letter; };
+    });
+    // Right-click (or long-press, where the browser turns that into a context menu) an app
+    // to give someone a link to just that app.
+    $('sites').querySelectorAll('.app[data-host]').forEach((a) => {
+      const site = me.sites.find((x) => x.host === a.dataset.host);
+      if (!me.manage || !site?.share) return;
+      a.title = 'Right-click to make a guest link';
+      a.addEventListener('contextmenu', (e) => { e.preventDefault(); passDialog(site.host); });
+    });
+  }
+
+  // ---------- guest links ----------
+  function left(t) {
+    const s = (t - Date.now()) / 1000;
+    if (s < 3600) return `${Math.max(1, Math.round(s / 60))} min left`;
+    if (s < 86400 * 2) return `${Math.round(s / 3600)} h left`;
+    return `${Math.round(s / 86400)} days left`;
+  }
+
+  function renderPasses() {
+    $('passes-section').hidden = !me.manage;
+    if (!me.manage) return;
+    const ul = $('passes');
+    if (!me.passes.length) {
+      ul.innerHTML = '<li class="empty">Right-click an app, or use New link, to let someone use just that app for a while.</li>';
+      return;
+    }
+    ul.innerHTML = me.passes.map((p) => `<li>
+      <span class="row-icon">${I.link}</span>
+      <span class="row-text"><b>${esc(p.site)}${p.label ? ` <span class="chip">${esc(p.label)}</span>` : ''}</b>
+        <span>${esc(left(p.expiresAt))} · ${p.uses ? `opened ${p.uses}×, active ${esc(ago(p.seenAt))}` : 'not opened yet'}</span></span>
+      <button class="btn sm ghost danger" data-pass="${esc(p.id)}">Turn off</button></li>`).join('');
+    ul.querySelectorAll('[data-pass]').forEach((b) => {
+      b.onclick = async () => {
+        busy(b, true);
+        const r = await post('/api/passes/end', { id: b.dataset.pass });
+        r.ok ? (toast('Link turned off'), load()) : (busy(b, false), toast(r.data.error, true));
+      };
+    });
+  }
+
+  function passDialog(host) {
+    const d = $('pass-dialog'), okb = $('pass-ok'), msg = $('pass-msg');
+    const shareable = me.sites.filter((s) => s.share);
+    $('pass-site').innerHTML = shareable.map((s) => `<option value="${esc(s.host)}">${esc(s.name)}</option>`).join('');
+    if (host) $('pass-site').value = host;
+    $('pass-label').value = '';
+    $('pass-make').hidden = false; $('pass-done').hidden = true; msg.hidden = true;
+    okb.innerHTML = '<span>Create link</span>'; okb.className = 'btn primary'; okb.disabled = false;
+    $('pass-cancel').textContent = 'Cancel';
+    let url = null;
+    d.showModal();
+    setTimeout(() => $('pass-label').focus(), 30);
+    $('pass-cancel').onclick = (e) => { e.preventDefault(); d.close(); };
+    d.onclose = () => { if (url) load(); };
+    $('pass-form').onsubmit = async (e) => {
+      e.preventDefault();
+      if (url) return copy(url);
+      msg.hidden = true; busy(okb, true);
+      const r = await post('/api/passes/create', { host: $('pass-site').value, label: $('pass-label').value, hours: Number($('pass-hours').value) });
+      busy(okb, false);
+      if (!r.ok) { msg.textContent = r.data.error || 'Could not make the link.'; msg.hidden = false; return; }
+      url = r.data.url;
+      $('pass-url').value = url;
+      $('pass-make').hidden = true; $('pass-done').hidden = false;
+      okb.innerHTML = `${I.link}<span>Copy link</span>`; okb.className = 'btn'; $('pass-cancel').textContent = 'Done';
+      copy(url);
+    };
+    $('pass-url').onfocus = () => $('pass-url').select();
+  }
+  async function copy(text) {
+    try { await navigator.clipboard.writeText(text); toast('Link copied'); }
+    catch { $('pass-url').focus(); $('pass-url').select(); toast('Select the link and copy it', true); }
+  }
+
+  function renderKeys() {
+    const ul = $('keys');
+    if (!me.keys.length) {
+      ul.innerHTML = '<li class="empty">No security keys yet. Add your YubiKey to protect every app with it.</li>';
+      return;
+    }
+    const transports = { usb: 'USB', nfc: 'NFC', ble: 'Bluetooth', internal: 'Built-in', hybrid: 'Phone' };
+    ul.innerHTML = me.keys.map((k) => {
+      const via = (k.transports || []).map((t) => transports[t]).filter(Boolean).join(', ');
+      return `<li data-id="${esc(k.id)}">
+        <span class="row-icon accent">${I.key}</span>
+        <span class="row-text"><b>${esc(k.name)}</b>
+          <span>Added ${esc(ago(k.createdAt))} · last used ${esc(ago(k.lastUsedAt))}${via ? ' · ' + esc(via) : ''}</span></span>
+        <span class="row-actions">
+          ${me.manage ? `<button class="btn ghost icon" data-rename title="Rename" aria-label="Rename ${esc(k.name)}">${I.pencil}</button>` : ''}
+          ${me.removeKeys ? `<button class="btn ghost icon danger" data-remove title="Remove" aria-label="Remove ${esc(k.name)}">${I.trash}</button>` : ''}
+        </span></li>`;
+    }).join('');
+    ul.querySelectorAll('li[data-id]').forEach((li) => {
+      const k = me.keys.find((x) => x.id === li.dataset.id);
+      const rename = li.querySelector('[data-rename]'), remove = li.querySelector('[data-remove]');
+      if (rename) rename.onclick = () => ask({
+        title: 'Rename key', ok: 'Save', input: k.name,
+        run: async (name) => { const r = await post('/api/keys/rename', { id: k.id, name }); return r.ok ? null : r.data.error; },
+      }).then((ok) => ok && load());
+      // The last key can't go: that would quietly let GitHub alone sign in again.
+      if (remove) remove.onclick = () => (me.keys.length === 1
+        ? toast('This is your only key. Add another one before removing it.', true)
+        : ask({
+          title: `Remove “${k.name}”?`, ok: 'Remove', danger: true,
+          text: 'It will no longer sign you in. You can add it again later.',
+          run: async () => { const r = await post('/api/keys/delete', { id: k.id }); return r.ok ? null : r.data.error; },
+        }).then((ok) => { if (ok) { toast('Key removed'); load(); } }));
+    });
+  }
+
+  function renderSessions() {
+    $('sessions').innerHTML = me.sessions.map((s) => `<li>
+      <span class="row-icon">${/iOS|Android/.test(s.device) ? I.phone : I.laptop}</span>
+      <span class="row-text"><b>${esc(s.device)}${s.current ? ' <span class="chip accent">This device</span>' : ''}</b>
+        <span>${esc(method(s.amr))} · active ${esc(ago(s.seenAt))}</span></span>
+      ${s.current || !me.manage ? '' : `<button class="btn sm ghost danger" data-key="${esc(s.key)}">Sign out</button>`}</li>`).join('');
+    $('sessions').querySelectorAll('[data-key]').forEach((b) => {
+      b.onclick = async () => {
+        busy(b, true);
+        const r = await post('/api/sessions/end', { key: b.dataset.key });
+        r.ok ? (toast('Signed out that device'), load()) : (busy(b, false), toast(r.data.error, true));
+      };
+    });
+    $('logout-all').hidden = me.sessions.length < 2 || !me.manage;
+  }
+
+  async function load() {
+    const r = await fetch('/api/me');
+    if (r.status === 401) return location.replace('/login');
+    me = await r.json();
+    $('who').textContent = me.login;
+    $('avatar').src = me.avatar;
+    $('me').hidden = false;
+    renderSetup(); renderSites(); renderPasses(); renderKeys(); renderSessions();
+    document.querySelector('main').removeAttribute('aria-busy');
+    if (!loaded) { loaded = true; tvFocus(); }
+  }
+
+  function portalPage() {
+    load().catch(() => toast('Could not load your account. Reload to try again.', true));
+    $('key-add').onclick = () => addKey();
+    $('pass-add').onclick = () => passDialog();
+    $('logout').onclick = () => post('/logout').then(() => location.replace('/login'));
+    $('logout-all').onclick = () => ask({
+      title: 'Sign out everywhere?', ok: 'Sign out all', danger: true,
+      text: 'Every browser signed in to spherein.space, including this one, will need to sign in again.',
+      run: async () => { const r = await post('/logout-all'); return r.ok ? null : r.data.error; },
+    }).then((ok) => ok && location.replace('/login'));
+    // Coming back to the tab: refresh status and "last active".
+    document.addEventListener('visibilitychange', () => { if (!document.hidden && me) load().catch(() => {}); });
+  }
+
+  const page = document.querySelector('main')?.dataset.page;
+  if (page === 'login') loginPage();
+  else if (page === 'link') linkPage();
+  else if (page === 'portal') portalPage();
+})();

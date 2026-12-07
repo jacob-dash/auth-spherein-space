@@ -1,0 +1,24 @@
+{
+  "domain": "example.com",
+  "authHost": "auth.example.com",
+  "port": 8700,
+  "sessionDays": 14,
+  "deviceSessionDays": 7,
+  "allowedGithubIds": [
+    1234567
+  ],
+  "sites": [
+    {"host": "example.com", "name": "Home", "description": "Landing page", "upstream": "http://127.0.0.1:8710", "mode": "public", "icon": "/favicon.png"},
+    {"host": "dash.example.com", "name": "Dashboard", "description": "Private dashboard", "upstream": "http://127.0.0.1:8720", "mode": "enforce", "icon": "/icon.svg",
+      "assertion": "v2",
+      "login": ["/login", "/auth/github"],
+      "open": ["/icon.svg", "/icon-192.png"]},
+    {"host": "media.example.com", "name": "Media", "description": "Library and player", "upstream": "http://127.0.0.1:8730", "mode": "enforce", "icon": "/icon.svg",
+      "guests": true,
+      "login": ["/login"]},
+    {"host": "map.example.com", "name": "Map", "description": "Public map, extras when signed in", "upstream": "http://127.0.0.1:8740", "mode": "sso", "icon": "/favicon.svg"},
+    {"host": "tunnel.example.com", "name": "Tunnel", "description": "Client with a secret path", "upstream": "http://127.0.0.1:8750", "mode": "enforce",
+      "openFile": "%LOCALAPPDATA%\\my-tunnel\\gateway-open.json"},
+    {"host": "status.example.com", "name": "Status", "description": "Health page", "upstream": "http://127.0.0.1:8760", "mode": "public", "hidden": true}
+  ]
+}

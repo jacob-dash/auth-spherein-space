@@ -1,0 +1,28 @@
+{
+  "name": "sphere-auth",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Single sign-on gateway for *.spherein.space: GitHub + YubiKey (WebAuthn) in front of every site on the Cloudflare tunnel.",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test test/*.test.js",
+    "enroll": "node scripts/enroll.mjs",
+    "tunnel:status": "node scripts/tunnel.mjs status",
+    "tunnel:cutover": "node scripts/tunnel.mjs cutover",
+    "tunnel:rollback": "node scripts/tunnel.mjs rollback"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jacob-dash/auth-spherein-space.git"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@simplewebauthn/browser": "^13.3.0",
+    "@simplewebauthn/server": "^13.3.3"
+  }
+}
