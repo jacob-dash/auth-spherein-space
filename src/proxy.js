@@ -38,9 +38,24 @@ function responseHeaders(ur, fix) {
 
 const timedOut = () => Object.assign(new Error('the site took too long to answer'), { code: 'ETIMEDOUT' });
 
+// Methods whose requests carry no body. Many small servers (Python's http.server) never
+// read one on a GET, so on a kept-alive upstream socket the "body" would be parsed as a
+// second request that never passed the sign-in wall: request smuggling.
+const BODILESS = new Set(['GET', 'HEAD', 'OPTIONS']);
+// True when a request must not be proxied: a bodiless method (or any upgrade) that says
+// it has a body anyway. The caller answers 400.
+export function smuggledBody(req, upgrade = false) {
+  if (!upgrade && !BODILESS.has(req.method)) return false;
+  const cl = req.headers['content-length'];
+  return (cl !== undefined && String(cl).trim() !== '0') || req.headers['transfer-encoding'] !== undefined;
+}
+
 export function proxyHttp(req, res, upstream, extra, fix) {
   const { lib, opts } = target(upstream, req);
-  const up = lib.request({ ...opts, headers: outgoingHeaders(req, extra, false) }, (ur) => {
+  const bodiless = BODILESS.has(req.method);
+  const headers = outgoingHeaders(req, extra, false);
+  if (bodiless) delete headers['content-length'];
+  const up = lib.request({ ...opts, headers }, (ur) => {
     up.setTimeout(0);   // answering: from here a slow stream (a download, a long poll) is fine
     res.writeHead(ur.statusCode, ur.statusMessage, responseHeaders(ur, fix));
     ur.pipe(res);
@@ -53,12 +68,15 @@ export function proxyHttp(req, res, upstream, extra, fix) {
     } else res.destroy();
   });
   res.on('close', () => { if (!res.writableFinished) up.destroy(); });   // the visitor went away
-  req.pipe(up);
+  if (bodiless) { req.resume(); up.end(); }   // never pass a body on: see BODILESS
+  else req.pipe(up);
 }
 
 export function proxyUpgrade(req, socket, head, upstream, extra, fix) {
   const { lib, opts } = target(upstream, req);
-  const up = lib.request({ ...opts, headers: outgoingHeaders(req, extra, true) });
+  const headers = outgoingHeaders(req, extra, true);
+  delete headers['content-length'];   // an upgrade has no body (transfer-encoding is hop-by-hop)
+  const up = lib.request({ ...opts, headers });
   up.setTimeout(UPGRADE_WAIT, () => up.destroy(timedOut()));
   up.on('upgrade', (ur, usock, uhead) => {
     up.setTimeout(0);

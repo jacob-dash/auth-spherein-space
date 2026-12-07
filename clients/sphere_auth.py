@@ -4,6 +4,9 @@ r"""Trust the sphere-auth gateway's X-Sphere-Auth header in a Python site.
     who = identity(request.headers.get("x-sphere-auth"), request.headers.get("host"))
     if who and who["sub"] in ALLOWED_GITHUB_IDS: ...treat as signed in...
 
+Better, pin the site's own name instead of trusting the Host header:
+    identity(token, None, expect_host="west.spherein.space")
+
 Guest links: a guest's assertion carries the owner's "sub" with amr ["guest"]. They are
 turned away (None) unless the site asks for them with guests=True, and then the site must
 check "guest" in who["amr"] before anything a guest shouldn't do.
@@ -66,8 +69,17 @@ def _checked(version, body, sig):
     return False
 
 
-def identity(token, host, now=None, guests=False):
-    """The verified payload ({sub, login, host, amr, iat, exp}) or None."""
+def _norm(h):
+    return (h or "").split(":")[0].lower()
+
+
+def identity(token, host, now=None, guests=False, expect_host=None):
+    """The verified payload ({sub, login, host, amr, iat, exp}) or None.
+
+    expect_host: the site's own hostname (or a list of them). When given, the assertion
+    must name one of those and the request's Host header (`host`) is not consulted, so a
+    token minted for another site cannot be replayed here with a matching Host header.
+    """
     if not isinstance(token, str):
         return None
     parts = token.split(".")
@@ -80,8 +92,11 @@ def identity(token, host, now=None, guests=False):
     except (ValueError, TypeError):
         return None
     now = time.time() if now is None else now
-    host = (host or "").split(":")[0].lower()
-    if not isinstance(p, dict) or p.get("host") != host or not p.get("exp", 0) >= now or p.get("iat", 0) > now + 30:
+    if expect_host:
+        allowed = [_norm(h) for h in ([expect_host] if isinstance(expect_host, str) else expect_host)]
+    else:
+        allowed = [_norm(host)]
+    if not isinstance(p, dict) or not p.get("host") or p.get("host") not in allowed or not p.get("exp", 0) >= now or p.get("iat", 0) > now + 30:
         return None
     amr = p.get("amr")
     if not guests and (not isinstance(amr, list) or "guest" in amr):
