@@ -2,6 +2,8 @@
 //   import { identity } from './sphere-auth.mjs';
 //   const who = identity(req.headers['x-sphere-auth'], req.headers.host);
 //   if (who && ADMIN_IDS.includes(who.sub)) { ...signed in... }
+// Better, pin the site's own name instead of trusting the Host header:
+//   identity(req.headers['x-sphere-auth'], null, { expectHost: 'music.spherein.space' })
 //
 // Guest links: a guest's assertion carries the owner's `sub` with amr ["guest"]. They are
 // turned away (null) unless the site asks for them: identity(token, host, { guests: true }),
@@ -42,13 +44,18 @@ function checked(v, body, sig) {
   return false;
 }
 
-export function identity(token, host, { guests = false, now = Date.now() / 1000 } = {}) {
+// expectHost: the site's own hostname (or a list of them). When given, the assertion must
+// name one of those, and the request's Host header (`host`) is not consulted at all, so a
+// token minted for another site can never be replayed here by sending a matching Host.
+// Without it the Host header is trusted, as before.
+export function identity(token, host, { guests = false, now = Date.now() / 1000, expectHost } = {}) {
   if (typeof token !== 'string') return null;
   const [v, body, sig] = token.split('.');
   if (!body || !sig || !checked(v, body, sig)) return null;
   let p; try { p = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')); } catch { return null; }
-  const h = String(host || '').split(':')[0].toLowerCase();
-  if (!p || p.host !== h || !(p.exp >= now) || p.iat > now + 30) return null;
+  const norm = (x) => String(x || '').split(':')[0].toLowerCase();
+  const allowed = expectHost ? [].concat(expectHost).map(norm) : [norm(host)];
+  if (!p || typeof p.host !== 'string' || !p.host || !allowed.includes(p.host) || !(p.exp >= now) || p.iat > now + 30) return null;
   if (!guests && (!Array.isArray(p.amr) || p.amr.includes('guest'))) return null;
   return p;
 }

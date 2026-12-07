@@ -21,9 +21,12 @@ const freePort = () => new Promise((resolve) => {
 });
 
 let gw, gwPort, upstream, dir, output = '';
+const upstreamSeen = [];
 
 before(async () => {
   upstream = http.createServer((req, res) => {
+    upstreamSeen.push(req.url);
+    if (req.url === '/body') { let b = ''; req.on('data', (c) => { b += c; }); req.on('end', () => res.end('got ' + b)); return; }
     if (req.url === '/echo') return res.end(JSON.stringify(req.headers));
     if (req.url.startsWith('/static')) { res.setHeader('cache-control', 'public, max-age=31536000, immutable'); return res.end('asset'); }
     if (req.url === '/cookie') {
@@ -262,6 +265,13 @@ test('the client verifier turns guests away unless asked', async () => {
   const guest = signV2(fake.privateKey, { sub: 1, login: 'guest', host: PANEL, amr: ['guest'] });
   assert.equal(identity(guest, PANEL), null);
   assert.equal(identity(guest, PANEL, { guests: true }).login, 'guest');
+  // A pinned hostname wins over the Host header: a token for another site is refused even
+  // when the request claims that site's Host.
+  const forEnf = signV2(fake.privateKey, { sub: 1, login: 't', host: ENF, amr: ['hwk'] });
+  assert.equal(identity(forEnf, ENF).sub, '1');
+  assert.equal(identity(forEnf, ENF, { expectHost: PANEL }), null);
+  assert.equal(identity(forEnf, null, { expectHost: ENF.toUpperCase() }).sub, '1');
+  assert.equal(identity(forEnf, PANEL, { expectHost: [PANEL, ENF] }).sub, '1');
   delete process.env.SPHERE_AUTH_PUBLIC_KEY_FILE;
 });
 
@@ -270,6 +280,33 @@ test('IPv6 rate limits count the /64', async () => {
   for (let i = 1; i <= 3; i++) assert.equal((await start(`2001:db8:1:2::${i}`)).status, 200);
   assert.equal((await start('2001:db8:1:2:ffff:1:2:3')).status, 429);
   assert.equal((await start('2001:db8:1:3::1')).status, 200);
+});
+
+test('a GET, HEAD or OPTIONS with a body is refused, not smuggled to the site', async () => {
+  // Everything the gateway answers on one connection, as status lines.
+  const rawAll = (text) => new Promise((resolve) => {
+    let b = '';
+    const s = net.connect(gwPort, '127.0.0.1', () => s.write(text));
+    s.on('data', (d) => { b += d; });
+    const done = () => resolve(b.match(/HTTP\/1\.[01] \d{3}/g) || []);
+    s.on('close', done); s.on('error', done);
+    setTimeout(() => { s.destroy(); done(); }, 1500);
+  });
+  const inner = `GET /smuggled HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n`;
+  upstreamSeen.length = 0;
+  for (const method of ['GET', 'HEAD', 'OPTIONS']) {
+    const got = await rawAll(`${method} /pub/icon.png HTTP/1.1\r\nHost: ${ENF}\r\nContent-Length: ${inner.length}\r\n\r\n${inner}`);
+    assert.deepEqual(got, ['HTTP/1.1 400'], `${method}: ${got}`);
+  }
+  const chunked = `${inner.length.toString(16)}\r\n${inner}\r\n0\r\n\r\n`;
+  assert.deepEqual(await rawAll(`GET /x HTTP/1.1\r\nHost: ${SSO}\r\nTransfer-Encoding: chunked\r\n\r\n${chunked}`), ['HTTP/1.1 400']);
+  assert.match(await raw(`GET /ws HTTP/1.1\r\nHost: ${SSO}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nContent-Length: ${inner.length}\r\n\r\n${inner}`), / 400 /);
+  assert.deepEqual(upstreamSeen, [], 'nothing reached the site');
+  // Content-Length: 0 is harmless, and bodies on writes still go through.
+  assert.match(await raw(`GET /pub/icon.png HTTP/1.1\r\nHost: ${ENF}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`), / 200 /);
+  assert.equal((await request(SSO, '/body', { method: 'POST', body: 'hello' })).body, 'got hello');
+  assert.ok(!upstreamSeen.includes('/smuggled'));
+  await alive();
 });
 
 test('a site cannot plant a guest-link cookie', async () => {

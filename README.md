@@ -32,6 +32,11 @@ Cloudflare Tunnel, but nothing in it is specific to that domain: copy
     holds, so one leaking site can mint for all of them. Move sites to v2, and once none is
     left on v1 the gateway stops making the key: delete `shared.key`. Test v1 with
     `node scripts/mint.mjs <host>`.
+  - Each assertion names the host it was made for. By default the verifiers compare that
+    to the request's `Host` header; pin the site's own name instead with
+    `identity(token, null, { expectHost: 'west.spherein.space' })` /
+    `identity(token, None, expect_host="west.spherein.space")` (a list is allowed), so the
+    header is never trusted.
 - **Not signed in** → the portal's sign-in page, on every site. `enforce` sites send any
   page visit there (API calls get a 401). The `login` paths a site lists (its own `/login`,
   `/auth/github`, ...) are sent there too, so even an `sso` site signs in at the portal.
@@ -88,6 +93,10 @@ turning off links needs a key-made session, like approving devices.
 
 ## What the gateway enforces on the way through
 
+- A GET, HEAD or OPTIONS (or websocket upgrade) that says it has a body (`Content-Length`
+  other than 0, or `Transfer-Encoding`) gets a 400 and never reaches the site: servers that
+  don't read GET bodies would take that body for a second, unchecked request. Those methods
+  are always forwarded without a body.
 - Requests must use a plain `/path` target; for `enforce` sites without a session, `open`
   paths match only exactly (no dot segments, encoded `.`/`/`/`\`, or `//`).
 - Visitor-sent `Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `X-Sphere-*` and any header with

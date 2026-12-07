@@ -42,7 +42,7 @@ import {
   verifyAuthenticationResponse, verifyRegistrationResponse,
 } from '@simplewebauthn/server';
 import { HEADER, sign, signV2 } from './assertion.js';
-import { proxyHttp, proxyUpgrade } from './proxy.js';
+import { proxyHttp, proxyUpgrade, smuggledBody } from './proxy.js';
 import { DATA_DIR, State, github, sharedKey, signingKeys } from './store.js';
 import { linkPage, loginPage, passPage, portalPage } from './pages.js';
 
@@ -823,6 +823,8 @@ function siteReturn(host, url) {
 
 function site(req, res, url, host) {
   const sitecfg = SITES.get(host);
+  // A GET/HEAD/OPTIONS with a body is how a second request gets smuggled past the wall.
+  if (smuggledBody(req)) return send(res, 400, 'Bad request', 'text/plain', { connection: 'close' });
   if (url.pathname.startsWith(PASS_PATH) && (req.method === 'GET' || req.method === 'HEAD')) return passRedeem(req, res, host);
   const s = visitorOf(req, sitecfg, host);
   const here = `https://${host}${req.url}`;
@@ -870,6 +872,10 @@ server.on('upgrade', (req, socket, head) => {
   try {
     const sitecfg = SITES.get(host);
     if (!sitecfg || !originForm(req)) return socket.destroy();
+    if (smuggledBody(req, true)) {
+      socket.end('HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\n\r\n');
+      return;
+    }
     const s = visitorOf(req, sitecfg, host, true);
     if (sitecfg.mode === 'enforce' && !s && !isOpen(sitecfg, req)) {
       socket.end('HTTP/1.1 401 Unauthorized\r\nconnection: close\r\n\r\n');
