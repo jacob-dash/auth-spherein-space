@@ -14,7 +14,10 @@
     "tunnel:cutover": "node scripts/tunnel.mjs cutover",
     "tunnel:rollback": "node scripts/tunnel.mjs rollback",
     "tunnel-add": "node scripts/tunnel-add.mjs",
-    "add-site": "node scripts/add-site.mjs"
+    "add-site": "node scripts/add-site.mjs",
+    "clients:check": "node scripts/clients-sync.mjs --check",
+    "clients:sync": "node scripts/clients-sync.mjs --write",
+    "clients:test": "node --test test/clients.test.js && cargo test --manifest-path clients/rust/Cargo.toml"
   },
   "engines": {
     "node": ">=20"

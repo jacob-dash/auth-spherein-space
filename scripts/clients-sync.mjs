@@ -1,0 +1,50 @@
+// Keeps every site's vendored copy of the verifiers in clients/ identical to the canonical file.
+//   node scripts/clients-sync.mjs --check   exit 1 and list the copies that drifted (or are missing)
+//   node scripts/clients-sync.mjs --write   copy each canonical file over its consumers
+// clients/consumers.json lists the copies; their paths are relative to the folder that holds this
+// repo (SPHERE_SITES_ROOT overrides). Each copy is the canonical file with a header line saying not
+// to edit it in place. Line endings are compared as LF, so a checkout with autocrlf still passes.
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const clients = path.join(repo, 'clients');
+const root = path.resolve(process.env.SPHERE_SITES_ROOT || path.join(repo, '..'));
+const mode = process.argv[2];
+if (mode !== '--check' && mode !== '--write') {
+  console.error('usage: node scripts/clients-sync.mjs --check | --write');
+  process.exit(2);
+}
+
+const COMMENT = { '.py': '#', '.mjs': '//', '.js': '//', '.cjs': '//', '.rs': '//' };
+const lf = (s) => s.replace(/\r\n/g, '\n');
+
+export function vendored(file) {
+  const c = COMMENT[path.extname(file)];
+  if (!c) throw new Error(`no comment style for ${file}`);
+  const header = `${c} Generated from auth-spherein-space/clients/${file}. Do not edit in place: change the canonical file and run npm run clients:sync there.\n`;
+  return header + lf(fs.readFileSync(path.join(clients, file), 'utf8'));
+}
+
+const { consumers } = JSON.parse(fs.readFileSync(path.join(clients, 'consumers.json'), 'utf8'));
+let drift = 0;
+for (const { file, dest } of consumers) {
+  const want = vendored(file);
+  const target = path.join(root, dest);
+  let have = null;
+  try { have = lf(fs.readFileSync(target, 'utf8')); } catch { /* missing */ }
+  if (have === want) continue;
+  if (mode === '--write') {
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, want);
+    console.log(`wrote ${dest}`);
+  } else {
+    drift++;
+    console.log(`${have === null ? 'missing' : 'drifted'}: ${dest} (from clients/${file})`);
+  }
+}
+if (mode === '--check') {
+  if (drift) { console.log(`${drift} of ${consumers.length} copies differ; run npm run clients:sync`); process.exit(1); }
+  console.log(`all ${consumers.length} copies match clients/`);
+}
