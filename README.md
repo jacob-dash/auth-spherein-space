@@ -211,6 +211,46 @@ Cloudflare credentials come from `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`
 `CLOUDFLARE_CONFIG` (`cloudflare_key_file`, `cloudflare_account_id`, `cloudflare_zone_id`,
 `cloudflare_tunnel_id`).
 
-To add a site: add it to `sphere.config.json`, publish it on the tunnel, run
-`npm run tunnel:cutover`, restart the gateway, then (optionally) have the site trust
-`X-Sphere-Auth` using one of the verifiers in `clients/`.
+## Adding a site
+
+```
+npm run add-site -- <name> <port> [options]            # print what each step would do
+npm run add-site -- <name> <port> [options] --apply    # do it
+npm run tunnel-add -- <host> [--dry-run]               # only the tunnel rule + DNS record
+```
+
+`scripts/add-site.mjs` runs the deploy steps in order and skips each one that is already
+done, so a run that stopped halfway can simply be repeated:
+
+1. refuses a port that is listening, used by another site or monitored service, or listed as
+   taken in the port map notes (`SPHERE_MD`, default `~/.claude/SPHERE.md`); `--force-port`
+   allows one that is listening because the app is already running;
+2. adds the site to `sphere.config.json` as one inserted entry (every other line is left as it
+   was): mode `enforce` unless `--mode sso|public`, `"assertion": "v2"` for non-public sites,
+   `--guests`, `--login /a,/b`, `--open /x`, `--title`, `--description`, `--icon`;
+3. restarts the gateway with `sphere-restart.ps1` (skipped when the running gateway started
+   after the config last changed);
+4. publishes the host with `scripts/tunnel-add.mjs`;
+5. adds a `services` entry (url, `--health` path, `--project`) to Nova's `config.json`
+   (`NOVA_CONFIG`) and checks the result parses to the old file plus that one entry; Nova is
+   not restarted, the script says when that is needed;
+6. with `--exe <path> [--cwd <dir>] [--log <file>|none] [--args ...]`, registers a scheduled
+   task (`--task`, default `Sphere<Name>`) that starts the app from its folder, at logon and
+   from a 1-minute "start if not running" trigger with IgnoreNew; output goes to the log
+   through a one-shot hidden wrapper, or `--log none` starts the exe directly;
+7. prints the port-map row to record.
+
+Edited configs are backed up to `%LOCALAPPDATA%\sphere-auth\add-site-backups\` first. In Git
+Bash, set `MSYS_NO_PATHCONV=1` so `--login /login` is not rewritten into a Windows path.
+
+`scripts/tunnel-add.mjs [add|remove] <host> [--dry-run]` is the one copy of the per-site
+tunnel script. `add` is a no-op when the rule and the CNAME are already there; otherwise it
+refuses a name whose DNS record or rule points elsewhere, backs up the ingress
+(`%LOCALAPPDATA%\sphere-auth\tunnel-backups\`), inserts one rule to the gateway before the
+catch-all, probes every other hostname before and after and restores the ingress if any got
+worse, then creates the proxied CNAME (restoring the ingress if that fails). `remove` drops
+the rule and only DNS records these scripts made. `--dry-run` does every read and no write.
+Credentials: the `CLOUDFLARE_*` variables, or a JSON file named by `CLOUDFLARE_CONFIG`,
+`TUNNEL_CONFIG` or `NOVA_CONFIG` (default: Nova's `config.json`).
+
+Then (optionally) have the site trust `X-Sphere-Auth` using one of the verifiers in `clients/`.

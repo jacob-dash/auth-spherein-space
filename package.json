@@ -12,7 +12,9 @@
     "requests": "node scripts/requests.mjs",
     "tunnel:status": "node scripts/tunnel.mjs status",
     "tunnel:cutover": "node scripts/tunnel.mjs cutover",
-    "tunnel:rollback": "node scripts/tunnel.mjs rollback"
+    "tunnel:rollback": "node scripts/tunnel.mjs rollback",
+    "tunnel-add": "node scripts/tunnel-add.mjs",
+    "add-site": "node scripts/add-site.mjs"
   },
   "engines": {
     "node": ">=20"
