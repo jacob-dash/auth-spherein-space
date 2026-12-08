@@ -6,3 +6,6 @@ data/
 __pycache__/
 # Your own sites, accounts and ports: copy sphere.config.example.json to start.
 sphere.config.json
+# Hand-made backups of the live config
+sphere.config.json.*
+sphere.config.before-*.json

@@ -55,7 +55,9 @@ export function identity(token, host, { guests = false, now = Date.now() / 1000,
   let p; try { p = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')); } catch { return null; }
   const norm = (x) => String(x || '').split(':')[0].toLowerCase();
   const allowed = expectHost ? [].concat(expectHost).map(norm) : [norm(host)];
-  if (!p || typeof p.host !== 'string' || !p.host || !allowed.includes(p.host) || !(p.exp >= now) || p.iat > now + 30) return null;
+  if (!p || typeof p.host !== 'string' || !p.host || !allowed.includes(p.host) || !(p.exp >= now) || p.iat > now + 30
+      // The gateway mints them for 60 s: anything claiming to live much longer was not made by it.
+      || !(p.exp <= now + 120) || !(p.exp - p.iat <= 120)) return null;
   if (!guests && (!Array.isArray(p.amr) || p.amr.includes('guest'))) return null;
   return p;
 }
