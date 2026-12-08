@@ -9,6 +9,7 @@
     "start": "node src/server.js",
     "test": "node --test test/*.test.js",
     "enroll": "node scripts/enroll.mjs",
+    "requests": "node scripts/requests.mjs",
     "tunnel:status": "node scripts/tunnel.mjs status",
     "tunnel:cutover": "node scripts/tunnel.mjs cutover",
     "tunnel:rollback": "node scripts/tunnel.mjs rollback"

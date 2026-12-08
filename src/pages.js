@@ -11,26 +11,30 @@ export const ICON = {
   tv: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="12" rx="1.5"/><path d="M8 20h8"/></svg>',
   plus: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>',
   share: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1 1"/><path d="M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1"/></svg>',
+  person: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>',
+  code: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 7-5 5 5 5M16 7l5 5-5 5"/></svg>',
+  chev: '<svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>',
 };
 
 // Shown on a site's own host when a guest link does not work. No scripts; styles come from
 // the portal (the CSP sent with it allows exactly that).
-export function passPage({ error, origin }) {
+export function passPage({ error, origin, title = 'Link not working', back = null }) {
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="robots" content="noindex, nofollow">
 <meta name="color-scheme" content="dark light">
-<title>Link not working · spherein.space</title>
+<title>${esc(title)} · spherein.space</title>
 <link rel="icon" href="${esc(origin)}/static/favicon-32.png" type="image/png">
 <link rel="stylesheet" href="${esc(origin)}/static/style.css"></head>
 <body class="login"><div class="login-wrap">
   <main class="login-card">
     <header class="login-head">
       <span class="login-mark"><img class="mark" src="${esc(origin)}/static/logo-192.png" alt="" width="192" height="192"></span>
-      <h1>Link not working</h1>
+      <h1>${esc(title)}</h1>
     </header>
     <p class="lede">${esc(error)}</p>
+    ${back ? `<a class="link" href="${esc(back)}">Back to your apps</a>` : ''}
   </main>
 </div></body></html>`;
 }
@@ -67,7 +71,7 @@ export function loginPage({ step = 'start', github = true, login, id, error, sit
        <button class="btn choice" id="device-login" data-tv-autofocus>${ICON.tv}<span>Use another device instead</span></button>
        <a class="link" href="/login">Use a different account</a>`
     : `<div class="choices">
-         <button class="btn choice" id="key-login">${ICON.key}<span>Sign in with security key</span></button>
+         <button class="btn choice" id="key-login">${ICON.key}<span>Sign in with passkey or key</span></button>
          ${github ? `<a class="btn choice" id="github-login" href="/auth/github">${ICON.github}<span>Sign in with GitHub</span></a>` : ''}
          <button class="btn choice" id="device-login" data-tv-autofocus>${ICON.tv}<span>Sign in with another device</span></button>
        </div>`;
@@ -123,6 +127,63 @@ export function linkPage({ allowed = true } = {}) {
   </div>`, 'login');
 }
 
+const until = (t) => new Date(t).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+
+// A guest link for several apps: one button per app (each leaves that app's own cookie).
+export function passLandingPage({ apps = [], expiresAt, error } = {}) {
+  return shell('Shared with you · spherein.space', `<div class="login-wrap">
+  <main class="login-card" data-page="pass">
+    <header class="login-head">
+      <span class="login-mark">${MARK}</span>
+      <h1>${error ? 'Link not working' : 'Shared with you'}</h1>
+      ${error ? '' : `<p>Open any of these until <b>${esc(until(expiresAt))}</b>.</p>`}
+    </header>
+    ${error ? `<p class="lede">${esc(error)}</p>` : `<div class="choices">${apps.map((a) => `<a class="btn choice app-choice" href="${esc(a.url)}">
+      <span class="app-choice-text"><b>${esc(a.name)}</b>${a.description ? `<small>${esc(a.description)}</small>` : ''}</span>${ICON.chev}</a>`).join('')}</div>
+    <p class="lede small">Each app opens in this browser only. Keep this page to open the others.</p>`}
+  </main>
+  </div>`, 'login');
+}
+
+// Opening an invite: make a passkey, then you're in.
+export function invitePage({ name, apps = [], error } = {}) {
+  return shell('Invite · spherein.space', `<div class="login-wrap">
+  <main class="login-card" data-page="invite">
+    <header class="login-head">
+      <span class="login-mark">${MARK}</span>
+      <h1>${error ? 'Invite not working' : `Welcome, ${esc(name)}`}</h1>
+      ${error ? '' : `<p>You've been given access to <b>${esc(apps.join(', ') || 'nothing yet')}</b>.</p>`}
+    </header>
+    ${error ? `<p class="lede">${esc(error)}</p>` : `<p class="alert" id="msg" role="alert" hidden></p>
+    <p class="lede small">Save a passkey on this device, your phone or your password manager. It signs you in with your fingerprint, face or PIN: no password to remember.</p>
+    <div class="choices"><button class="btn choice primary" id="invite-create">${ICON.key}<span>Create passkey</span></button></div>
+    <p class="lede small">Next time, open <b class="device-url">auth.spherein.space</b> and choose “Sign in with passkey or key”.</p>`}
+  </main>
+  </div>`, 'login');
+}
+
+// A member's own page: their apps and a sign-out button, nothing else.
+export function memberPage({ name, apps = [], expiresAt } = {}) {
+  return shell('spherein.space', `
+  <header class="top">
+    <div class="top-inner">
+      <a class="brand" href="/">${MARK}<span>spherein.space</span></a>
+      <div class="me"><span class="row-icon sm">${ICON.person}</span><span>${esc(name)}</span></div>
+      <button class="btn ghost icon-btn" id="logout" title="Sign out">${ICON.out}<span class="label">Sign out</span></button>
+    </div>
+  </header>
+  <main class="page" data-page="member">
+    <section class="apps-section">
+      <div class="sec-head"><h2>Your apps</h2><span class="muted">${expiresAt ? `Access until ${esc(until(expiresAt))}` : ''}</span></div>
+      <div class="apps">${apps.length ? apps.map((a, i) => `<a class="app" href="https://${esc(a.host)}/"${i === 0 ? ' data-tv-autofocus' : ''}>
+        <span class="app-icon">${a.icon ? `<img src="/site-icon/${esc(a.host)}" alt="" loading="lazy" data-letter="${esc(a.name[0])}">` : esc(a.name[0])}</span>
+        <span class="app-text"><b>${esc(a.name)}</b><span>${esc(a.description || '')}</span><small>${esc(a.host)}</small></span>
+        <span class="dot${a.up ? '' : ' down'}" title="${a.up ? 'Online' : 'Not answering'}"></span>${ICON.chev}</a>`).join('')
+        : '<p class="muted">No apps are shared with you right now.</p>'}</div>
+    </section>
+  </main>`, 'portal');
+}
+
 export function portalPage() {
   return shell('spherein.space', `
   <header class="top">
@@ -150,6 +211,19 @@ export function portalPage() {
       <div class="panel"><ul class="rows" id="passes"></ul></div>
     </section>
 
+    <section id="people-section" hidden>
+      <div class="sec-head"><h2>People</h2>
+        <button class="btn sm" id="person-add">${ICON.plus}<span>Add person</span></button></div>
+      <div class="panel"><ul class="rows" id="people"></ul></div>
+    </section>
+
+    <section id="api-keys" hidden>
+      <div class="sec-head"><h2>API keys</h2>
+        <span class="sec-actions"><a class="btn sm ghost" id="api-docs" href="#" target="_blank" rel="noopener">${ICON.code}<span>Reference</span></a>
+        <button class="btn sm" id="apikey-add">${ICON.plus}<span>New key</span></button></span></div>
+      <div class="panel"><ul class="rows" id="apikeys"></ul></div>
+    </section>
+
     <section>
       <div class="sec-head"><h2>Security keys</h2>
         <button class="btn sm" id="key-add">${ICON.plus}<span>Add key</span></button></div>
@@ -163,9 +237,6 @@ export function portalPage() {
       <div class="panel"><ul class="rows" id="sessions"></ul></div>
     </section>
 
-    <footer class="foot">
-      <p>Each app's own “Sign in with GitHub” keeps working too.</p>
-    </footer>
   </main>
 
   <dialog id="dialog" class="dialog">
@@ -185,9 +256,9 @@ export function portalPage() {
   <dialog id="pass-dialog" class="dialog">
     <form method="dialog" id="pass-form">
       <h3>Guest link</h3>
-      <p class="muted" id="pass-text">Anyone with the link can use this one app until it expires. Nothing else on spherein.space.</p>
+      <p class="muted" id="pass-text">Anyone with the link can use the apps you pick until it expires. Nothing else on spherein.space.</p>
       <div id="pass-make">
-        <label class="field"><span>App</span><select id="pass-site"></select></label>
+        <fieldset class="field"><legend>Apps</legend><div class="checks" id="pass-sites"></div></fieldset>
         <label class="field"><span>Who it’s for <i class="opt">(optional)</i></span><input id="pass-label" maxlength="40" autocomplete="off" placeholder="e.g. Sam"></label>
         <label class="field"><span>Works for</span><select id="pass-hours">
           <option value="1">1 hour</option><option value="24" selected>1 day</option>
@@ -201,6 +272,52 @@ export function portalPage() {
       <div class="dialog-actions">
         <button class="btn ghost" value="cancel" id="pass-cancel" data-tv-close>Cancel</button>
         <button class="btn primary" id="pass-ok"><span>Create link</span></button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="person-dialog" class="dialog">
+    <form method="dialog" id="person-form">
+      <h3 id="person-title">Add a person</h3>
+      <p class="muted" id="person-text">They get their own passkey and see only the apps you pick, as a guest. You can change this or remove them any time.</p>
+      <div id="person-make" class="stack">
+        <label class="field"><span>Name</span><input id="person-name" maxlength="40" autocomplete="off" placeholder="e.g. Sam"></label>
+        <fieldset class="field"><legend>Apps</legend><div class="checks" id="person-sites"></div></fieldset>
+        <label class="field"><span>Access lasts</span><select id="person-days">
+          <option value="0" selected>Until removed</option><option value="7">1 week</option><option value="30">30 days</option>
+          <option value="90">90 days</option><option value="365">1 year</option></select></label>
+      </div>
+      <div id="person-done" class="stack" hidden>
+        <label class="field"><span>Invite link</span><input id="person-url" readonly spellcheck="false" class="mono"></label>
+        <p class="muted small">Send it to them. It works once, for 7 days, and makes their passkey.</p>
+      </div>
+      <p class="alert" id="person-msg" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button class="btn ghost" value="cancel" id="person-cancel" data-tv-close>Cancel</button>
+        <button class="btn primary" id="person-ok"><span>Add and get invite</span></button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="apikey-dialog" class="dialog">
+    <form method="dialog" id="apikey-form">
+      <h3>New API key</h3>
+      <p class="muted" id="apikey-text">For scripts and tools that read api.spherein.space. Pick only the scopes it needs.</p>
+      <div id="apikey-make" class="stack">
+        <label class="field"><span>Name</span><input id="apikey-name" maxlength="40" autocomplete="off" placeholder="e.g. Home dashboard"></label>
+        <fieldset class="field"><legend>Scopes</legend><div class="checks" id="apikey-scopes"></div></fieldset>
+        <label class="field"><span>Works for</span><select id="apikey-days">
+          <option value="30">30 days</option><option value="90" selected>90 days</option>
+          <option value="365">1 year</option><option value="0">No end date</option></select></label>
+      </div>
+      <div id="apikey-done" class="stack" hidden>
+        <label class="field"><span>Key</span><input id="apikey-value" readonly spellcheck="false" class="mono"></label>
+        <p class="muted small">Copy it now: it can’t be shown again. Send it as <code>Authorization: Bearer &lt;key&gt;</code>.</p>
+      </div>
+      <p class="alert" id="apikey-msg" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button class="btn ghost" value="cancel" id="apikey-cancel" data-tv-close>Cancel</button>
+        <button class="btn primary" id="apikey-ok"><span>Create key</span></button>
       </div>
     </form>
   </dialog>`, 'portal');

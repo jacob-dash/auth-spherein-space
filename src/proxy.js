@@ -3,7 +3,8 @@
 //
 // `extra` is merged over the request headers; `fix(headers)` may rewrite the site's
 // response headers (an object as Node parses it: set-cookie is an array) before they
-// go back to the visitor.
+// go back to the visitor. `obs` (optional) is filled in for the request log: upstreamMs
+// (time to the site's first answer), error (its error code), status (upgrades only).
 import http from 'node:http';
 import https from 'node:https';
 
@@ -50,18 +51,21 @@ export function smuggledBody(req, upgrade = false) {
   return (cl !== undefined && String(cl).trim() !== '0') || req.headers['transfer-encoding'] !== undefined;
 }
 
-export function proxyHttp(req, res, upstream, extra, fix) {
+export function proxyHttp(req, res, upstream, extra, fix, obs = {}) {
   const { lib, opts } = target(upstream, req);
+  const t0 = performance.now();
   const bodiless = BODILESS.has(req.method);
   const headers = outgoingHeaders(req, extra, false);
   if (bodiless) delete headers['content-length'];
   const up = lib.request({ ...opts, headers }, (ur) => {
     up.setTimeout(0);   // answering: from here a slow stream (a download, a long poll) is fine
+    obs.upstreamMs = Math.round(performance.now() - t0);
     res.writeHead(ur.statusCode, ur.statusMessage, responseHeaders(ur, fix));
     ur.pipe(res);
   });
   up.setTimeout(ANSWER_WAIT, () => up.destroy(timedOut()));
   up.on('error', (e) => {
+    obs.error ||= e.code || 'upstream_error';
     if (!res.headersSent) {
       res.writeHead(e.code === 'ETIMEDOUT' ? 504 : 502, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
       res.end(`The site behind ${req.headers.host} is not answering (${e.code || e.message}).`);
@@ -72,14 +76,16 @@ export function proxyHttp(req, res, upstream, extra, fix) {
   else req.pipe(up);
 }
 
-export function proxyUpgrade(req, socket, head, upstream, extra, fix) {
+export function proxyUpgrade(req, socket, head, upstream, extra, fix, obs = {}) {
   const { lib, opts } = target(upstream, req);
+  const t0 = performance.now();
   const headers = outgoingHeaders(req, extra, true);
   delete headers['content-length'];   // an upgrade has no body (transfer-encoding is hop-by-hop)
   const up = lib.request({ ...opts, headers });
   up.setTimeout(UPGRADE_WAIT, () => up.destroy(timedOut()));
   up.on('upgrade', (ur, usock, uhead) => {
     up.setTimeout(0);
+    obs.upstreamMs = Math.round(performance.now() - t0); obs.status = ur.statusCode;
     usock.setTimeout(0);
     const lines = [`HTTP/1.1 ${ur.statusCode} ${ur.statusMessage}`];
     // Upgrade answers keep their Connection/Upgrade headers; only `fix` may drop anything.
@@ -99,10 +105,11 @@ export function proxyUpgrade(req, socket, head, upstream, extra, fix) {
   });
   up.on('response', (ur) => {   // the site refused the upgrade: relay its answer
     up.setTimeout(0);
+    obs.upstreamMs = Math.round(performance.now() - t0); obs.status = ur.statusCode;
     socket.write(`HTTP/1.1 ${ur.statusCode} ${ur.statusMessage}\r\nconnection: close\r\n\r\n`);
     ur.pipe(socket);
   });
-  up.on('error', () => socket.destroy());
+  up.on('error', (e) => { obs.error ||= e.code || 'upstream_error'; obs.status ??= 502; socket.destroy(); });
   socket.on('error', () => up.destroy());
   up.end();
 }

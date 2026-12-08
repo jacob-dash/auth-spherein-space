@@ -1,6 +1,7 @@
 {
   "domain": "example.com",
   "authHost": "auth.example.com",
+  "apiHost": "api.example.com",
   "port": 8700,
   "sessionDays": 14,
   "deviceSessionDays": 7,

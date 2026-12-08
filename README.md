@@ -91,6 +91,52 @@ site asks for them (`identity(token, host, { guests: true })` / `guests=True`), 
 that does must keep them out of settings and anything else only you should do. Making or
 turning off links needs a key-made session, like approving devices.
 
+A link can cover several apps: tick more than one. It then opens on the portal,
+`https://auth.<domain>/pass/<token>`, a page with one button per app; each button is that
+app's own `/.sphere/pass/<token>`, so each app still gets its own host-only cookie.
+
+## People
+
+**People → Add person** gives someone a lasting sign-in of their own for the apps you pick
+(again only `"guests": true` ones), until you remove them or until an end date (1 week to
+1 year). You get a one-time invite link, `https://auth.<domain>/invite/<token>`, valid 7 days;
+opening it makes a passkey on their device (phone, laptop, password manager or security key).
+From then on they sign in on the normal sign-in page ("Sign in with passkey or key"). A new
+invite link (to add a passkey on another device) replaces any unused one.
+
+To the sites a person is a guest: the same assertion a guest link gives (`sub` = your id,
+`login: "guest"`), with `amr: ["guest", "member"]`, so every site that already limits guests
+limits them the same way and nothing on a site needs to change. Their session and passkeys use
+the user id `m:<id>`, which no owner check accepts: the portal shows them only a page with
+their apps and a sign-out button. An app outside their set shows "Your access doesn't include
+…" instead of sending them to sign in again. Removing someone (or their end date passing)
+stops their passkeys and sessions on the next request. Managing people needs a key-made session.
+
+## API (`api.<domain>`)
+
+With `"apiHost"` in the config, the gateway answers that host itself (no extra process,
+`src/api.js`): a read-only API for stats and web tools, with a reference page at `/` (an
+interactive client, styled like the status page) and the OpenAPI 3.1 document at
+`/openapi.json` (import it into any OpenAPI tool). Those two answer without a key and name no
+site. Everything under `/v1` needs an API key: **API keys → New key** in the portal (key-made
+session), pick scopes and an end date, copy it once (only its hash is stored, plus its last
+four characters to tell keys apart). Send it as `Authorization: Bearer sph_...` or
+`X-API-Key`; a key in the URL is refused.
+
+| Scope | Endpoints |
+|---|---|
+| `health` | `/v1/status`, `/v1/overview`, `/v1/services`, `/v1/services/{id}`: up/down, response time, uptime (checked every minute, 24 h kept in memory) |
+| `traffic` | `/v1/traffic?since=1h&step=5m&service=`: requests, status classes, failures, p50/p95/p99, per service and over time (5-minute buckets for 24 h, fed live from the request log and read back from it after a restart) |
+| `web` | `/v1/web/read` (title, meta, headings, readable text, links), `/v1/web/check` (status, redirects, TLS certificate, security headers), `/v1/web/dns` |
+
+`/v1/me` works with any scope. Limits: 120 requests a minute per key, 30 of them for web tools
+(`RateLimit-*` headers); 20 wrong keys from one address lock it out of key checks for 10 minutes.
+Answers never contain upstream addresses or ports, file paths, visitor IPs, user ids or request
+paths; services are named by the first label of their public host name. The web tools resolve
+every hop (redirects too) and refuse private, loopback, link-local and reserved addresses and
+LAN-only names, then connect to exactly the checked address; only ports 80, 443, 8080 and 8443,
+10 s and 2 MB per fetch. DNS goes to public resolvers, never the PC's own.
+
 ## What the gateway enforces on the way through
 
 - A GET, HEAD or OPTIONS (or websocket upgrade) that says it has a body (`Content-Length`
@@ -115,13 +161,41 @@ turning off links needs a key-made session, like approving devices.
 - Sign-in starts are rate limited per address, IPv6 per /64 (30 per 10 min; device codes 10
   per 10 min, 3 waiting at once), and a site that hasn't started answering in 95 s gets a 504.
 
+## Request log and tracing
+
+Every request (and websocket, logged when it closes) becomes one JSON line in
+`requests/YYYY-MM-DD.jsonl` in the data folder, with OpenTelemetry field names: time,
+duration, trace and span id, host, method, path, status, bytes, client address and country,
+`Cf-Ray`, a short device label, the gateway's decision (`sphere.outcome`: proxy, wall,
+redirect, portal, guest_link, refused, unknown_host), who it was for (`sphere.auth`), the
+site's time to first byte, and an `error.type` (`ECONNREFUSED`, `ETIMEDOUT`, `client_abort`).
+
+- Never written: query strings, cookies, `Authorization`, bodies, full user agents.
+  Token-shaped path segments become `:token`, guest-link tokens and a site's `openFile`
+  paths are hidden, and an unknown `Host` is logged as `unknown`.
+- Every request starts a new [W3C trace](https://www.w3.org/TR/trace-context/). The
+  visitor's `traceparent`, `tracestate`, `baggage` and `X-Request-Id` are dropped (the
+  gateway is the trust boundary); the site gets a fresh `traceparent`, and the answer
+  carries its trace id as `X-Request-Id` (replacing any the site set), error pages included.
+- Kept 7 days. `"requestLog": { "days": 14 }` changes that (1-90); `"enabled": false` turns
+  the log off (trace headers stay).
+
+```
+npm run requests                         # per-site summary, last hour (--since 15m|6h|2d, --host)
+npm run requests -- --errors 20          # latest failing requests
+npm run requests -- --slow 20            # slowest requests
+npm run requests -- --id <X-Request-Id>  # one request
+```
+
+Add `--json` for machine-readable output.
+
 ## Running it
 
 | | |
 | --- | --- |
 | Service | scheduled task **SphereAuth** (`scripts/install-task.ps1`, hidden via `scripts/sphere-auth-hidden.vbs`) |
 | Config | `sphere.config.json` (not in git; start from `sphere.config.example.json`, or point `SPHERE_AUTH_CONFIG` elsewhere) |
-| Data | `%LOCALAPPDATA%\sphere-auth\` (`SPHERE_AUTH_DATA` overrides): `github.json`, `shared.key`, `signing.pub`, `state.json`, `gateway.log`, `ingress-backup.json` |
+| Data | `%LOCALAPPDATA%\sphere-auth\` (`SPHERE_AUTH_DATA` overrides): `github.json`, `shared.key`, `signing.pub`, `state.json`, `gateway.log`, `requests/`, `ingress-backup.json` |
 | GitHub app | OAuth app with callback `https://<authHost>/auth/github/callback`; save `{"client_id","client_secret"}` as `github.json` |
 | Allowed accounts | `allowedGithubIds` in `sphere.config.json` (numeric ids, not logins) |
 

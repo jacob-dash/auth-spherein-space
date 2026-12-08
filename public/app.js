@@ -15,6 +15,8 @@
     trash: '<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>',
     chev: '<svg class="chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>',
     plus: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
+    person: '<svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>',
+    code: '<svg viewBox="0 0 24 24"><path d="m8 7-5 5 5 5M16 7l5 5-5 5"/></svg>',
     link: '<svg viewBox="0 0 24 24"><path d="M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1 1"/><path d="M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1"/></svg>',
   };
 
@@ -299,8 +301,7 @@
   function passDialog(host) {
     const d = $('pass-dialog'), okb = $('pass-ok'), msg = $('pass-msg');
     const shareable = me.sites.filter((s) => s.share);
-    $('pass-site').innerHTML = shareable.map((s) => `<option value="${esc(s.host)}">${esc(s.name)}</option>`).join('');
-    if (host) $('pass-site').value = host;
+    checks($('pass-sites'), shareable.map((s) => ({ value: s.host, label: s.name, hint: s.description })), host ? [host] : []);
     $('pass-label').value = '';
     $('pass-make').hidden = false; $('pass-done').hidden = true; msg.hidden = true;
     okb.innerHTML = '<span>Create link</span>'; okb.className = 'btn primary'; okb.disabled = false;
@@ -312,22 +313,172 @@
     d.onclose = () => { if (url) load(); };
     $('pass-form').onsubmit = async (e) => {
       e.preventDefault();
-      if (url) return copy(url);
+      if (url) return copy(url, 'pass-url');
+      const hosts = picked($('pass-sites'));
+      if (!hosts.length) { msg.textContent = 'Pick at least one app.'; msg.hidden = false; return; }
       msg.hidden = true; busy(okb, true);
-      const r = await post('/api/passes/create', { host: $('pass-site').value, label: $('pass-label').value, hours: Number($('pass-hours').value) });
+      const r = await post('/api/passes/create', { hosts, label: $('pass-label').value, hours: Number($('pass-hours').value) });
       busy(okb, false);
       if (!r.ok) { msg.textContent = r.data.error || 'Could not make the link.'; msg.hidden = false; return; }
       url = r.data.url;
       $('pass-url').value = url;
       $('pass-make').hidden = true; $('pass-done').hidden = false;
       okb.innerHTML = `${I.link}<span>Copy link</span>`; okb.className = 'btn'; $('pass-cancel').textContent = 'Done';
-      copy(url);
+      copy(url, 'pass-url');
     };
     $('pass-url').onfocus = () => $('pass-url').select();
   }
-  async function copy(text) {
-    try { await navigator.clipboard.writeText(text); toast('Link copied'); }
-    catch { $('pass-url').focus(); $('pass-url').select(); toast('Select the link and copy it', true); }
+  async function copy(text, field, what = 'Link') {
+    try { await navigator.clipboard.writeText(text); toast(`${what} copied`); }
+    catch { $(field).focus(); $(field).select(); toast(`Select the ${what.toLowerCase()} and copy it`, true); }
+  }
+  // A list of checkboxes (apps, scopes) and what is ticked in it.
+  function checks(el, items, on = []) {
+    el.innerHTML = items.length ? items.map((i) => `<label class="check"><input type="checkbox" value="${esc(i.value)}"${on.includes(i.value) ? ' checked' : ''}>
+      <span><b>${esc(i.label)}</b>${i.hint ? `<small>${esc(i.hint)}</small>` : ''}</span></label>`).join('')
+      : '<p class="muted small">No apps can be shared yet.</p>';
+  }
+  const picked = (el) => [...el.querySelectorAll('input:checked')].map((i) => i.value);
+  const until = (t) => new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+
+  // ---------- people ----------
+  function renderPeople() {
+    $('people-section').hidden = !me.manage;
+    if (!me.manage) return;
+    const ul = $('people');
+    if (!me.members.length) {
+      ul.innerHTML = '<li class="empty">Add someone to give them their own sign-in for chosen apps, for good or until a date.</li>';
+      return;
+    }
+    ul.innerHTML = me.members.map((m) => {
+      const state = !m.active ? '<span class="chip bad">Ended</span>' : !m.passkeys ? '<span class="chip">Invited</span>' : '';
+      const when = !m.active ? `ended ${esc(until(m.expiresAt))}` : m.expiresAt ? `until ${esc(until(m.expiresAt))}` : 'no end date';
+      return `<li data-id="${esc(m.id)}">
+        <span class="row-icon">${I.person}</span>
+        <span class="row-text"><b>${esc(m.name)} ${state}</b>
+          <span>${esc(m.sites.join(', ') || 'No apps')} · ${when} · ${m.seenAt ? 'active ' + esc(ago(m.seenAt)) : 'not signed in yet'}</span></span>
+        <span class="row-actions">
+          <button class="btn ghost icon" data-invite title="New invite link" aria-label="New invite link for ${esc(m.name)}">${I.link}</button>
+          <button class="btn ghost icon" data-edit title="Edit" aria-label="Edit ${esc(m.name)}">${I.pencil}</button>
+          <button class="btn ghost icon danger" data-remove title="Remove" aria-label="Remove ${esc(m.name)}">${I.trash}</button>
+        </span></li>`;
+    }).join('');
+    ul.querySelectorAll('li[data-id]').forEach((li) => {
+      const m = me.members.find((x) => x.id === li.dataset.id);
+      li.querySelector('[data-edit]').onclick = () => personDialog(m);
+      li.querySelector('[data-invite]').onclick = () => ask({
+        title: `New invite for ${m.name}?`, ok: 'Make link',
+        text: m.invitePending ? 'The last invite link stops working.' : 'Use it to add a passkey on another device. Their current passkeys keep working.',
+        run: async () => {
+          const r = await post('/api/members/invite', { id: m.id });
+          if (!r.ok) return r.data.error;
+          personDialog(m, r.data.invite);
+          return null;
+        },
+      });
+      li.querySelector('[data-remove]').onclick = () => ask({
+        title: `Remove ${m.name}?`, ok: 'Remove', danger: true,
+        text: 'Their passkeys and sign-ins stop working at once.',
+        run: async () => { const r = await post('/api/members/remove', { id: m.id }); return r.ok ? null : r.data.error; },
+      }).then((ok) => { if (ok) { toast('Removed'); load(); } });
+    });
+  }
+
+  // Add (no member), edit (member), or show a fresh invite link (member + invite).
+  function personDialog(m, invite) {
+    const d = $('person-dialog'), okb = $('person-ok'), msg = $('person-msg');
+    const shareable = me.sites.filter((s) => s.share);
+    $('person-title').textContent = m ? m.name : 'Add a person';
+    $('person-text').hidden = !!m;
+    $('person-name').value = m ? m.name : '';
+    checks($('person-sites'), shareable.map((s) => ({ value: s.host, label: s.name, hint: s.description })), m ? m.hosts : []);
+    $('person-days').value = m && !m.expiresAt ? '0' : m ? '' : '0';
+    if (m && m.expiresAt) $('person-days').insertAdjacentHTML('afterbegin', '<option value="" selected data-keep>Keep the current end date</option>');
+    let url = invite || null;
+    const done = (link) => {
+      url = link; $('person-url').value = link;
+      $('person-make').hidden = true; $('person-done').hidden = false; $('person-text').hidden = true;
+      okb.innerHTML = `${I.link}<span>Copy link</span>`; okb.className = 'btn'; $('person-cancel').textContent = 'Done';
+    };
+    $('person-make').hidden = false; $('person-done').hidden = true; msg.hidden = true;
+    okb.innerHTML = `<span>${m ? 'Save' : 'Add and get invite'}</span>`; okb.className = 'btn primary'; okb.disabled = false;
+    $('person-cancel').textContent = 'Cancel';
+    if (url) done(url);
+    d.showModal();
+    if (!url) setTimeout(() => $('person-name').focus(), 30);
+    $('person-cancel').onclick = (e) => { e.preventDefault(); d.close(); };
+    d.onclose = () => { d.querySelectorAll('[data-keep]').forEach((o) => o.remove()); load(); };
+    $('person-form').onsubmit = async (e) => {
+      e.preventDefault();
+      if (url) return copy(url, 'person-url');
+      const hosts = picked($('person-sites')), name = $('person-name').value.trim(), days = $('person-days').value;
+      if (!name) { msg.textContent = 'Give them a name.'; msg.hidden = false; return; }
+      if (!hosts.length) { msg.textContent = 'Pick at least one app.'; msg.hidden = false; return; }
+      msg.hidden = true; busy(okb, true);
+      const body = { name, hosts, ...(days === '' ? {} : { days: Number(days) }) };
+      const r = await post(m ? '/api/members/update' : '/api/members/create', m ? { id: m.id, ...body } : body);
+      busy(okb, false);
+      if (!r.ok) { msg.textContent = r.data.error || 'That did not work.'; msg.hidden = false; return; }
+      if (m) { toast('Saved'); d.close(); return; }
+      done(r.data.invite);
+      copy(r.data.invite, 'person-url');
+    };
+    $('person-url').onfocus = () => $('person-url').select();
+  }
+
+  // ---------- API keys ----------
+  function renderApiKeys() {
+    $('api-keys').hidden = !me.manage || !me.api;
+    if (!me.manage || !me.api) return;
+    $('api-docs').href = me.api + '/';
+    const ul = $('apikeys');
+    if (!me.apikeys.length) {
+      ul.innerHTML = `<li class="empty">Make a key to read stats and use the web tools at ${esc(me.api.replace('https://', ''))}.</li>`;
+      return;
+    }
+    ul.innerHTML = me.apikeys.map((k) => `<li>
+      <span class="row-icon">${I.code}</span>
+      <span class="row-text"><b>${esc(k.name)} <span class="chip mono">…${esc(k.hint)}</span></b>
+        <span>${k.scopes.map(esc).join(', ')} · ${k.expiresAt ? 'until ' + esc(until(k.expiresAt)) : 'no end date'} · ${k.lastUsedAt ? 'used ' + esc(ago(k.lastUsedAt)) : 'never used'}</span></span>
+      <button class="btn sm ghost danger" data-revoke="${esc(k.id)}">Revoke</button></li>`).join('');
+    ul.querySelectorAll('[data-revoke]').forEach((b) => {
+      const k = me.apikeys.find((x) => x.id === b.dataset.revoke);
+      b.onclick = () => ask({
+        title: `Revoke “${k.name}”?`, ok: 'Revoke', danger: true, text: 'Anything using it stops working at once.',
+        run: async () => { const r = await post('/api/apikeys/revoke', { id: k.id }); return r.ok ? null : r.data.error; },
+      }).then((ok) => { if (ok) { toast('Key revoked'); load(); } });
+    });
+  }
+
+  function apikeyDialog() {
+    const d = $('apikey-dialog'), okb = $('apikey-ok'), msg = $('apikey-msg');
+    checks($('apikey-scopes'), Object.entries(me.scopes).map(([k, v]) => ({ value: k, label: k, hint: v })), ['health']);
+    $('apikey-name').value = '';
+    $('apikey-make').hidden = false; $('apikey-done').hidden = true; $('apikey-text').hidden = false; msg.hidden = true;
+    okb.innerHTML = '<span>Create key</span>'; okb.className = 'btn primary'; okb.disabled = false;
+    $('apikey-cancel').textContent = 'Cancel';
+    let key = null;
+    d.showModal();
+    setTimeout(() => $('apikey-name').focus(), 30);
+    $('apikey-cancel').onclick = (e) => { e.preventDefault(); d.close(); };
+    d.onclose = () => { $('apikey-value').value = ''; key = null; load(); };
+    $('apikey-form').onsubmit = async (e) => {
+      e.preventDefault();
+      if (key) return copy(key, 'apikey-value', 'Key');
+      const scopes = picked($('apikey-scopes')), name = $('apikey-name').value.trim();
+      if (!name) { msg.textContent = 'Name the key.'; msg.hidden = false; return; }
+      if (!scopes.length) { msg.textContent = 'Pick at least one scope.'; msg.hidden = false; return; }
+      msg.hidden = true; busy(okb, true);
+      const r = await post('/api/apikeys/create', { name, scopes, days: Number($('apikey-days').value) });
+      busy(okb, false);
+      if (!r.ok) { msg.textContent = r.data.error || 'Could not make the key.'; msg.hidden = false; return; }
+      key = r.data.key;
+      $('apikey-value').value = key;
+      $('apikey-make').hidden = true; $('apikey-done').hidden = false; $('apikey-text').hidden = true;
+      okb.innerHTML = `${I.key}<span>Copy key</span>`; okb.className = 'btn'; $('apikey-cancel').textContent = 'Done';
+      copy(key, 'apikey-value', 'Key');
+    };
+    $('apikey-value').onfocus = () => $('apikey-value').select();
   }
 
   function renderKeys() {
@@ -389,7 +540,7 @@
     $('who').textContent = me.login;
     $('avatar').src = me.avatar;
     $('me').hidden = false;
-    renderSetup(); renderSites(); renderPasses(); renderKeys(); renderSessions();
+    renderSetup(); renderSites(); renderPasses(); renderPeople(); renderApiKeys(); renderKeys(); renderSessions();
     document.querySelector('main').removeAttribute('aria-busy');
     if (!loaded) { loaded = true; tvFocus(); }
   }
@@ -398,6 +549,8 @@
     load().catch(() => toast('Could not load your account. Reload to try again.', true));
     $('key-add').onclick = () => addKey();
     $('pass-add').onclick = () => passDialog();
+    $('person-add').onclick = () => personDialog();
+    $('apikey-add').onclick = () => apikeyDialog();
     $('logout').onclick = () => post('/logout').then(() => location.replace('/login'));
     $('logout-all').onclick = () => ask({
       title: 'Sign out everywhere?', ok: 'Sign out all', danger: true,
@@ -408,8 +561,44 @@
     document.addEventListener('visibilitychange', () => { if (!document.hidden && me) load().catch(() => {}); });
   }
 
+  // ---------- an invite: make a passkey ----------
+  function invitePage() {
+    const btn = $('invite-create'), msg = $('msg');
+    if (!btn) return;
+    if (!browserSupportsWebAuthn()) {
+      btn.disabled = true; msg.textContent = 'This browser can’t make passkeys. Open the link in a current browser on your phone or computer.'; msg.hidden = false;
+      return;
+    }
+    btn.onclick = async () => {
+      msg.hidden = true; busy(btn, true, 'Follow your device…');
+      try {
+        const opts = await post('/invite/options');
+        if (!opts.ok) throw new Error(opts.data.error || 'Could not start.');
+        const response = await startRegistration({ optionsJSON: opts.data });
+        const v = await post('/invite/verify', { response });
+        if (!v.ok) throw new Error(v.data.error || 'The passkey could not be saved.');
+        busy(btn, true, 'Done');
+        location.href = v.data.next || '/';
+      } catch (e) {
+        busy(btn, false);
+        msg.textContent = e?.name === 'NotAllowedError' ? 'Cancelled, or it took too long. Try again.'
+          : e?.name === 'InvalidStateError' ? 'This device already has your passkey. Sign in with it instead.' : keyError(e);
+        msg.hidden = false;
+      }
+    };
+  }
+
+  // ---------- a member's page ----------
+  function memberPage() {
+    $('logout').onclick = () => post('/logout').then(() => location.replace('/login'));
+    document.querySelectorAll('img[data-letter]').forEach((img) => { img.onerror = () => { img.parentElement.textContent = img.dataset.letter; }; });
+    tvFocus();
+  }
+
   const page = document.querySelector('main')?.dataset.page;
   if (page === 'login') loginPage();
   else if (page === 'link') linkPage();
   else if (page === 'portal') portalPage();
+  else if (page === 'invite') invitePage();
+  else if (page === 'member') memberPage();
 })();

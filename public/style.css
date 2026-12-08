@@ -388,3 +388,32 @@ html.tv .app-text .chip { white-space: nowrap; }
 html.tv .top { position: static; }   /* a sticky bar sits "above" everything scrolled under it and steals Up */
 html.tv .brand { flex: 0 1 auto; margin-right: auto; }  /* focus ring hugs the logo, not the whole bar */
 html.tv .setup { display: none !important; }             /* registering keys needs WebAuthn, which TV browsers lack */
+
+/* ---------- people, API keys, guest links for several apps ---------- */
+.stack { display: flex; flex-direction: column; gap: 12px; }
+.stack[hidden] { display: none; }
+fieldset.field { border: 0; margin: 0; padding: 0; min-width: 0; }
+fieldset.field legend { padding: 0; margin-bottom: 6px; }
+.checks {
+  display: flex; flex-direction: column; max-height: 232px; overflow: auto;
+  border: 1px solid var(--line); border-radius: 9px; background: var(--bg);
+}
+.check { display: flex; align-items: center; gap: 12px; padding: 9px 12px; cursor: pointer; color: var(--text); border-top: 1px solid var(--line); }
+.check:first-child { border-top: 0; }
+.check:hover { background: var(--hover); }
+.check input { width: 18px; height: 18px; flex: none; margin: 0; accent-color: var(--accent); }
+.check span { display: flex; flex-direction: column; min-width: 0; line-height: 1.3; }
+.check b { font-weight: 600; font-size: 14px; }
+.check small { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.checks .muted { padding: 12px; }
+.mono { font-family: var(--mono) !important; font-size: 13px !important; }
+.chip.bad { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 35%, transparent); background: color-mix(in srgb, var(--bad) 10%, transparent); }
+.chip.mono { font-size: 11px !important; font-weight: 500; }
+.row-icon.sm { width: 26px; height: 26px; border-radius: 50%; }
+.row-icon.sm svg { width: 15px; height: 15px; }
+code { font-family: var(--mono); font-size: .92em; }
+.btn.choice.app-choice { justify-content: space-between; min-height: 58px; text-decoration: none; }
+.btn.choice.app-choice .app-choice-text { flex: 1; display: flex; flex-direction: column; align-items: flex-start; text-align: left; margin: 0; line-height: 1.3; min-width: 0; }
+.app-choice-text small { color: var(--muted); font-weight: 400; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.btn.choice.app-choice .chev { margin: 0; }
+html.tv .page #people-section, html.tv .page #api-keys { display: none !important; }

@@ -51,7 +51,12 @@ export class State {
     this.d.credentials ||= [];   // { id, publicKey, counter, transports, userId, login, name, createdAt, lastUsedAt }
     this.d.sessions ||= {};      // sha256(token) -> { userId, login, amr, createdAt, expiresAt, seenAt, ua }
     this.d.users ||= {};         // github id -> { login, webauthnId }
-    this.d.passes ||= {};        // sha256(token) -> { id, host, label, userId, createdAt, expiresAt, uses, seenAt }
+    this.d.passes ||= {};        // sha256(token) -> { id, hosts, label, userId, createdAt, expiresAt, uses, seenAt }
+    this.d.members ||= {};       // id -> { id, name, hosts, owner, webauthnId, createdAt, expiresAt|null, seenAt }
+    this.d.invites ||= {};       // sha256(token) -> { member, createdAt, expiresAt }
+    this.d.apikeys ||= {};       // sha256(token) -> { id, name, scopes, owner, hint, createdAt, expiresAt|null, lastUsedAt, uses }
+    // Guest links made before they could cover several sites named one host.
+    for (const p of Object.values(this.d.passes)) if (!Array.isArray(p.hosts)) { p.hosts = [p.host]; delete p.host; }
   }
   save() { writeAtomic('state.json', JSON.stringify(this.d, null, 2)); }
 
@@ -112,15 +117,17 @@ export class State {
     const now = Date.now();
     for (const [k, s] of Object.entries(this.d.sessions)) if (s.expiresAt < now) delete this.d.sessions[k];
     for (const [k, p] of Object.entries(this.d.passes)) if (p.expiresAt < now) delete this.d.passes[k];
+    for (const [k, i] of Object.entries(this.d.invites)) if (i.expiresAt < now || !this.d.members[i.member]) delete this.d.invites[k];
+    for (const [k, a] of Object.entries(this.d.apikeys)) if (a.expiresAt && a.expiresAt < now) delete this.d.apikeys[k];
   }
 
   // Guest links: one site, until they expire or are turned off. Only the token's hash is kept,
   // so a link can be copied when it is made and never again.
-  newPass(userId, host, label, ms) {
+  newPass(userId, hosts, label, ms) {
     const token = crypto.randomBytes(32).toString('base64url');
     const now = Date.now();
     this.prune();
-    this.d.passes[sha(token)] = { id: crypto.randomBytes(8).toString('hex'), host, label, userId: String(userId),
+    this.d.passes[sha(token)] = { id: crypto.randomBytes(8).toString('hex'), hosts, label, userId: String(userId),
       createdAt: now, expiresAt: now + ms, uses: 0, seenAt: null };
     this.save();
     return token;
@@ -143,6 +150,101 @@ export class State {
   endPass(userId, id) {
     const hit = Object.entries(this.d.passes).find(([, p]) => p.id === id && p.userId === String(userId));
     if (hit) { delete this.d.passes[hit[0]]; this.save(); }
+    return !!hit;
+  }
+
+  // People: someone you let into a chosen set of sites for good (or until a date), with a
+  // passkey of their own. Their sessions and credentials use the user id "m:<member id>",
+  // which no owner check ever accepts, so they can't reach the portal's account pages.
+  newMember(owner, name, hosts, ms) {
+    const id = crypto.randomBytes(6).toString('hex');
+    const now = Date.now();
+    this.d.members[id] = { id, name, hosts, owner: String(owner), webauthnId: crypto.randomBytes(16).toString('base64url'),
+      createdAt: now, expiresAt: ms ? now + ms : null, seenAt: null };
+    this.save();
+    return this.d.members[id];
+  }
+  // A member who may still sign in (not removed, not past their end date).
+  member(id) {
+    const m = this.d.members[id];
+    return m && (!m.expiresAt || m.expiresAt > Date.now()) ? m : null;
+  }
+  membersOf(owner) { return Object.values(this.d.members).filter((m) => m.owner === String(owner)); }
+  updateMember(owner, id, { name, hosts, ms }) {
+    const m = this.d.members[id];
+    if (!m || m.owner !== String(owner)) return null;
+    if (name !== undefined) m.name = name;
+    if (hosts !== undefined) m.hosts = hosts;
+    if (ms !== undefined) m.expiresAt = ms ? Date.now() + ms : null;
+    this.save();
+    return m;
+  }
+  removeMember(owner, id) {
+    const m = this.d.members[id];
+    if (!m || m.owner !== String(owner)) return false;
+    const uid = `m:${id}`;
+    delete this.d.members[id];
+    this.d.credentials = this.d.credentials.filter((c) => c.userId !== uid);
+    for (const [k, s] of Object.entries(this.d.sessions)) if (s.userId === uid) delete this.d.sessions[k];
+    for (const [k, i] of Object.entries(this.d.invites)) if (i.member === id) delete this.d.invites[k];
+    this.save();
+    return true;
+  }
+  touchMember(m) {
+    if (!m.seenAt || Date.now() - m.seenAt > 600e3) { m.seenAt = Date.now(); this.save(); }
+  }
+  // One live invite per member: a new one replaces the last.
+  newInvite(memberId, ms) {
+    const token = crypto.randomBytes(32).toString('base64url');
+    for (const [k, i] of Object.entries(this.d.invites)) if (i.member === memberId) delete this.d.invites[k];
+    this.d.invites[sha(token)] = { member: memberId, createdAt: Date.now(), expiresAt: Date.now() + ms };
+    this.save();
+    return token;
+  }
+  invite(token) {
+    if (!token) return null;
+    const hash = sha(token), i = this.d.invites[hash];
+    const m = i && i.expiresAt > Date.now() && this.member(i.member);
+    return m ? { hash, member: m } : null;
+  }
+  inviteByHash(hash) {
+    const i = this.d.invites[hash];
+    const m = i && i.expiresAt > Date.now() && this.member(i.member);
+    return m ? { hash, member: m } : null;
+  }
+  inviteOf(memberId) {
+    return Object.values(this.d.invites).find((i) => i.member === memberId && i.expiresAt > Date.now()) || null;
+  }
+  endInvite(hash) { if (delete this.d.invites[hash]) this.save(); }
+
+  // API keys for api.<domain>. Only the hash is kept; `hint` is the last four characters,
+  // enough to tell keys apart in a list.
+  newApiKey(owner, name, scopes, ms) {
+    const token = 'sph_' + crypto.randomBytes(32).toString('base64url');
+    const now = Date.now();
+    this.prune();
+    this.d.apikeys[sha(token)] = { id: crypto.randomBytes(8).toString('hex'), name, scopes, owner: String(owner),
+      hint: token.slice(-4), createdAt: now, expiresAt: ms ? now + ms : null, lastUsedAt: null, uses: 0 };
+    this.save();
+    return token;
+  }
+  apiKey(token) {
+    if (typeof token !== 'string' || !/^sph_[A-Za-z0-9_-]{43}$/.test(token)) return null;
+    const k = this.d.apikeys[sha(token)];
+    return k && (!k.expiresAt || k.expiresAt > Date.now()) ? k : null;
+  }
+  // Use count is kept in memory and written with "last used" at most once a minute.
+  touchApiKey(k) {
+    k.uses = (k.uses || 0) + 1;
+    if (!k.lastUsedAt || Date.now() - k.lastUsedAt > 60e3) { k.lastUsedAt = Date.now(); this.save(); }
+  }
+  apiKeysOf(owner) {
+    const now = Date.now();
+    return Object.values(this.d.apikeys).filter((k) => k.owner === String(owner) && (!k.expiresAt || k.expiresAt > now));
+  }
+  endApiKey(owner, id) {
+    const hit = Object.entries(this.d.apikeys).find(([, k]) => k.id === id && k.owner === String(owner));
+    if (hit) { delete this.d.apikeys[hit[0]]; this.save(); }
     return !!hit;
   }
 }
