@@ -22,8 +22,12 @@ Cloudflare Tunnel, but nothing in it is specific to that domain: copy
 - **Portal session** (`__Secure-sphere`, cookie on `.spherein.space`, 14 days). The gateway
   strips it before anything reaches a site, and strips any `X-Sphere-Auth` a visitor sends.
 - **Signed in at the portal** → every proxied request carries `X-Sphere-Auth`
-  (`src/assertion.js`), which the site verifies and treats as signed in. Verifiers to copy
-  into a site: `clients/sphere_auth.py`, `clients/sphere-auth.mjs`.
+  (`src/assertion.js`), which the site verifies and treats as signed in. The verifiers
+  (`clients/sphere_auth.py`, `clients/sphere-auth.mjs`, `clients/rust/sphere_auth.rs`; v2 only,
+  host pinned, 120 s lifetime cap, `amr` required) are the single source: each site keeps a
+  vendored copy, listed in `clients/consumers.json`. Edit only the file in `clients/`, then
+  `npm run clients:sync`; `npm run clients:check` (also part of `npm test`) fails when a copy
+  drifts. `npm run clients:test` tests the JS, Python and Rust versions.
   - `v2` (per site, `"assertion": "v2"`): Ed25519. The gateway makes a fresh key pair on
     every start, keeps the private half in memory only, and writes the public half to
     `%LOCALAPPDATA%\sphere-auth\signing.pub`, which the verifiers read on every check. A site

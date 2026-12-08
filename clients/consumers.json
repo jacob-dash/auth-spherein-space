@@ -1,0 +1,17 @@
+{
+  "_": "Every vendored copy of a verifier in clients/. Paths are relative to the folder that holds this repo (the sites sit next to it). npm run clients:check fails when a copy drifts; npm run clients:sync rewrites them.",
+  "consumers": [
+    { "file": "sphere_auth.py", "dest": "AnimeViewer/sphere_auth.py" },
+    { "file": "sphere_auth.py", "dest": "manga-spherein-space/sphere_auth.py" },
+    { "file": "sphere_auth.py", "dest": "west-spherein-space/sphere_auth.py" },
+    { "file": "sphere_auth.py", "dest": "waifu/app/sphere_auth.py" },
+    { "file": "sphere-auth.mjs", "dest": "NewsMap/server/sphere-auth.js" },
+    { "file": "sphere-auth.mjs", "dest": "Flights/src/sphere-auth.js" },
+    { "file": "sphere-auth.mjs", "dest": "vpn-spherein-space/src/sphere-auth.mjs" },
+    { "file": "rust/sphere_auth.rs", "dest": "Flights/rust/app/src/sphere_auth.rs" },
+    { "file": "rust/sphere_auth.rs", "dest": "Hytale-V/meridian/orbi/src/sphere_auth.rs" },
+    { "file": "rust/sphere_auth.rs", "dest": "music-spherein-space/src/sphere_auth.rs" },
+    { "file": "rust/sphere_auth.rs", "dest": "vpn-spherein-space/rust/src/sphere_auth.rs" },
+    { "file": "rust/sphere_auth.rs", "dest": "Zenith/panel/src/sphere_auth.rs" }
+  ]
+}

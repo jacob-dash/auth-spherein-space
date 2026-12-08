@@ -1,0 +1,15 @@
+# Only for testing the canonical sphere_auth.rs on its own: cargo test --manifest-path clients/rust/Cargo.toml
+# Sites vendor the file itself (see clients/consumers.json); nothing depends on this crate.
+[package]
+name = "sphere-auth-client"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "sphere_auth.rs"
+
+[dependencies]
+ring = "0.17"
+base64 = "0.22"
+serde_json = "1"
