@@ -29,9 +29,24 @@
 // Only sites marked "guests": true can be shared, and the verifiers in clients/ turn
 // guests away unless the site asks for them.
 //
+// A guest link may cover several sites: it then opens on the portal (/pass/<token>), which
+// links to each site's own /.sphere/pass/<token>.
+//
+// People (members) are guests with a name and a passkey of their own: the portal adds them
+// with a chosen set of sites (only "guests": true ones) and an optional end date, and hands
+// out a one-time invite link (/invite/<token>) where they make the passkey. They sign in on
+// the same page as you; the sites get the same assertion a guest link gives (your GitHub id,
+// amr ["guest", "member"], login "guest"), and nothing else on the portal is theirs.
+//
+// API keys (made in the portal) open api.<domain>, which this process answers itself:
+// see src/api.js.
+//
 // Cross-site requests (a POST, or a websocket, whose Origin is not the site itself) go
 // through without the visitor's identity: every site shares the portal cookie, so one
 // site with a script-injection bug could otherwise act as you on all the others.
+//
+// Every request is logged as one structured event and gets a fresh W3C traceparent for the
+// site, its trace id returned as X-Request-Id (src/telemetry.js; `requestLog` in the config).
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -44,7 +59,10 @@ import {
 import { HEADER, sign, signV2 } from './assertion.js';
 import { proxyHttp, proxyUpgrade, smuggledBody } from './proxy.js';
 import { DATA_DIR, State, github, sharedKey, signingKeys } from './store.js';
-import { linkPage, loginPage, passPage, portalPage } from './pages.js';
+import { invitePage, linkPage, loginPage, memberPage, passLandingPage, passPage, portalPage } from './pages.js';
+import { SCOPES, createApi } from './api.js';
+import * as telemetry from './telemetry.js';
+import { TRACE, TRACE_HEADERS } from './telemetry.js';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const CFG = JSON.parse(fs.readFileSync(process.env.SPHERE_AUTH_CONFIG || path.join(ROOT, 'sphere.config.json'), 'utf8'));
@@ -52,6 +70,9 @@ const AUTH = CFG.authHost.toLowerCase();
 const ORIGIN = `https://${AUTH}`;
 const RP_ID = CFG.domain;
 const SITES = new Map(CFG.sites.map((s) => [s.host.toLowerCase(), s]));
+// api.<domain>: answered here, not proxied (src/api.js). Optional.
+const API = String(CFG.apiHost || '').toLowerCase();
+if (API && (SITES.has(API) || API === AUTH)) throw new Error('apiHost must not also be a site or the portal');
 // Fetched by browsers without cookies (a page saved to the home screen) or by crawlers.
 const ALWAYS_OPEN = ['/favicon.ico', '/robots.txt', '/manifest.json', '/manifest.webmanifest'];
 for (const s of SITES.values()) {
@@ -91,6 +112,12 @@ const PASS = '__Host-sphere-pass';
 const PASS_PATH = '/.sphere/pass/';
 const PASS_HOURS = [1, 24, 24 * 7, 24 * 30];
 const PASSES_MAX = 50;
+// People (members) and their invites; API keys.
+const MEMBER_DAYS = [0, 7, 30, 90, 365];         // 0: no end date
+const MEMBERS_MAX = 50;
+const INVITE_TTL = 7 * 86400e3;
+const APIKEY_DAYS = [0, 30, 90, 365];
+const APIKEYS_MAX = 25;
 
 const STATIC = {
   '/static/app.js': ['public/app.js', 'text/javascript'],
@@ -194,6 +221,29 @@ function sessionOf(req) {
   return null;
 }
 
+// A person you added (People in the portal), signed in with their own passkey. Never an owner
+// session: their user id is "m:<id>", which ALLOWED never holds.
+function memberOf(req) {
+  for (const token of cookieValues(req, SESSION)) {
+    const s = state.session(token);
+    if (!s || !s.userId.startsWith('m:')) continue;
+    const m = state.member(s.userId.slice(2));
+    if (m && ALLOWED.has(m.owner)) return { ...s, token, member: m };
+  }
+  return null;
+}
+// What a member is on one site: a guest (sites already limit guests), if the site is theirs.
+function memberOn(req, host) {
+  const sitecfg = SITES.get(host);
+  if (!sitecfg?.guests) return null;
+  const ms = memberOf(req);
+  if (!ms || !ms.member.hosts.includes(host)) return null;
+  state.touchMember(ms.member);
+  return { userId: ms.member.owner, login: 'guest', amr: ['guest', 'member'], member: ms.member.id };
+}
+// Sites a member may open right now (shareable, not hidden).
+const memberSites = (m) => m.hosts.map((h) => SITES.get(h)).filter((x) => x && x.guests && !x.hidden);
+
 function startFlow(res, data) {
   const id = crypto.randomBytes(24).toString('base64url');
   const now = Date.now();
@@ -242,7 +292,21 @@ function signIn(req, res, user, amr, rd) {
   return safeReturn(rd);
 }
 
+// A member's session never outlives their end date. Back to the site they came from if it is
+// one of theirs, else their own page on the portal.
+function memberSignIn(req, res, m, rd) {
+  const days = m.expiresAt ? Math.min(CFG.sessionDays, Math.max(0, (m.expiresAt - Date.now()) / 86400e3)) : CFG.sessionDays;
+  const token = state.newSession(`m:${m.id}`, m.name, ['passkey', 'member'], days, req.headers['user-agent']);
+  setCookie(res, SESSION, token, { maxAge: Math.round(days * 86400), domain: CFG.domain });
+  endFlow(req, res);
+  state.touchMember(m);
+  log(`member ${m.id} signed in from ${clientIp(req)}`);
+  const back = safeReturn(rd);
+  return m.hosts.includes(new URL(back).hostname) ? back : `${ORIGIN}/`;
+}
+
 function log(msg) { console.log(new Date().toISOString(), msg); }
+telemetry.setup({ dataDir: DATA_DIR, days: CFG.requestLog?.days, enabled: CFG.requestLog?.enabled !== false, logger: log });
 
 // ---------- GitHub ----------
 async function githubStart(req, res, url) {
@@ -324,7 +388,11 @@ async function loginVerify(req, res) {
   if (!flow?.challenge) return json(res, 400, { error: 'This sign-in expired. Reload and try again.' });
   const body = await readJson(req).catch(() => null);
   const cred = body && state.credential(body.id);
-  if (!cred || !ALLOWED.has(cred.userId) || (flow.pending && flow.pending.id !== cred.userId)) {
+  // A member's passkey: only on its own (never as GitHub's second half), only while they may sign in.
+  const member = cred?.userId.startsWith('m:') ? state.member(cred.userId.slice(2)) : null;
+  const ownerKey = cred && ALLOWED.has(cred.userId);
+  if (!cred || (!ownerKey && !(member && ALLOWED.has(member.owner) && !flow.pending))
+      || (flow.pending && flow.pending.id !== cred.userId)) {
     failed(req);
     return json(res, 400, { error: 'That security key is not registered here.' });
   }
@@ -345,6 +413,7 @@ async function loginVerify(req, res) {
   cred.counter = v.authenticationInfo.newCounter;
   cred.lastUsedAt = Date.now();
   state.save();
+  if (member) return json(res, 200, { ok: true, next: memberSignIn(req, res, member, flow.rd) });
   const u = state.user(cred.userId);
   const amr = flow.pending ? ['github', 'hwk'] : ['hwk'];
   json(res, 200, { ok: true, next: signIn(req, res, { id: cred.userId, login: u.login }, amr, flow.rd) });
@@ -558,25 +627,36 @@ async function me(s) {
     sites: visible.map(({ host, name, description, mode, icon, guests }, i) => ({ url: `https://${host}/`, host, name, description, mode,
       icon: icon ? `/site-icon/${host}` : null, up: status[i].up, share: guests })),
     passes: canApprove(s) ? state.passesOf(s.userId).sort((a, b) => b.createdAt - a.createdAt).map(publicPass) : [],
+    members: canApprove(s) ? state.membersOf(s.userId).sort((a, b) => b.createdAt - a.createdAt).map(publicMember) : [],
+    apikeys: canApprove(s) ? state.apiKeysOf(s.userId).sort((a, b) => b.createdAt - a.createdAt).map(publicApiKey) : [],
+    scopes: SCOPES, api: API ? `https://${API}` : null,
   };
 }
 
 // ---------- guest links ----------
-function publicPass({ id, host, label, createdAt, expiresAt, uses, seenAt }) {
-  return { id, host, site: SITES.get(host)?.name || host, label, createdAt, expiresAt, uses: uses || 0, seenAt };
+function publicPass({ id, hosts, label, createdAt, expiresAt, uses, seenAt }) {
+  return { id, hosts, site: hosts.map((h) => SITES.get(h)?.name || h).join(', '), label, createdAt, expiresAt, uses: uses || 0, seenAt };
+}
+// The apps a request names (hosts: [...], or the older host: "..."), each shareable, no repeats. Null: not usable.
+function shareableHosts(body) {
+  const list = Array.isArray(body.hosts) ? body.hosts : body.host ? [body.host] : [];
+  const out = [...new Set(list.slice(0, 50).map((h) => String(h || '').toLowerCase()))];
+  return out.length && out.every((h) => SITES.get(h)?.guests && !SITES.get(h).hidden) ? out : null;
 }
 
 async function passCreate(req, res, s) {
   if (!canApprove(s)) return json(res, 403, { error: WEAK });
-  const { host, label, hours } = await readJson(req).catch(() => ({}));
-  const sitecfg = SITES.get(String(host || '').toLowerCase());
-  if (!sitecfg || sitecfg.hidden || !sitecfg.guests) return json(res, 400, { error: 'Pick an app to share.' });
+  const body = await readJson(req).catch(() => ({}));
+  const { label, hours } = body;
+  const hosts = shareableHosts(body);
+  if (!hosts) return json(res, 400, { error: 'Pick the apps to share.' });
   if (!PASS_HOURS.includes(Number(hours))) return json(res, 400, { error: 'Pick how long the link works.' });
   if (state.passesOf(s.userId).length >= PASSES_MAX) return json(res, 409, { error: 'Too many guest links. Turn some off first.' });
   const clean = String(label || '').trim().slice(0, 40);
-  const token = state.newPass(s.userId, sitecfg.host.toLowerCase(), clean, Number(hours) * 3600e3);
-  log(`${s.login} made a guest link for ${sitecfg.host}${clean ? ` (${clean})` : ''}, ${hours} h`);
-  json(res, 200, { ok: true, url: `https://${sitecfg.host.toLowerCase()}${PASS_PATH}${token}` });
+  const token = state.newPass(s.userId, hosts, clean, Number(hours) * 3600e3);
+  log(`${s.login} made a guest link for ${hosts.join(', ')}${clean ? ` (${clean})` : ''}, ${hours} h`);
+  // One app: straight to it. Several: a page on the portal that opens each (the cookie is per site).
+  json(res, 200, { ok: true, url: hosts.length === 1 ? `https://${hosts[0]}${PASS_PATH}${token}` : `${ORIGIN}/pass/${token}` });
 }
 
 // Opening a guest link on the site it names: leave the cookie and go to the front page.
@@ -587,7 +667,7 @@ function passRedeem(req, res, host) {
   });
   if (limited(req)) return page(429, 'Too many tries from here. Wait a few minutes and open the link again.');
   const p = /^[A-Za-z0-9_-]{40,60}$/.test(token) ? state.pass(token) : null;
-  if (!p || p.host !== host || !ALLOWED.has(p.userId) || !SITES.get(host).guests) {
+  if (!p || !p.hosts.includes(host) || !ALLOWED.has(p.userId) || !SITES.get(host).guests) {
     failed(req);
     return page(410, 'This link has expired or was turned off. Ask for a new one.');
   }
@@ -601,9 +681,143 @@ function passRedeem(req, res, host) {
 function guestOf(req, host) {
   if (!SITES.get(host)?.guests) return null;
   const p = state.pass(cookies(req)[PASS]);
-  if (!p || p.host !== host || !ALLOWED.has(p.userId)) return null;
+  if (!p || !p.hosts.includes(host) || !ALLOWED.has(p.userId)) return null;
   state.touchPass(p, false);
   return { userId: p.userId, login: 'guest', amr: ['guest'], guest: p.id };
+}
+
+// A guest link for several apps opens here first: one button per app, each leaving that
+// app's own cookie. Nothing else on the portal is reachable with it.
+function passLanding(req, res, token) {
+  if (limited(req)) return send(res, 429, passLandingPage({ error: 'Too many tries from here. Wait a few minutes and open the link again.' }));
+  const p = /^[A-Za-z0-9_-]{40,60}$/.test(token) ? state.pass(token) : null;
+  const apps = p && ALLOWED.has(p.userId) ? p.hosts.map((h) => SITES.get(h)).filter((x) => x?.guests && !x.hidden) : [];
+  if (!apps.length) { failed(req); return send(res, 410, passLandingPage({ error: 'This link has expired or was turned off. Ask for a new one.' })); }
+  send(res, 200, passLandingPage({ expiresAt: p.expiresAt,
+    apps: apps.map((x) => ({ name: x.name, description: x.description, url: `https://${x.host.toLowerCase()}${PASS_PATH}${token}` })) }));
+}
+
+// ---------- people (members) ----------
+function publicMember(m) {
+  const now = Date.now();
+  return { id: m.id, name: m.name, hosts: m.hosts, sites: memberSites(m).map((x) => x.name), createdAt: m.createdAt,
+    expiresAt: m.expiresAt, seenAt: m.seenAt, active: !m.expiresAt || m.expiresAt > now,
+    passkeys: state.credentialsOf(`m:${m.id}`).length, invitePending: !!state.inviteOf(m.id) };
+}
+const cleanName = (v) => String(v || '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 40);
+
+async function memberApi(req, res, s, action) {
+  if (!canApprove(s)) return json(res, 403, { error: WEAK });
+  const body = await readJson(req).catch(() => ({}));
+  const inviteUrl = (id) => `${ORIGIN}/invite/${state.newInvite(id, INVITE_TTL)}`;
+  if (action === 'create') {
+    const name = cleanName(body.name), hosts = shareableHosts(body), days = Number(body.days ?? 0);
+    if (!name) return json(res, 400, { error: 'Give them a name.' });
+    if (!hosts) return json(res, 400, { error: 'Pick at least one app.' });
+    if (!MEMBER_DAYS.includes(days)) return json(res, 400, { error: 'Pick how long their access lasts.' });
+    if (state.membersOf(s.userId).length >= MEMBERS_MAX) return json(res, 409, { error: 'Too many people. Remove someone first.' });
+    const m = state.newMember(s.userId, name, hosts, days * 86400e3);
+    log(`${s.login} added member ${m.id} for ${hosts.join(', ')}`);
+    return json(res, 200, { ok: true, member: publicMember(m), invite: inviteUrl(m.id) });
+  }
+  const m = state.membersOf(s.userId).find((x) => x.id === String(body.id || ''));
+  if (!m) return json(res, 404, { error: 'No such person.' });
+  if (action === 'update') {
+    const change = {};
+    if (body.name !== undefined) { change.name = cleanName(body.name); if (!change.name) return json(res, 400, { error: 'Give them a name.' }); }
+    if (body.hosts !== undefined) { change.hosts = shareableHosts(body); if (!change.hosts) return json(res, 400, { error: 'Pick at least one app.' }); }
+    if (body.days !== undefined) {
+      const days = Number(body.days);
+      if (!MEMBER_DAYS.includes(days)) return json(res, 400, { error: 'Pick how long their access lasts.' });
+      change.ms = days * 86400e3;
+    }
+    state.updateMember(s.userId, m.id, change);
+    log(`${s.login} changed member ${m.id}`);
+    return json(res, 200, { ok: true, member: publicMember(m) });
+  }
+  if (action === 'invite') {
+    if (!state.member(m.id)) return json(res, 409, { error: 'Their access has ended. Extend it first.' });
+    log(`${s.login} made a new invite for member ${m.id}`);
+    return json(res, 200, { ok: true, invite: inviteUrl(m.id) });
+  }
+  if (action === 'remove') {
+    state.removeMember(s.userId, m.id);
+    log(`${s.login} removed member ${m.id}`);
+    return json(res, 200, { ok: true });
+  }
+  return json(res, 404, { error: 'Not found' });
+}
+
+// Opening an invite: the page offers to make a passkey. The invite itself goes into a sign-in
+// flow (a __Host- cookie), so the page's script never handles it.
+function inviteOpen(req, res, token) {
+  if (limited(req)) return send(res, 429, invitePage({ error: 'Too many tries from here. Wait a few minutes and open the link again.' }));
+  const inv = /^[A-Za-z0-9_-]{40,60}$/.test(token) ? state.invite(token) : null;
+  if (!inv) { failed(req); return send(res, 410, invitePage({ error: 'This invite has expired or was replaced by a newer one. Ask for a new link.' })); }
+  if (tooMany(req, 'flow', 30)) return send(res, 429, invitePage({ error: TOO_MANY }));
+  startFlow(res, { invite: inv.hash });
+  send(res, 200, invitePage({ name: inv.member.name, apps: memberSites(inv.member).map((x) => x.name) }));
+}
+
+async function inviteOptions(req, res) {
+  const flow = flowOf(req), inv = flow?.invite && state.inviteByHash(flow.invite);
+  if (!inv) return json(res, 400, { error: 'This invite expired. Open the link again.' });
+  const m = inv.member;
+  const opts = await generateRegistrationOptions({
+    rpName: 'spherein.space', rpID: RP_ID, userName: m.name, userDisplayName: m.name,
+    userID: Buffer.from(m.webauthnId, 'base64url'), attestationType: 'none',
+    excludeCredentials: state.credentialsOf(`m:${m.id}`).map((c) => ({ id: c.id, transports: c.transports })),
+    authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
+  });
+  flow.challenge = opts.challenge;
+  json(res, 200, opts);
+}
+
+async function inviteVerify(req, res) {
+  const flow = flowOf(req), inv = flow?.invite && state.inviteByHash(flow.invite);
+  if (limited(req)) return json(res, 429, { error: 'Too many failed attempts. Try again in a few minutes.' });
+  if (!inv || !flow.challenge) return json(res, 400, { error: 'This invite expired. Open the link again.' });
+  const body = await readJson(req).catch(() => null);
+  let v;
+  try {
+    v = await verifyRegistrationResponse({ response: body?.response, expectedChallenge: flow.challenge,
+      expectedOrigin: ORIGIN, expectedRPID: RP_ID, requireUserVerification: true });
+  } catch (e) { failed(req); return json(res, 400, { error: `The passkey could not be saved: ${e.message}` }); }
+  flow.challenge = null;
+  if (!v.verified) { failed(req); return json(res, 400, { error: 'The passkey could not be saved.' }); }
+  const m = inv.member, c = v.registrationInfo.credential;
+  state.addCredential({ id: c.id, publicKey: Buffer.from(c.publicKey).toString('base64url'), counter: c.counter,
+    transports: c.transports || [], userId: `m:${m.id}`, login: m.name, name: device(req.headers['user-agent']),
+    aaguid: v.registrationInfo.aaguid, createdAt: Date.now(), lastUsedAt: Date.now() });
+  state.endInvite(inv.hash);
+  log(`member ${m.id} saved a passkey`);
+  json(res, 200, { ok: true, next: memberSignIn(req, res, m, null) });
+}
+
+// ---------- API keys ----------
+function publicApiKey({ id, name, scopes, hint, createdAt, expiresAt, lastUsedAt, uses }) {
+  return { id, name, scopes, hint, createdAt, expiresAt, lastUsedAt, uses: uses || 0 };
+}
+async function apiKeyApi(req, res, s, action) {
+  if (!canApprove(s)) return json(res, 403, { error: WEAK });
+  const body = await readJson(req).catch(() => ({}));
+  if (action === 'create') {
+    const name = cleanName(body.name), days = Number(body.days ?? 0);
+    const scopes = [...new Set(Array.isArray(body.scopes) ? body.scopes.map(String) : [])];
+    if (!name) return json(res, 400, { error: 'Name the key, e.g. after what will use it.' });
+    if (!scopes.length || !scopes.every((x) => x in SCOPES)) return json(res, 400, { error: 'Pick at least one scope.' });
+    if (!APIKEY_DAYS.includes(days)) return json(res, 400, { error: 'Pick how long the key works.' });
+    if (state.apiKeysOf(s.userId).length >= APIKEYS_MAX) return json(res, 409, { error: 'Too many API keys. Revoke some first.' });
+    const key = state.newApiKey(s.userId, name, scopes, days * 86400e3);
+    log(`${s.login} made an API key (${scopes.join(', ')})`);
+    return json(res, 200, { ok: true, key });
+  }
+  if (action === 'revoke') {
+    const ok = state.endApiKey(s.userId, String(body.id || ''));
+    if (ok) log(`${s.login} revoked an API key`);
+    return json(res, ok ? 200 : 404, ok ? { ok } : { error: 'No such key.' });
+  }
+  return json(res, 404, { error: 'Not found' });
 }
 
 async function portal(req, res, url) {
@@ -617,10 +831,27 @@ async function portal(req, res, url) {
   if (req.method === 'POST' && req.headers.origin !== ORIGIN) return json(res, 403, { error: 'forbidden' });
 
   const s = sessionOf(req);
-  if (p === '/' && req.method === 'GET') return s ? send(res, 200, portalPage()) : redirect(res, '/login');
+  const ms = s ? null : memberOf(req);
+  if (s) req[TRACE].auth = s.amr.join('+');
+  else if (ms) req[TRACE].auth = 'member';
+  if (p === '/' && req.method === 'GET') {
+    if (s) return send(res, 200, portalPage());
+    if (ms) {
+      const list = memberSites(ms.member), status = await Promise.all(list.map(probe));
+      return send(res, 200, memberPage({ name: ms.member.name, expiresAt: ms.member.expiresAt,
+        apps: list.map((x, i) => ({ name: x.name, description: x.description, host: x.host.toLowerCase(), icon: !!x.icon, up: status[i].up })) }));
+    }
+    return redirect(res, '/login');
+  }
+  if (p.startsWith('/pass/') && req.method === 'GET') return passLanding(req, res, p.slice('/pass/'.length));
+  if (p.startsWith('/invite/') && req.method === 'GET') return inviteOpen(req, res, p.slice('/invite/'.length));
+  if (p === '/invite/options' && req.method === 'POST') return inviteOptions(req, res);
+  if (p === '/invite/verify' && req.method === 'POST') return inviteVerify(req, res);
   if (p === '/login' && req.method === 'GET') {
     const rd = url.searchParams.get('rd');
     if (s && url.searchParams.get('step') !== 'key') return redirect(res, safeReturn(rd));
+    // A member is already in: back to the site if it is theirs, else their page (it says what they can open).
+    if (ms) { const back = safeReturn(rd); return redirect(res, ms.member.hosts.includes(new URL(back).hostname) ? back : '/'); }
     const step = url.searchParams.get('step') === 'key' && flowOf(req)?.pending ? 'key' : 'start';
     const pending = flowOf(req)?.pending;
     return send(res, 200, loginPage({ step, github: !!github(), login: pending?.login, id: pending?.id,
@@ -642,8 +873,17 @@ async function portal(req, res, url) {
   }
   if (p === '/logout' && req.method === 'POST') {
     if (s) { state.endSession(s.token); log(`signed out ${s.login}`); }
+    if (ms) { state.endSession(ms.token); log(`member ${ms.member.id} signed out`); }
     setCookie(res, SESSION, '', { maxAge: 0, domain: CFG.domain });
     return json(res, 200, { ok: true });
+  }
+  // A member's page shows the icons of their own apps, fetched as a guest.
+  if (ms && p.startsWith('/site-icon/') && req.method === 'GET') {
+    const host = p.slice('/site-icon/'.length), sitecfg = SITES.get(host);
+    if (!sitecfg || !memberSites(ms.member).includes(sitecfg)) return send(res, 404, '', 'text/plain');
+    const ic = await siteIcon(sitecfg, { userId: ms.member.owner, login: 'guest', amr: ['guest', 'member'] });
+    if (!ic?.body) return send(res, 404, '', 'text/plain');
+    return send(res, 200, ic.body, ic.type, { 'cache-control': 'private, max-age=3600', 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'" });
   }
 
   if (!s) return json(res, 401, { error: 'Not signed in.' });
@@ -675,6 +915,10 @@ async function portal(req, res, url) {
     if (ok) log(`${s.login} turned off a guest link`);
     return json(res, ok ? 200 : 404, ok ? { ok } : { error: 'No such link.' });
   }
+  const people = /^\/api\/members\/(create|update|invite|remove)$/.exec(p);
+  if (people && req.method === 'POST') return memberApi(req, res, s, people[1]);
+  const keyAction = /^\/api\/apikeys\/(create|revoke)$/.exec(p);
+  if (keyAction && req.method === 'POST') return apiKeyApi(req, res, s, keyAction[1]);
   if (p === '/api/device/check' && req.method === 'POST') return deviceCheck(req, res, s);
   if (p === '/api/device/approve' && req.method === 'POST') return deviceApprove(req, res, s);
   if (p === '/webauthn/register/options' && req.method === 'POST') return registerOptions(req, res, s);
@@ -719,8 +963,9 @@ function siteHeaders(req, site, s) {
   if (!kept) delete req.headers.cookie;
   for (const k of Object.keys(req.headers)) {
     const n = k.replace(/_/g, '-');
-    if (n !== k || SPOOFABLE.has(n) || n.startsWith('x-sphere-')) delete req.headers[k];
+    if (n !== k || SPOOFABLE.has(n) || n.startsWith('x-sphere-') || TRACE_HEADERS.includes(n)) delete req.headers[k];
   }
+  if (req[TRACE]) extra.traceparent = telemetry.traceparent(req[TRACE]);
   extra['x-forwarded-host'] = site.host.toLowerCase();
   extra['x-forwarded-proto'] = 'https';
   const ip = clientIp(req);
@@ -741,7 +986,9 @@ function siteHeaders(req, site, s) {
 // so a page a signed-in visitor got (or anything a site marked public behind the wall)
 // would be handed to the next visitor without the gateway being asked.
 const PORTAL_COOKIES = new Set([SESSION.toLowerCase(), FLOW.toLowerCase(), PASS.toLowerCase()]);
-function siteResponse(headers, edgeCache = true) {
+function siteResponse(headers, edgeCache = true, traceId) {
+  delete headers['x-request-id'];
+  if (traceId) headers['x-request-id'] = traceId;
   if (headers['set-cookie']) {
     headers['set-cookie'] = [].concat(headers['set-cookie'])
       .filter((c) => !PORTAL_COOKIES.has(String(c).split('=')[0].trim().toLowerCase()));
@@ -775,7 +1022,7 @@ function crossSite(req, host, upgrade = false) {
 // The visitor, as far as this request may act for them.
 function visitorOf(req, sitecfg, host, upgrade = false) {
   if (crossSite(req, host, upgrade)) return null;
-  return sessionOf(req) || (sitecfg.mode !== 'public' ? guestOf(req, host) : null);
+  return sessionOf(req) || (sitecfg.mode !== 'public' ? memberOn(req, host) || guestOf(req, host) : null);
 }
 
 // The path exactly as the site will get it, when the sign-in wall has to decide on it.
@@ -824,10 +1071,13 @@ function siteReturn(host, url) {
 
 function site(req, res, url, host) {
   const sitecfg = SITES.get(host);
+  const t = req[TRACE];
   // A GET/HEAD/OPTIONS with a body is how a second request gets smuggled past the wall.
-  if (smuggledBody(req)) return send(res, 400, 'Bad request', 'text/plain', { connection: 'close' });
-  if (url.pathname.startsWith(PASS_PATH) && (req.method === 'GET' || req.method === 'HEAD')) return passRedeem(req, res, host);
+  if (smuggledBody(req)) return (t.outcome = 'refused'), send(res, 400, 'Bad request', 'text/plain', { connection: 'close' });
+  if (url.pathname.startsWith(PASS_PATH) && (req.method === 'GET' || req.method === 'HEAD')) return (t.outcome = 'guest_link'), passRedeem(req, res, host);
   const s = visitorOf(req, sitecfg, host);
+  if (s) t.auth = s.amr.join('+');
+  t.outcome = 'redirect';
   const here = `https://${host}${req.url}`;
   if (url.pathname === '/.sphere/login') return redirect(res, `${ORIGIN}/login?rd=${encodeURIComponent(`https://${host}/`)}`);
   if (url.pathname === '/.sphere/portal') return redirect(res, `${ORIGIN}/`);
@@ -835,7 +1085,16 @@ function site(req, res, url, host) {
     return redirect(res, `${ORIGIN}/login?rd=${encodeURIComponent(siteReturn(host, url))}`);
   }
   if (sitecfg.mode === 'enforce' && !s && !isOpen(sitecfg, req)) {
-    if (req.method === 'GET' && String(req.headers.accept || '').includes('text/html')) {
+    t.outcome = 'wall';
+    const html = req.method === 'GET' && String(req.headers.accept || '').includes('text/html');
+    // A member signed in for other apps: sending them to sign in again would only loop.
+    if (html && memberOf(req)) {
+      return send(res, 403, passPage({ title: 'No access', error: `Your access doesn't include ${sitecfg.name}. Ask for it to be added.`,
+        origin: ORIGIN, back: `${ORIGIN}/` }), 'text/html; charset=utf-8', {
+        'content-security-policy': `default-src 'none'; style-src ${ORIGIN}; img-src ${ORIGIN}; base-uri 'none'; frame-ancestors 'none'`,
+      });
+    }
+    if (html) {
       return redirect(res, `${ORIGIN}/login?rd=${encodeURIComponent(here)}`);
     }
     return json(res, 401, { error: 'Sign in at ' + ORIGIN });
@@ -843,24 +1102,41 @@ function site(req, res, url, host) {
   // The edge may keep what everyone gets alike: a public site, an open path, or an sso
   // site's page for someone not signed in.
   const edgeCache = sitecfg.mode === 'public' || isOpen(sitecfg, req) || (sitecfg.mode === 'sso' && !s);
-  proxyHttp(req, res, sitecfg.upstream, siteHeaders(req, sitecfg, s), (h) => siteResponse(h, edgeCache));
+  t.outcome = 'proxy';
+  proxyHttp(req, res, sitecfg.upstream, siteHeaders(req, sitecfg, s), (h) => siteResponse(h, edgeCache, t.traceId), t);
 }
 
 // Only origin-form targets ("/path?query"). An absolute one ("GET http://vault.../ HTTP/1.1")
 // names a host other than the Host header, and two sites share an upstream.
 const originForm = (req) => String(req.url || '').startsWith('/');
 
+// What the request log needs to know about a request once it is over.
+function logged(req, host, extra) {
+  const sitecfg = SITES.get(host);
+  telemetry.finish(req, { host: host === AUTH || (API && host === API) || sitecfg ? host : 'unknown',
+    secret: sitecfg ? (p) => (p.startsWith(PASS_PATH) ? `${PASS_PATH}:token` : !!openFromFile(sitecfg)?.has(p)) : null,
+    device: req.headers['user-agent'] ? device(String(req.headers['user-agent'])) : undefined, ...extra });
+}
+
+const api = API ? createApi({ host: API, authOrigin: ORIGIN, sites: CFG.sites, state, probe, dataDir: DATA_DIR,
+  onEvent: telemetry.onEvent, root: ROOT, log }) : null;
+
 const server = http.createServer(async (req, res) => {
   const host = String(req.headers.host || '').toLowerCase().replace(/:\d+$/, '');
-  if (!originForm(req)) return send(res, 400, 'Bad request', 'text/plain');
+  const t = telemetry.begin(req, res);
+  res.once('close', () => logged(req, host, { status: res.statusCode, aborted: !res.writableFinished }));
+  if (!originForm(req)) return (t.outcome = 'refused'), send(res, 400, 'Bad request', 'text/plain');
   let url;
-  try { url = new URL(req.url, `https://${host || AUTH}`); } catch { return send(res, 400, 'Bad request', 'text/plain'); }
+  try { url = new URL(req.url, `https://${host || AUTH}`); } catch { return (t.outcome = 'refused'), send(res, 400, 'Bad request', 'text/plain'); }
   try {
-    if (host === AUTH) return await portal(req, res, url);
+    if (host === AUTH) { t.outcome = 'portal'; return await portal(req, res, url); }
+    if (api && host === API) { t.outcome = 'api'; return await api.handle(req, res, url, t); }
     if (SITES.has(host)) return site(req, res, url, host);
+    t.outcome = 'unknown_host';
     send(res, 404, `Nothing is published at ${host}.`, 'text/plain');
   } catch (e) {
-    log(`error on ${host}${url.pathname}: ${e.stack || e}`);
+    t.error = 'gateway_error';
+    log(`error on ${host}${url.pathname} [${t.traceId}]: ${e.stack || e}`);
     if (!res.headersSent) send(res, 500, 'Something went wrong.', 'text/plain');
   }
 });
@@ -870,21 +1146,29 @@ const server = http.createServer(async (req, res) => {
 server.on('upgrade', (req, socket, head) => {
   socket.on('error', () => socket.destroy());
   const host = String(req.headers.host || '').toLowerCase().replace(/:\d+$/, '');
+  const t = telemetry.begin(req);
+  const written = socket.bytesWritten;
+  socket.once('close', () => logged(req, host, { websocket: true, status: t.status ?? 0, bytes: socket.bytesWritten - written }));
   try {
     const sitecfg = SITES.get(host);
-    if (!sitecfg || !originForm(req)) return socket.destroy();
+    if (!sitecfg || !originForm(req)) { t.outcome = sitecfg ? 'refused' : 'unknown_host'; return socket.destroy(); }
     if (smuggledBody(req, true)) {
+      t.outcome = 'refused'; t.status = 400;
       socket.end('HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\n\r\n');
       return;
     }
     const s = visitorOf(req, sitecfg, host, true);
+    if (s) t.auth = s.amr.join('+');
     if (sitecfg.mode === 'enforce' && !s && !isOpen(sitecfg, req)) {
+      t.outcome = 'wall'; t.status = 401;
       socket.end('HTTP/1.1 401 Unauthorized\r\nconnection: close\r\n\r\n');
       return;
     }
-    proxyUpgrade(req, socket, head, sitecfg.upstream, siteHeaders(req, sitecfg, s), siteResponse);
+    t.outcome = 'proxy';
+    proxyUpgrade(req, socket, head, sitecfg.upstream, siteHeaders(req, sitecfg, s), (h) => siteResponse(h, true, t.traceId), t);
   } catch (e) {
-    log(`error on upgrade to ${host}: ${e.stack || e}`);
+    t.error = 'gateway_error';
+    log(`error on upgrade to ${host} [${t.traceId}]: ${e.stack || e}`);
     socket.destroy();
   }
 });
