@@ -63,7 +63,8 @@ for (const s of SITES.values()) {
 }
 const ALLOWED = new Set(CFG.allowedGithubIds.map(String));
 // The shared HMAC key is only made (and kept) while some site still verifies v1.
-const KEY = [...SITES.values()].some((s) => s.assertion === 'v1') ? sharedKey() : null;
+// Public sites never get an assertion, so their (default) v1 doesn't count.
+const KEY = [...SITES.values()].some((s) => s.mode !== 'public' && s.assertion === 'v1') ? sharedKey() : null;
 const SIGNER = signingKeys();
 function assertion(site, s) {
   const who = { sub: s.userId, login: s.login, host: site.host.toLowerCase(), amr: s.amr };
@@ -517,7 +518,7 @@ function siteIcon(site, s) {
     const keep = (type, body) => { const r = { at: Date.now(), type, body }; icons.set(site.host, r); resolve(r); };
     if (!site.icon) return keep(null, null);
     const rq = http.get({ hostname: u.hostname === 'localhost' ? '127.0.0.1' : u.hostname, port: u.port || 80, path: site.icon,
-      headers: { host: site.host, [HEADER]: assertion(site, s) },
+      headers: { host: site.host, ...(site.mode === 'public' ? {} : { [HEADER]: assertion(site, s) }) },
       timeout: 3000 }, (r) => {
       const type = String(r.headers['content-type'] || '').split(';')[0];
       const chunks = []; let size = 0;
