@@ -1,5 +1,5 @@
 {
-  "_": "Every vendored copy of a verifier in clients/. Paths are relative to the folder that holds this repo (the sites sit next to it). npm run clients:check fails when a copy drifts; npm run clients:sync rewrites them.",
+  "_": "Every vendored copy of a shared file in clients/ (the auth verifiers and tv.js, the TV / remote-control script). Paths are relative to the folder that holds this repo (the sites sit next to it). npm run clients:check fails when a copy drifts; npm run clients:sync rewrites them.",
   "consumers": [
     { "file": "sphere_auth.py", "dest": "AnimeViewer/sphere_auth.py" },
     { "file": "sphere_auth.py", "dest": "manga-spherein-space/sphere_auth.py" },
@@ -12,6 +12,16 @@
     { "file": "rust/sphere_auth.rs", "dest": "Hytale-V/meridian/orbi/src/sphere_auth.rs" },
     { "file": "rust/sphere_auth.rs", "dest": "music-spherein-space/src/sphere_auth.rs" },
     { "file": "rust/sphere_auth.rs", "dest": "vpn-spherein-space/rust/src/sphere_auth.rs" },
-    { "file": "rust/sphere_auth.rs", "dest": "Zenith/panel/src/sphere_auth.rs" }
+    { "file": "rust/sphere_auth.rs", "dest": "Zenith/panel/src/sphere_auth.rs" },
+    { "file": "tv.js", "dest": "auth-spherein-space/public/tv.js" },
+    { "file": "tv.js", "dest": "AnimeViewer/web/tv.js" },
+    { "file": "tv.js", "dest": "doujinvault/server/web/tv.js" },
+    { "file": "tv.js", "dest": "Flights/public/tv.js" },
+    { "file": "tv.js", "dest": "Hytale-V/meridian/orbi/web/tv.js" },
+    { "file": "tv.js", "dest": "manga-spherein-space/web/tv.js" },
+    { "file": "tv.js", "dest": "NewsMap/public/tv.js" },
+    { "file": "tv.js", "dest": "waifu/web/tv.js" },
+    { "file": "tv.js", "dest": "west-spherein-space/web/tv.js" },
+    { "file": "tv.js", "dest": "Zenith/panel/web/tv.js" }
   ]
 }

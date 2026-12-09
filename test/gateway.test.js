@@ -16,6 +16,8 @@ const AUTH = 'auth.test.local', ENF = 'enf.test.local', SSO = 'sso.test.local', 
 const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
 const TOKENS = { device: 'device-token', key: 'key-token', member: 'member-token', ended: 'ended-member-token' };
 const API = 'api.test.local';
+// node:sqlite needs a flag before Node 22.13.
+const SQLITE_FLAG = process.allowedNodeEnvironmentFlags.has('--experimental-sqlite') ? ['--experimental-sqlite', '--disable-warning=ExperimentalWarning'] : [];
 
 const freePort = () => new Promise((resolve) => {
   const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); });
@@ -23,12 +25,14 @@ const freePort = () => new Promise((resolve) => {
 
 let gw, gwPort, upstream, dir, output = '';
 const upstreamSeen = [];
+const hanging = [];
 
 before(async () => {
   upstream = http.createServer((req, res) => {
     upstreamSeen.push(req.url);
     if (req.url === '/body') { let b = ''; req.on('data', (c) => { b += c; }); req.on('end', () => res.end('got ' + b)); return; }
     if (req.url === '/echo') return res.end(JSON.stringify(req.headers));
+    if (req.url === '/hang') { hanging.push(res); return; }   // never answers: holds a request open
     if (req.url === '/rid') { res.setHeader('x-request-id', 'chosen-by-the-site'); return res.end('ok'); }
     if (req.url.startsWith('/static')) { res.setHeader('cache-control', 'public, max-age=31536000, immutable'); return res.end('asset'); }
     if (req.url === '/cookie') {
@@ -62,7 +66,7 @@ before(async () => {
     },
   }));
 
-  gw = spawn(process.execPath, ['src/server.js'], { cwd: ROOT, env: { ...process.env, SPHERE_AUTH_CONFIG: cfg, SPHERE_AUTH_DATA: dir, SPHERE_AUTH_LOG_FLUSH_MS: '50' } });
+  gw = spawn(process.execPath, [...SQLITE_FLAG, 'src/server.js'], { cwd: ROOT, env: { ...process.env, SPHERE_AUTH_CONFIG: cfg, SPHERE_AUTH_DATA: dir, SPHERE_AUTH_LOG_FLUSH_MS: '50', SPHERE_AUTH_BODY_IDLE_MS: '400' } });
   gw.stdout.on('data', (d) => { output += d; });
   gw.stderr.on('data', (d) => { output += d; });
   await new Promise((resolve, reject) => {
@@ -71,7 +75,7 @@ before(async () => {
   });
 });
 
-after(() => { gw?.kill(); upstream?.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+after(() => { for (const r of hanging) r.destroy(); gw?.kill(); upstream?.close(); fs.rmSync(dir, { recursive: true, force: true }); });
 
 function request(host, p, { method = 'GET', headers = {}, body } = {}) {
   return new Promise((resolve, reject) => {
@@ -518,6 +522,9 @@ test('the API reference and spec answer without a key and name no site', async (
   assert.ok(doc.paths['/v1/services'] && doc.paths['/v1/web/read']);
   for (const h of [ENF, SSO, PANEL, '127.0.0.1']) assert.ok(!spec.body.includes(h), `spec mentions ${h}`);
   assert.equal(page.headers['access-control-allow-origin'], '*');
+  const health = await api('/healthz');
+  assert.equal(health.status, 200);
+  assert.deepEqual(JSON.parse(health.body), { ok: true });
 });
 
 test('every /v1 endpoint needs a valid key with the right scope', async () => {
@@ -604,5 +611,46 @@ test('wrong keys from one address are cut off', async () => {
   for (let i = 0; i < 21; i++) last = await api('/v1/me', bearer('sph_' + String(i).padStart(43, 'y')));
   assert.equal(last.status, 429);
   assert.equal(JSON.parse(last.body).error.code, 'too_many_bad_keys');
+  await alive();
+});
+
+test('one signed-out address gets 600 requests a minute; the owner and other addresses are not held back', async () => {
+  // Starts at the top of a minute's first half, so the window cannot roll over mid-test.
+  if (Date.now() % 60e3 > 30e3) await new Promise((r) => setTimeout(r, 60e3 - (Date.now() % 60e3) + 50));
+  const from = (ip, extra = {}) => request(SSO, '/x', { headers: { 'cf-connecting-ip': ip, ...extra } });
+  const statuses = [];
+  for (let i = 0; i < 12; i++) statuses.push(...(await Promise.all(Array.from({ length: 50 }, () => from('198.51.100.7')))).map((r) => r.status));
+  assert.ok(statuses.every((s) => s === 200), 'the first 600 pass');
+  const over = await from('198.51.100.7');
+  assert.equal(over.status, 429);
+  assert.ok(Number(over.headers['retry-after']) > 0);
+  assert.equal((await raw(`GET /x HTTP/1.1\r\nhost: ${SSO}\r\ncf-connecting-ip: 198.51.100.7\r\nconnection: Upgrade\r\nupgrade: websocket\r\n\r\n`)),
+    'HTTP/1.1 429 Too Many Requests', 'websockets are counted too');
+  assert.equal((await from('198.51.100.8')).status, 200, 'another address is not affected');
+  assert.equal((await from('198.51.100.7', { cookie: `__Secure-sphere=${TOKENS.key}` })).status, 200, 'the owner is never counted');
+  assert.equal((await request(SSO, '/x')).status, 200, 'nor requests made on this PC without the tunnel');
+});
+
+test('one signed-out address may hold 64 requests open at once', async () => {
+  const ip = '198.51.100.20', before = hanging.length;
+  const held = Array.from({ length: 64 }, () => {
+    const rq = http.request({ host: '127.0.0.1', port: gwPort, path: '/hang', headers: { host: SSO, 'cf-connecting-ip': ip } });
+    rq.on('error', () => {}); rq.end(); return rq;
+  });
+  while (hanging.length < before + 64) await new Promise((r) => setTimeout(r, 20));
+  assert.equal((await request(SSO, '/x', { headers: { 'cf-connecting-ip': ip } })).status, 429);
+  for (const rq of held) rq.destroy();
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal((await request(SSO, '/x', { headers: { 'cf-connecting-ip': ip } })).status, 200, 'slots come back when requests end');
+});
+
+test('an upload that stops arriving is cut off', async () => {
+  const status = await new Promise((resolve) => {
+    const rq = http.request({ host: '127.0.0.1', port: gwPort, path: '/body', method: 'POST',
+      headers: { host: SSO, 'content-length': '1000' } }, (r) => { r.resume(); resolve(r.statusCode); });
+    rq.on('error', () => resolve('error'));
+    rq.write('only part of it');
+  });
+  assert.equal(status, 408);
   await alive();
 });

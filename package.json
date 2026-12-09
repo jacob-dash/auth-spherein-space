@@ -6,8 +6,8 @@
   "type": "module",
   "main": "src/server.js",
   "scripts": {
-    "start": "node src/server.js",
-    "test": "node --test test/*.test.js",
+    "start": "node --experimental-sqlite --disable-warning=ExperimentalWarning src/server.js",
+    "test": "node --experimental-sqlite --disable-warning=ExperimentalWarning --test test/*.test.js",
     "enroll": "node scripts/enroll.mjs",
     "requests": "node scripts/requests.mjs",
     "tunnel:status": "node scripts/tunnel.mjs status",
@@ -17,7 +17,8 @@
     "add-site": "node scripts/add-site.mjs",
     "clients:check": "node scripts/clients-sync.mjs --check",
     "clients:sync": "node scripts/clients-sync.mjs --write",
-    "clients:test": "node --test test/clients.test.js && cargo test --manifest-path clients/rust/Cargo.toml"
+    "clients:test": "node --test test/clients.test.js && cargo test --manifest-path clients/rust/Cargo.toml",
+    "state": "node --experimental-sqlite --disable-warning=ExperimentalWarning scripts/state.mjs"
   },
   "engines": {
     "node": ">=20"
@@ -30,5 +31,9 @@
   "dependencies": {
     "@simplewebauthn/browser": "^13.3.0",
     "@simplewebauthn/server": "^13.3.3"
+  },
+  "optionalDependencies": {
+    "ioredis": "^5.11.1",
+    "pg": "^8.23.1"
   }
 }
