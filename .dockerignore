@@ -1,0 +1,13 @@
+.git
+node_modules
+test
+clients
+*.md
+sphere.config.json
+sphere.config.json.*
+sphere.config.before-*.json
+*.key
+*.pub
+*.pem
+.env
+data

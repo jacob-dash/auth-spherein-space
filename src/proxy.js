@@ -14,6 +14,9 @@ const HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-e
 // that a hung site would only hold the connection open here.
 const ANSWER_WAIT = 95e3;
 const UPGRADE_WAIT = 15e3;
+// How long a request body may go without a byte arriving. Generous: a site reading a big
+// upload slowly (music writes 4 GiB files) pauses the body too.
+const BODY_IDLE = Number(process.env.SPHERE_AUTH_BODY_IDLE_MS) || 120e3;
 
 function outgoingHeaders(req, extra, upgrade) {
   const h = {};
@@ -72,8 +75,22 @@ export function proxyHttp(req, res, upstream, extra, fix, obs = {}) {
     } else res.destroy();
   });
   res.on('close', () => { if (!res.writableFinished) up.destroy(); });   // the visitor went away
-  if (bodiless) { req.resume(); up.end(); }   // never pass a body on: see BODILESS
-  else req.pipe(up);
+  if (bodiless) { req.resume(); up.end(); return; }   // never pass a body on: see BODILESS
+  // A body that stops arriving (a stalled or deliberately slow upload) would hold both
+  // connections forever, since the server has no request timeout (long polls need that).
+  const stall = setTimeout(() => {
+    obs.error ||= 'body_timeout';
+    up.destroy();
+    if (!res.headersSent) {
+      res.writeHead(408, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', connection: 'close' });
+      res.end('The upload stopped arriving.');
+    }
+    req.destroy();
+  }, BODY_IDLE);
+  req.on('data', () => stall.refresh());
+  req.once('end', () => clearTimeout(stall));
+  req.once('close', () => clearTimeout(stall));
+  req.pipe(up);
 }
 
 export function proxyUpgrade(req, socket, head, upstream, extra, fix, obs = {}) {

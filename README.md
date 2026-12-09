@@ -199,7 +199,7 @@ Add `--json` for machine-readable output.
 | --- | --- |
 | Service | scheduled task **SphereAuth** (`scripts/install-task.ps1`, hidden via `scripts/sphere-auth-hidden.vbs`) |
 | Config | `sphere.config.json` (not in git; start from `sphere.config.example.json`, or point `SPHERE_AUTH_CONFIG` elsewhere) |
-| Data | `%LOCALAPPDATA%\sphere-auth\` (`SPHERE_AUTH_DATA` overrides): `github.json`, `shared.key`, `signing.pub`, `state.json`, `gateway.log`, `requests/`, `ingress-backup.json` |
+| Data | `%LOCALAPPDATA%\sphere-auth\` (`SPHERE_AUTH_DATA` overrides): `github.json`, `shared.key`, `signing.pub`, `state.db` (the records: keys, sessions, guest links, people, API keys), `gateway.log`, `requests/`, `ingress-backup.json` |
 | GitHub app | OAuth app with callback `https://<authHost>/auth/github/callback`; save `{"client_id","client_secret"}` as `github.json` |
 | Allowed accounts | `allowedGithubIds` in `sphere.config.json` (numeric ids, not logins) |
 
@@ -214,6 +214,37 @@ Cloudflare credentials come from `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`
 `CLOUDFLARE_ZONE_ID` and `CLOUDFLARE_TUNNEL_ID`, or from a JSON file named by
 `CLOUDFLARE_CONFIG` (`cloudflare_key_file`, `cloudflare_account_id`, `cloudflare_zone_id`,
 `cloudflare_tunnel_id`).
+
+## What it keeps, and running more than one
+
+The gateway answers every lookup from memory and writes each change as one row, so a sign-in
+costs one small write however many sessions there are.
+
+| | One instance (this PC) | Several instances (a server) |
+| --- | --- | --- |
+| Records that last: security keys, sessions (hashes only), guest links, people, invites, API keys | `state.db` in the data folder (SQLite, WAL, `synchronous = FULL`) | PostgreSQL, set with `SPHERE_AUTH_DATABASE_URL`: every instance writes through and hears the others' changes (`LISTEN`/`NOTIFY`), so a sign-out on one ends the session on all within milliseconds |
+| What lasts minutes: sign-in flows, device codes, every rate-limit counter | the process's memory | Redis, set with `SPHERE_AUTH_REDIS_URL` (`SPHERE_AUTH_REDIS_PREFIX` to share one Redis between setups) |
+| The v2 signing key | made fresh on every start, never written down | `SPHERE_AUTH_SIGNING_KEY_FILE`: one Ed25519 private key (PEM) every instance loads, so the sites verify all of them with one public key |
+
+- Any of those three may also be given as `NAME_FILE`, a file holding the value (how containers mount secrets).
+- `SPHERE_AUTH_BIND` changes the listen address from `127.0.0.1` (a container needs `0.0.0.0`). Whatever can
+  reach the port is trusted to say who the visitor is (`CF-Connecting-IP`), so only the tunnel may reach it.
+- A challenge, an OAuth state and an approved device code are each taken from the store in one step, so a
+  replayed answer gets nothing on whichever instance it lands.
+- If Redis is away, sign-in answers 503 (nothing half-made) and rate limits are counted by each instance on
+  its own until it is back. If PostgreSQL is away, sessions already known keep working, a new sign-in
+  answers 503, and a sign-out is queued and applied when it returns.
+- Still per instance: the request log files and the API's traffic numbers, requests open at once per
+  address, the site health and icon caches, and `enroll.json` (run `npm run enroll` where the data folder is).
+- `state.db` needs `node:sqlite`: Node 22.13 or newer, or 22.5 to 22.12 started with `--experimental-sqlite`
+  (`npm start`, the scheduled task and `npm test` pass it). A `state.json` from before is imported once
+  into an empty `state.db` and renamed `state.before-sqlite.json`.
+- `npm run state -- counts | export <file> | import <file> [--merge]` looks at the records and moves them
+  (PC to server: `export` here, `import` there with `SPHERE_AUTH_DATABASE_URL` set).
+- `npm test` also runs the PostgreSQL, Redis and two-instance tests when `SPHERE_TEST_DATABASE_URL` and
+  `SPHERE_TEST_REDIS_URL` name throwaway servers; without them those tests are skipped.
+- `Dockerfile` builds the gateway for a server. The compose file, secrets layout and runbook are kept
+  outside this repo (`sphere-server` next to it).
 
 ## Adding a site
 

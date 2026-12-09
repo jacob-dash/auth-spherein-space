@@ -6,5 +6,5 @@ dir = fso.GetParentFolderName(fso.GetParentFolderName(WScript.ScriptFullName))
 logs = sh.ExpandEnvironmentStrings("%LOCALAPPDATA%") & "\sphere-auth"
 If Not fso.FolderExists(logs) Then fso.CreateFolder(logs)
 sh.CurrentDirectory = dir
-cmd = "cmd /c """"C:\Program Files\nodejs\node.exe"" src\server.js >> """ & logs & "\gateway.log"" 2>&1"""
+cmd = "cmd /c """"C:\Program Files\nodejs\node.exe"" --experimental-sqlite --disable-warning=ExperimentalWarning src\server.js >> """ & logs & "\gateway.log"" 2>&1"""
 WScript.Quit sh.Run(cmd, 0, True)

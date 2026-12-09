@@ -4,8 +4,8 @@
 //   Authorization: Bearer sph_...      or      X-API-Key: sph_...
 // Never in the query string, where it would end up in browser history and logs. Each key has
 // scopes (health, traffic, web), an optional end date, and a rate limit. Only the reference
-// page (/), the OpenAPI document (/openapi.json) and its assets answer without a key; they
-// describe the API in general terms and name none of the sites.
+// page (/), the OpenAPI document (/openapi.json), its assets and the liveness check /healthz
+// ({"ok":true}) answer without a key; they describe the API in general terms and name none of the sites.
 //
 // What answers never contain: upstream addresses or ports, file paths, visitor IPs, user or
 // GitHub ids, session or guest-link details, request paths. Services are named by the
@@ -35,7 +35,7 @@ const WIDTH = F.lat + LAT.length;
 const iso = (t) => (t ? new Date(t).toISOString() : null);
 const round = (n, d = 1) => (Number.isFinite(n) ? Math.round(n * 10 ** d) / 10 ** d : null);
 
-export function createApi({ host, authOrigin, sites, state, probe, dataDir, onEvent, root, log }) {
+export function createApi({ host, authOrigin, sites, state, limits, addrKey, allowed, probe, dataDir, onEvent, root, log }) {
   // ---------- services ----------
   // The sites the portal shows, plus the portal itself. id = first label of the host
   // ("home" for the bare domain).
@@ -191,15 +191,11 @@ export function createApi({ host, authOrigin, sites, state, probe, dataDir, onEv
   }
 
   // ---------- keys and limits ----------
-  const badKeys = new Map();   // address -> [times]
-  const windows = new Map();   // "key id|bucket" -> { minute, n }
-  function rate(k, bucket) {
-    const minute = Math.floor(Date.now() / 60e3), id = `${k.id}|${bucket}`;
-    let w = windows.get(id);
-    if (!w || w.minute !== minute) { w = { minute, n: 0 }; windows.set(id, w); }
-    if (windows.size > 5000) for (const [x, v] of windows) if (v.minute !== minute) windows.delete(x);
-    w.n++;
-    return { limit: LIMIT[bucket], remaining: Math.max(0, LIMIT[bucket] - w.n), reset: 60 - Math.floor((Date.now() / 1000) % 60), over: w.n > LIMIT[bucket] };
+  // Counted in the gateway's rate-limit counters (src/shared.js), so several instances share them.
+  async function rate(k, bucket) {
+    const minute = Math.floor(Date.now() / 60e3);
+    const n = await limits.hit(`api:${k.id}:${bucket}:${minute}`, 90e3);
+    return { limit: LIMIT[bucket], remaining: Math.max(0, LIMIT[bucket] - n), reset: 60 - Math.floor((Date.now() / 1000) % 60), over: n > LIMIT[bucket] };
   }
   function keyOf(req) {
     const auth = String(req.headers.authorization || '');
@@ -347,6 +343,8 @@ export function createApi({ host, authOrigin, sites, state, probe, dataDir, onEv
     if (req.method !== 'GET' && req.method !== 'HEAD') return fail(res, 405, 'method_not_allowed', 'Only GET.', { allow: 'GET, HEAD, OPTIONS' });
     if (p === '/' || p === '/reference') return send(res, 200, page(), 'text/html; charset=utf-8', { 'content-security-policy': PAGE_CSP, 'x-frame-options': 'DENY', 'cache-control': 'no-cache' });
     if (p === '/openapi.json') return send(res, 200, specJson, 'application/json; charset=utf-8', { 'cache-control': 'no-cache' });
+    // liveness for monitors (Nova's App Monitor): no key, no work, says nothing about the sites
+    if (p === '/healthz') return json(res, 200, { ok: true }, { 'cache-control': 'no-store' });
     if (ASSETS[p]) {
       const [f, type] = ASSETS[p];
       return send(res, 200, fs.readFileSync(path.join(root, f)), type, { 'cache-control': type.startsWith('image/') ? 'public, max-age=86400' : 'no-cache' });
@@ -361,19 +359,19 @@ export function createApi({ host, authOrigin, sites, state, probe, dataDir, onEv
     if (!route) return fail(res, 404, 'not_found', 'No such endpoint. See /openapi.json.');
 
     // The key: a few wrong ones from one address and it has to wait.
-    const ip = String(req.headers['cf-connecting-ip'] || req.socket.remoteAddress || '');
-    const now = Date.now(), recent = (badKeys.get(ip) || []).filter((t) => now - t < 600e3);
-    if (recent.length >= BAD_KEYS_MAX) return fail(res, 429, 'too_many_bad_keys', 'Too many wrong keys from here. Wait a few minutes.', { 'retry-after': '600' });
+    const ip = addrKey(req);   // an IPv6 /64 counts as one address
+    if (await limits.count(`badkey:${ip}`) >= BAD_KEYS_MAX) return fail(res, 429, 'too_many_bad_keys', 'Too many wrong keys from here. Wait a few minutes.', { 'retry-after': '600' });
     const token = keyOf(req);
     const k = token && state.apiKey(token);
-    if (!k || !k.owner) {
-      if (token) { recent.push(now); badKeys.set(ip, recent); if (badKeys.size > 5000) badKeys.delete(badKeys.keys().next().value); }
+    // A key works only while the account that made it is still allowed here.
+    if (!k || !k.owner || !allowed.has(String(k.owner))) {
+      if (token) await limits.hit(`badkey:${ip}`, 600e3);
       return fail(res, 401, token ? 'bad_key' : 'no_key', token ? 'That API key is not valid, has expired or was revoked.'
         : `Send an API key: Authorization: Bearer <key>. Keys are made at ${authOrigin}.`, { 'www-authenticate': 'Bearer realm="api"' });
     }
     if (trace) trace.auth = 'apikey';
     if (route.scope && !k.scopes.includes(route.scope)) return fail(res, 403, 'missing_scope', `This key lacks the "${route.scope}" scope.`);
-    const lim = rate(k, 'all'), wlim = route.web ? rate(k, 'web') : null;
+    const lim = await rate(k, 'all'), wlim = route.web ? await rate(k, 'web') : null;
     const use = wlim && wlim.remaining < lim.remaining ? wlim : lim;
     const rl = { 'ratelimit-limit': String(use.limit), 'ratelimit-remaining': String(use.remaining), 'ratelimit-reset': String(use.reset) };
     if (lim.over || wlim?.over) return fail(res, 429, 'rate_limited', 'Rate limit reached. Try again in a minute.', { ...rl, 'retry-after': String(use.reset) });
