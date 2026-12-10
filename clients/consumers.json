@@ -1,5 +1,5 @@
 {
-  "_": "Every vendored copy of a shared file in clients/ (the auth verifiers and tv.js, the TV / remote-control script). Paths are relative to the folder that holds this repo (the sites sit next to it). npm run clients:check fails when a copy drifts; npm run clients:sync rewrites them.",
+  "_": "Every vendored copy of a shared file in clients/ (the auth verifiers, sphere-kit storage/wire helpers, and tv.js, the TV / remote-control script). Paths are relative to the folder that holds this repo (the sites sit next to it). npm run clients:check fails when a copy drifts; npm run clients:sync rewrites them.",
   "consumers": [
     { "file": "sphere_auth.py", "dest": "AnimeViewer/sphere_auth.py" },
     { "file": "sphere_auth.py", "dest": "manga-spherein-space/sphere_auth.py" },
@@ -22,6 +22,30 @@
     { "file": "tv.js", "dest": "NewsMap/public/tv.js" },
     { "file": "tv.js", "dest": "waifu/web/tv.js" },
     { "file": "tv.js", "dest": "west-spherein-space/web/tv.js" },
-    { "file": "tv.js", "dest": "Zenith/panel/web/tv.js" }
+    { "file": "tv.js", "dest": "Zenith/panel/web/tv.js" },
+    { "file": "sphere-kit.mjs", "dest": "auth-spherein-space/src/sphere-kit.js" },
+    { "file": "sphere-kit.mjs", "dest": "NewsMap/server/sphere-kit.js" },
+    { "file": "sphere-kit.mjs", "dest": "Flights/src/sphere-kit.js" },
+    { "file": "sphere-kit.mjs", "dest": "vpn-spherein-space/src/sphere-kit.mjs" },
+    { "file": "sphere_kit.py", "dest": "waifu/app/sphere_kit.py" },
+    { "file": "sphere_kit.py", "dest": "AnimeViewer/sphere_kit.py" },
+    { "file": "sphere_kit.py", "dest": "manga-spherein-space/sphere_kit.py" },
+    { "file": "sphere_kit.py", "dest": "west-spherein-space/sphere_kit.py" },
+    { "file": "sphere_kit.py", "dest": "4chan-thread-tracker/tracker/sphere_kit.py" },
+    { "file": "rust/sphere_kit.rs", "dest": "Flights/rust/app/src/sphere_kit.rs" },
+    { "file": "rust/sphere_kit.rs", "dest": "Hytale-V/meridian/orbi/src/sphere_kit.rs" },
+    { "file": "rust/sphere_kit.rs", "dest": "Hytale-V/meridian/proxy/rust/src/sphere_kit.rs" },
+    { "file": "rust/sphere_kit.rs", "dest": "music-spherein-space/src/sphere_kit.rs" },
+    { "file": "rust/sphere_kit.rs", "dest": "vpn-spherein-space/rust/src/sphere_kit.rs" },
+    { "file": "rust/sphere_kit.rs", "dest": "Zenith/panel/src/sphere_kit.rs" },
+    { "file": "rust/sphere_kit.rs", "dest": "Zenith/partychat/src/sphere_kit.rs" },
+    { "file": "rust/sphere_pg.rs", "dest": "Zenith/upstream/rust/app/src/sphere_pg.rs" },
+    { "file": "rust/sphere_gamedb.rs", "dest": "Zenith/upstream/rust/app/src/sphere_gamedb.rs" },
+    { "file": "rust/sphere_pg.rs", "dest": "Zenith/panel/src/sphere_pg.rs" },
+    { "file": "rust/sphere_gamedb.rs", "dest": "Zenith/panel/src/sphere_gamedb.rs" },
+    { "file": "rust/sphere_pg.rs", "dest": "Hytale-V/meridian/orbi/src/sphere_pg.rs" },
+    { "file": "rust/sphere_gamedb.rs", "dest": "Hytale-V/meridian/orbi/src/sphere_gamedb.rs" },
+    { "file": "rust/sphere_pg.rs", "dest": "Hytale-V/meridian/proxy/rust/src/sphere_pg.rs" },
+    { "file": "rust/sphere_gamedb.rs", "dest": "Hytale-V/meridian/proxy/rust/src/sphere_gamedb.rs" }
   ]
 }

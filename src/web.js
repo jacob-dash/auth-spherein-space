@@ -90,11 +90,20 @@ function once(u, target, deadline, maxBytes) {
   return new Promise((resolve, reject) => {
     const lib = u.protocol === 'https:' ? https : http;
     const left = deadline - Date.now();
-    if (left <= 0) return reject(new WebError('timeout', 'The site took too long to answer.', 504));
+    const late = () => new WebError('timeout', 'The site took too long to answer.', 504);
+    if (left <= 0) return reject(late());
     const t0 = performance.now();
+    const host = u.hostname.replace(/^\[|\]$/g, '');
+    // The deadline is absolute: a socket idle timeout alone lets a site that sends one byte
+    // every few seconds hold the request (and a slot of the caller's budget) for hours.
+    let onDeadline = () => rq.destroy(late());
+    const timer = setTimeout(() => onDeadline(), left);
+    const resolveOnce = resolve, rejectOnce = reject;
+    resolve = (v) => { clearTimeout(timer); resolveOnce(v); };
+    reject = (e) => { clearTimeout(timer); rejectOnce(e); };
     const rq = lib.request({
-      protocol: u.protocol, hostname: u.hostname.replace(/^\[|\]$/g, ''), port: u.port || undefined,
-      path: u.pathname + u.search, method: 'GET', servername: net.isIP(u.hostname) ? undefined : u.hostname,
+      protocol: u.protocol, hostname: host, port: u.port || undefined,
+      path: u.pathname + u.search, method: 'GET', servername: net.isIP(host) ? undefined : host,
       lookup: (_h, opts, cb) => (opts?.all ? cb(null, [target]) : cb(null, target.address, target.family)),
       headers: { 'user-agent': UA, accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
         'accept-encoding': 'gzip, deflate, br', 'accept-language': 'en' },
@@ -123,11 +132,14 @@ function once(u, target, deadline, maxBytes) {
       });
       let done = false;
       const finish = () => { if (!done) { done = true; resolve({ ...base, body: Buffer.concat(chunks), truncated }); } };
+      onDeadline = () => {
+        if (chunks.length) { truncated = true; finish(); } else reject(late());
+        rq.destroy(); stream.destroy();
+      };
       stream.on('end', finish);
       stream.on('close', finish);
       stream.on('error', (e) => (chunks.length ? finish() : reject(new WebError('fetch_failed', `Reading the answer failed: ${e.code || e.message}`, 502))));
     });
-    rq.setTimeout(left, () => rq.destroy(new WebError('timeout', 'The site took too long to answer.', 504)));
     rq.on('error', (e) => reject(e instanceof WebError ? e : new WebError(tlsCode(e) ? 'tls_error' : 'fetch_failed',
       `${tlsCode(e) ? 'TLS failed' : 'Could not connect'}: ${e.code || e.message}`, 502)));
     rq.end();
@@ -167,10 +179,13 @@ export function decodeEntities(s) {
     return NAMED[e.toLowerCase()] ?? m;
   });
 }
-const squash = (s) => decodeEntities(String(s).replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim();
+const squash = (s) => decodeEntities(String(s)).replace(/\s+/g, ' ').trim();
+// The value is optional in the pattern so that a name without one is consumed as a match:
+// otherwise a long run of name characters is rescanned from every offset (quadratic).
 function attrs(tag) {
   const out = {};
-  for (const m of tag.matchAll(/([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*("([^"]*)"|'([^']*)'|([^\s"'>]+))/g)) {
+  for (const m of tag.matchAll(/([a-zA-Z_:][-a-zA-Z0-9_:.]*)(?:\s*=\s*("([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g)) {
+    if (m[2] === undefined) continue;
     const k = m[1].toLowerCase();
     if (!(k in out)) out[k] = decodeEntities(m[3] ?? m[4] ?? m[5] ?? '');
   }
@@ -187,57 +202,130 @@ export function bodyText(buf, headers) {
   try { return new TextDecoder(cs).decode(buf); } catch { return buf.toString('utf8'); }
 }
 
+const RAW = new Set(['script', 'style']);   // contents are not markup: jumped over
+const HIDDEN = new Set(['noscript', 'svg', 'template', 'head', 'iframe', 'object', 'canvas']);   // contents are not page text
+const BLOCK = new Set(('br hr p div section article main header footer nav aside li ul ol tr table h1 h2 h3 h4 h5 h6 blockquote pre '
+  + 'figure figcaption dd dt dl form').split(' '));
+const META_KEYS = ['description', 'keywords', 'author', 'robots', 'generator', 'theme-color'];
+const CAPTURE = 2000;   // characters kept of one title, heading or link text before it is cleaned
+
+// One pass over the markup, front to back. The page comes from any site on the internet,
+// so the time this takes must grow with its size and nothing else: no pattern here can be
+// made to rescan the rest of the document from every tag (lazy `<x[\s\S]*?</x>` patterns
+// did, and 200 KB of unclosed "<svg" held the process for 8 s). Every search either moves
+// the position past what it found or is remembered as "not in the rest of the page".
 export function readHtml(html, base, { maxChars = 20000, links: withLinks = true } = {}) {
-  const meta = {}, og = {};
-  for (const m of html.matchAll(/<meta\b[^>]*>/gi)) {
-    const a = attrs(m[0]);
-    const key = (a.property || a.name || '').toLowerCase();
-    if (!key || a.content === undefined) continue;
-    if (key.startsWith('og:') || key.startsWith('twitter:')) { if (Object.keys(og).length < 24 && !(key in og)) og[key] = a.content.slice(0, 500); }
-    else if (['description', 'keywords', 'author', 'robots', 'generator', 'theme-color'].includes(key) && !(key in meta)) meta[key] = a.content.slice(0, 500);
-  }
-  let canonical = null, feeds = [];
-  for (const m of html.matchAll(/<link\b[^>]*>/gi)) {
-    const a = attrs(m[0]), rel = String(a.rel || '').toLowerCase().split(/\s+/);
-    if (!a.href) continue;
-    let href; try { href = new URL(a.href, base).href; } catch { continue; }
-    if (rel.includes('canonical') && !canonical) canonical = href;
-    if (rel.includes('alternate') && /rss|atom|feed\+json/i.test(a.type || '') && feeds.length < 10) feeds.push({ url: href, type: a.type, title: a.title || null });
-  }
-  const title = squash(/<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1] || '') || og['og:title'] || null;
-  const lang = attrs(/<html\b[^>]*>/i.exec(html)?.[0] || '').lang || null;
-  const body = html.replace(/<!--[\s\S]*?-->/g, ' ')
-    .replace(/<(script|style|noscript|svg|template|head|iframe|object|canvas)\b[\s\S]*?<\/\1\s*>/gi, ' ');
-  const headings = [];
-  for (const m of body.matchAll(/<h([1-3])\b[^>]*>([\s\S]*?)<\/h\1\s*>/gi)) {
-    const text = squash(m[2]);
-    if (text && headings.length < 60) headings.push({ level: Number(m[1]), text: text.slice(0, 300) });
-  }
-  const links = [];
-  if (withLinks) {
-    const seen = new Set();
-    for (const m of body.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a\s*>/gi)) {
-      const href = attrs(m[1]).href;
-      if (!href) continue;
-      let u; try { u = new URL(href, base); } catch { continue; }
-      if (!['http:', 'https:'].includes(u.protocol)) continue;
-      u.hash = '';
-      if (seen.has(u.href)) continue;
-      seen.add(u.href);
-      links.push({ url: u.href, text: squash(m[2]).slice(0, 200), external: u.host !== base.host });
-      if (links.length >= 200) break;
+  const meta = {}, og = {}, feeds = [], headings = [], links = [], seen = new Set(), out = [];
+  let canonical = null, title = null, lang = null, sawHtml = false;
+  let titleCap = null, headCap = null, linkCap = null;
+  const wantLinks = withLinks;
+  const n = html.length, lastGt = html.lastIndexOf('>');
+
+  const closers = new Map();   // tag name -> its closing-tag pattern, or false once none is left
+  const closeOf = (name, from) => {
+    let re = closers.get(name);
+    if (re === false) return -1;
+    if (!re) closers.set(name, re = new RegExp(`</${name}\\s*>`, 'gi'));
+    re.lastIndex = from;
+    const m = re.exec(html);
+    if (!m) { closers.set(name, false); return -1; }
+    return m.index + m[0].length;
+  };
+  const keep = (cap, s) => { if (cap.size < CAPTURE) { cap.parts.push(s.slice(0, CAPTURE - cap.size)); cap.size += s.length; } };
+  const endLink = () => {
+    const l = linkCap; linkCap = null;
+    if (!l) return;
+    let u; try { u = new URL(l.href, base); } catch { return; }
+    if (!['http:', 'https:'].includes(u.protocol)) return;
+    u.hash = '';
+    if (seen.has(u.href)) return;
+    seen.add(u.href);
+    links.push({ url: u.href, text: squash(l.parts.join('')).slice(0, 200), external: u.host !== base.host });
+    if (links.length >= 200) withLinks = false;
+  };
+
+  let i = 0, hiddenUntil = 0, hiddenBy = null;
+  while (i < n) {
+    const lt = html.indexOf('<', i);
+    const end = lt < 0 || lt > lastGt ? n : lt;   // a "<" with no ">" after it opens no tag: the rest is text
+    if (end > i) {
+      const s = html.slice(i, end), hidden = i < hiddenUntil;
+      if (titleCap && (!hidden || hiddenBy === 'head')) keep(titleCap, s);
+      if (!hidden) {
+        if (headCap) keep(headCap, s);
+        if (linkCap) keep(linkCap, s);
+        out.push(s);
+      }
     }
+    if (end === n) break;
+    if (html.startsWith('<!--', lt)) {
+      const e = html.indexOf('-->', lt + 4);
+      if (lt >= hiddenUntil) out.push(' ');
+      i = e < 0 ? n : e + 3;
+      continue;
+    }
+    const gt = html.indexOf('>', lt + 1);   // exists: lt < lastGt
+    const inner = html.slice(lt + 1, gt);
+    i = gt + 1;
+    const m = /^(\/?)([a-zA-Z][a-zA-Z0-9:-]*)/.exec(inner);
+    if (!m) { if (lt >= hiddenUntil) out.push(' '); continue; }   // <!doctype>, <?xml?>, stray "<...>"
+    const closing = m[1] === '/', name = m[2].toLowerCase();
+    if (!closing && RAW.has(name)) {
+      const e = closeOf(name, gt + 1);
+      if (e >= 0) { if (lt >= hiddenUntil) out.push(' '); i = e; continue; }
+    }
+    if (!closing && lt >= hiddenUntil && HIDDEN.has(name)) {
+      // Hidden only when it is closed further on (an optional </head> is often left out).
+      const e = closeOf(name, gt + 1);
+      if (e >= 0) { hiddenUntil = e; hiddenBy = name; out.push(' '); }
+    }
+    const hidden = lt < hiddenUntil;
+    const inHead = !hidden || hiddenBy === 'head';   // where <title>, <meta> and <link> count
+
+    if (name === 'html' && !closing && !sawHtml) { sawHtml = true; lang = attrs(inner).lang || null; }
+    else if (name === 'meta' && !closing && inHead) {
+      const a = attrs(inner);
+      const key = (a.property || a.name || '').toLowerCase();
+      if (key && a.content !== undefined) {
+        if (key.startsWith('og:') || key.startsWith('twitter:')) { if (Object.keys(og).length < 24 && !(key in og)) og[key] = a.content.slice(0, 500); }
+        else if (META_KEYS.includes(key) && !(key in meta)) meta[key] = a.content.slice(0, 500);
+      }
+    } else if (name === 'link' && !closing && inHead) {
+      const a = attrs(inner), rel = String(a.rel || '').toLowerCase().split(/\s+/);
+      let href = null;
+      if (a.href) { try { href = new URL(a.href, base).href; } catch { /* not a URL */ } }
+      if (href) {
+        if (rel.includes('canonical') && !canonical) canonical = href;
+        if (rel.includes('alternate') && /rss|atom|feed\+json/i.test(a.type || '') && feeds.length < 10) feeds.push({ url: href, type: a.type, title: a.title || null });
+      }
+    } else if (name === 'title' && inHead) {
+      if (!closing) { if (title === null && !titleCap) titleCap = { parts: [], size: 0 }; }
+      else if (titleCap) { title = squash(titleCap.parts.join('')); titleCap = null; }
+    } else if (!hidden && (name === 'h1' || name === 'h2' || name === 'h3')) {
+      const level = Number(name[1]);
+      if (!closing) headCap = { level, parts: [], size: 0 };
+      else if (headCap && headCap.level === level) {
+        const text = squash(headCap.parts.join(''));
+        if (text && headings.length < 60) headings.push({ level, text: text.slice(0, 300) });
+        headCap = null;
+      }
+    } else if (!hidden && name === 'a' && (withLinks || linkCap)) {
+      endLink();   // a new <a> ends an unclosed one, as in a browser
+      if (!closing && withLinks) {
+        const href = attrs(inner).href;
+        if (href) linkCap = { href, parts: [], size: 0 };
+      }
+    }
+    if (!hidden) out.push(BLOCK.has(name) ? '\n' : ' ');
   }
-  let text = decodeEntities(body
-    .replace(/<(br|hr)\b[^>]*>/gi, '\n')
-    .replace(/<\/?(p|div|section|article|main|header|footer|nav|aside|li|ul|ol|tr|table|h[1-6]|blockquote|pre|figure|figcaption|dd|dt|dl|form)\b[^>]*>/gi, '\n')
-    .replace(/<[^>]*>/g, ' '))
+  title = title || og['og:title'] || null;
+  let text = decodeEntities(out.join(''))
     .replace(/[ \t\f\v ]+/g, ' ').split('\n').map((l) => l.trim()).filter(Boolean).join('\n');
   const words = text ? text.split(/\s+/).length : 0;
   const truncated = text.length > maxChars;
   if (truncated) text = text.slice(0, maxChars);
   return { title, lang, description: meta.description || og['og:description'] || null, canonical, meta, open_graph: og,
-    feeds, headings, words, text, text_truncated: truncated, links: withLinks ? links : undefined };
+    feeds, headings, words, text, text_truncated: truncated, links: wantLinks ? links : undefined };
 }
 
 // ---------- DNS ----------

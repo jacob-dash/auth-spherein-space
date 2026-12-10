@@ -65,6 +65,11 @@ export function proxyHttp(req, res, upstream, extra, fix, obs = {}) {
     obs.upstreamMs = Math.round(performance.now() - t0);
     res.writeHead(ur.statusCode, ur.statusMessage, responseHeaders(ur, fix));
     ur.pipe(res);
+    // The site died mid-answer (crash, restart, reset): pipe() alone never ends `res`, so the
+    // visitor would wait on a half-sent answer for ever. Cut the connection instead: that is
+    // also the only honest signal that a Content-Length or chunked body is incomplete.
+    ur.on('close', () => { if (!ur.complete) { obs.error ||= 'upstream_truncated'; res.destroy(); } });
+    ur.on('error', () => { obs.error ||= 'upstream_truncated'; res.destroy(); });
   });
   up.setTimeout(ANSWER_WAIT, () => up.destroy(timedOut()));
   up.on('error', (e) => {

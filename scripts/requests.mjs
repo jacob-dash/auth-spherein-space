@@ -1,4 +1,4 @@
-// Reads the gateway's request log (<data>/requests/*.jsonl, see src/telemetry.js).
+// Reads the gateway's request log (<data>/requests/*.jsonl and finished days as *.jsonl.gz, see src/telemetry.js).
 //
 //   npm run requests                      per-site summary for the last hour
 //   npm run requests -- --since 6h        ... for another window (15m, 6h, 2d)
@@ -9,7 +9,7 @@
 //   add --json to any of these for machine-readable output (Nova reads it that way)
 import fs from 'node:fs';
 import path from 'node:path';
-import readline from 'node:readline';
+import { LOG_FILE_RE, readLog } from '../src/telemetry.js';
 import { DATA_DIR } from '../src/store.js';
 
 const args = process.argv.slice(2);
@@ -32,9 +32,9 @@ const dir = path.join(DATA_DIR, 'requests');
 async function* events() {
   if (!fs.existsSync(dir)) return;
   const first = new Date(since).toISOString().slice(0, 10);
-  const files = fs.readdirSync(dir).filter((f) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(f) && f.slice(0, 10) >= first).sort();
+  const files = fs.readdirSync(dir).filter((f) => LOG_FILE_RE.test(f) && f.slice(0, 10) >= first).sort();
   for (const f of files) {
-    const rl = readline.createInterface({ input: fs.createReadStream(path.join(dir, f)), crlfDelay: Infinity });
+    const rl = readLog(path.join(dir, f));
     for await (const line of rl) {
       if (!line || (id && !line.includes(id))) continue;
       let e; try { e = JSON.parse(line); } catch { continue; }

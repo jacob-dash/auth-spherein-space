@@ -16,8 +16,12 @@ const CHANNEL = 'sphere_state';
 const RESYNC_MS = 10 * 60e3;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// Worth another try: the connection, not the statement, was the problem.
+// Worth another try: the connection, not the statement, was the problem. An error with no
+// code is usually the driver's own ("Connection terminated unexpectedly", a pool timeout), so
+// it counts too. A bug does not: a TypeError, RangeError and the like would fail the same
+// way on every try, and retrying one for ever blocks every write queued behind it.
 function transient(e) {
+  if (e instanceof TypeError || e instanceof RangeError || e instanceof ReferenceError || e instanceof SyntaxError) return false;
   const code = String(e?.code || '');
   return !code || /^(08|53|57P|58)/.test(code) || /^E[A-Z]+$/.test(code) || code === '40001' || code === '40P01';
 }
@@ -30,16 +34,24 @@ export async function openPostgres(url, { log = () => {}, onChange = () => {}, o
     application_name: 'sphere-auth' });
   pool.on('error', (e) => log(`postgres: ${e.message}`));
 
-  // Two instances starting together must not both create the table.
+  // Two instances starting together must not both create the table. The lock belongs to the
+  // transaction, so it is let go whatever happens (a session lock left held by a failed start
+  // would stay with the pooled connection and keep the other instance waiting).
   {
     const c = await pool.connect();
+    let broken = null;
     try {
-      await c.query('SELECT pg_advisory_lock(770031)');
+      await c.query('BEGIN');
+      await c.query('SELECT pg_advisory_xact_lock(770031)');
       await c.query(`CREATE TABLE IF NOT EXISTS sphere_state (
         kind text NOT NULL, key text NOT NULL, value jsonb NOT NULL,
         updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (kind, key))`);
-      await c.query('SELECT pg_advisory_unlock(770031)');
-    } finally { c.release(); }
+      await c.query('COMMIT');
+    } catch (e) {
+      broken = e;
+      await c.query('ROLLBACK').catch(() => {});
+      throw e;
+    } finally { c.release(broken || undefined); }   // a connection that failed here is not reused
   }
 
   let lastLog = 0;
@@ -68,6 +80,13 @@ export async function openPostgres(url, { log = () => {}, onChange = () => {}, o
   // Only a record that is still there: a "last seen" must not bring back one another instance removed.
   const UPD = `WITH w AS (UPDATE sphere_state SET value = $3::jsonb, updated_at = now() WHERE kind = $1 AND key = $2 RETURNING 1)
     SELECT (SELECT count(*) FROM w)::int AS n, CASE WHEN EXISTS (SELECT 1 FROM w) THEN pg_notify($4, $5) END`;
+
+  // Only if no such record exists / only if it is still there: true for the one instance that did it.
+  const INS = `WITH w AS (INSERT INTO sphere_state (kind, key, value) VALUES ($1, $2, $3::jsonb)
+    ON CONFLICT (kind, key) DO NOTHING RETURNING 1)
+    SELECT (SELECT count(*) FROM w)::int AS n, CASE WHEN EXISTS (SELECT 1 FROM w) THEN pg_notify($4, $5) END`;
+  const TAKE = `WITH w AS (DELETE FROM sphere_state WHERE kind = $1 AND key = $2 RETURNING 1)
+    SELECT (SELECT count(*) FROM w)::int AS n, CASE WHEN EXISTS (SELECT 1 FROM w) THEN pg_notify($3, $4) END`;
 
   const load = async () => (await pool.query('SELECT kind, key, value FROM sphere_state')).rows.map((r) => [r.kind, r.key, r.value]);
   // After every write made so far, so a reload never misses a change this instance still has queued.
@@ -125,6 +144,8 @@ export async function openPostgres(url, { log = () => {}, onChange = () => {}, o
     put: (kind, key, value) => queued(() => pool.query(PUT, [kind, key, JSON.stringify(value), CHANNEL, note(kind, key)])),
     del: (kind, key) => queued(() => pool.query(DEL, [kind, key, CHANNEL, note(kind, key)])),
     update: (kind, key, value) => queued(() => pool.query(UPD, [kind, key, JSON.stringify(value), CHANNEL, note(kind, key)])).then((r) => r.rows[0].n > 0),
+    insert: (kind, key, value) => queued(() => pool.query(INS, [kind, key, JSON.stringify(value), CHANNEL, note(kind, key)])).then((r) => r.rows[0].n > 0),
+    take: (kind, key) => queued(() => pool.query(TAKE, [kind, key, CHANNEL, note(kind, key)])).then((r) => r.rows[0].n > 0),
     // How long this instance has not been hearing the others (0: it is).
     staleMs: () => (lostAt ? Date.now() - lostAt : 0),
     batch: (ops) => queued(async () => {

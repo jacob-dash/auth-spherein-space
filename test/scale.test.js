@@ -299,17 +299,19 @@ test('two instances: sign-in answers 503, not a half-made session, when Redis is
 test('a session another device approved never manages the account, even when no key is registered', async () => {
   // No security key at all: GitHub alone may still sign in and set one up, a device session may not.
   const dir = tmp(), now = Date.now();
+  // Session tokens are 43 base64url characters; the gateway reads no other shape.
+  const DEV = 'device-token'.padEnd(43, 'D'), GH = 'github-token'.padEnd(43, 'G');
   const hash = (t) => crypto.createHash('sha256').update(t).digest('hex');
   const session = (amr) => ({ userId: '1', login: 't', amr, createdAt: now, seenAt: now, expiresAt: now + 86400e3, ua: '' });
   fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ users: { 1: { login: 't', webauthnId: 'AAAAAAAAAAAAAAAAAAAAAA' } }, credentials: [],
-    sessions: { [hash('device-token')]: session(['device']), [hash('github-token')]: session(['github']) } }));
+    sessions: { [hash(DEV)]: session(['device']), [hash(GH)]: session(['github']) } }));
   const g = await gateway(dir);
   const me = async (t) => JSON.parse((await request(g, AUTH, '/api/me', asOwner(t))).body);
-  assert.equal((await me('device-token')).manage, false);
-  assert.equal((await post(g, '/webauthn/register/options', {}, `${SESSION}=device-token`)).status, 403);
-  assert.equal((await post(g, '/api/apikeys/create', { name: 'x', scopes: ['health'] }, `${SESSION}=device-token`)).status, 403);
-  assert.equal((await post(g, '/logout-all', {}, `${SESSION}=device-token`)).status, 403);
-  assert.equal((await me('github-token')).manage, true);
-  assert.equal((await post(g, '/webauthn/register/options', {}, `${SESSION}=github-token`)).status, 200);
+  assert.equal((await me(DEV)).manage, false);
+  assert.equal((await post(g, '/webauthn/register/options', {}, `${SESSION}=${DEV}`)).status, 403);
+  assert.equal((await post(g, '/api/apikeys/create', { name: 'x', scopes: ['health'] }, `${SESSION}=${DEV}`)).status, 403);
+  assert.equal((await post(g, '/logout-all', {}, `${SESSION}=${DEV}`)).status, 403);
+  assert.equal((await me(GH)).manage, true);
+  assert.equal((await post(g, '/webauthn/register/options', {}, `${SESSION}=${GH}`)).status, 200);
   await stop(g);
 });

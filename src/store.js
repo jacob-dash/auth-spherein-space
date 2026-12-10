@@ -2,7 +2,6 @@
 // (%LOCALAPPDATA%\sphere-auth by default, SPHERE_AUTH_DATA to override).
 //
 //   github.json   { client_id, client_secret }   the GitHub OAuth app (you create it)
-//   shared.key    hex HMAC key for v1 X-Sphere-Auth (made on first start while any site uses v1)
 //   signing.pub   Ed25519 public key for v2 X-Sphere-Auth (rewritten on every start)
 //   state.db      registered security keys, sessions (hashes, never raw tokens), guest links,
 //                 people, invites, API keys: one row per record (SQLite, WAL)
@@ -18,6 +17,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { writeAtomic as kitWriteAtomic } from './sphere-kit.js';
 
 export const DATA_DIR = process.env.SPHERE_AUTH_DATA
   || path.join(process.env.LOCALAPPDATA || path.join(process.env.HOME || '.', '.local', 'share'), 'sphere-auth');
@@ -25,10 +25,11 @@ export const DATA_DIR = process.env.SPHERE_AUTH_DATA
 const file = (name) => path.join(DATA_DIR, name);
 const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
 
+// sphere-kit's writeAtomic (unique temp file, fsync, rename retried while a site holds the file
+// on Windows), then owner-only permissions where the OS has them.
 function writeAtomic(name, text) {
-  const tmp = file(`${name}.${process.pid}.tmp`);
-  fs.writeFileSync(tmp, text, { mode: 0o600 });
-  fs.renameSync(tmp, file(name));
+  kitWriteAtomic(file(name), text);
+  try { fs.chmodSync(file(name), 0o600); } catch { /* Windows: ACLs, not modes */ }
 }
 
 // A secret from the environment: NAME itself, or NAME_FILE naming a file that holds it
@@ -38,12 +39,6 @@ export function secret(name) {
   if (direct) return direct.trim();
   const f = process.env[`${name}_FILE`];
   return f ? fs.readFileSync(f, 'utf8').trim() : '';
-}
-
-export function sharedKey() {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  if (!fs.existsSync(file('shared.key'))) writeAtomic('shared.key', crypto.randomBytes(32).toString('hex') + '\n');
-  return Buffer.from(fs.readFileSync(file('shared.key'), 'utf8').trim(), 'hex');
 }
 
 // The v2 signing key: made fresh on every start and never written down, so a site that
@@ -83,7 +78,11 @@ export function github() {
 // update(kind, key, value) changes a record only if it is still there and says whether it
 // was (true/false, or a promise of that): a "last seen" must never bring back a record
 // that was removed meanwhile.
-export const KINDS = ['credentials', 'sessions', 'users', 'passes', 'members', 'invites', 'apikeys'];
+// A backend shared by several instances may also offer insert(kind, key, value) (only if no
+// such record exists) and take(kind, key) (remove it), each resolving true only for the one
+// call that did it: the database, not each instance's memory, decides who gets a new
+// credential id or uses an invite.
+export const KINDS = ['credentials', 'sessions', 'users', 'passes', 'members', 'invites', 'apikeys', 'enrolls'];
 
 export async function openSqlite(dbFile) {
   let DatabaseSync;
@@ -129,6 +128,13 @@ export function legacyRows(jsonFile) {
     for (const [key, value] of Object.entries(d[kind])) if (value && typeof value === 'object') rows.push([kind, key, value]);
   }
   return rows;
+}
+
+// A promise, or an error once `ms` have passed without it.
+function within(p, ms, what) {
+  let t;
+  const late = new Promise((_, reject) => { t = setTimeout(() => reject(new Error(`${what}: the database did not confirm in time`)), ms); });
+  return Promise.race([p, late]).finally(() => clearTimeout(t));
 }
 
 // Records as plain data, with the key each one is stored under.
@@ -178,7 +184,8 @@ export class State {
     // passes:      sha256(token) -> { id, hosts, label, userId, createdAt, expiresAt, uses, seenAt }
     // members:     id -> { id, name, hosts, owner, webauthnId, createdAt, expiresAt|null, seenAt }
     // invites:     sha256(token) -> { member, createdAt, expiresAt }
-    // apikeys:     sha256(token) -> { id, name, scopes, owner, hint, createdAt, expiresAt|null, lastUsedAt, uses }
+    // enrolls:     sha256(token) -> { userId, login, expiresAt }   (npm run enroll; used once)
+    // apikeys:     sha256(token) -> { id, name, scopes, owner, hint, createdAt, expiresAt|null, lastUsedAt, uses, usage: { endpoint: calls } }
   }
 
   // ---------- memory <-> backend ----------
@@ -338,6 +345,7 @@ export class State {
     for (const [k, p] of [...this.d.passes]) if (p.expiresAt < now) this.#del('passes', k);
     for (const [k, i] of [...this.d.invites]) if (i.expiresAt < now || !this.d.members.has(i.member)) this.#del('invites', k);
     for (const [k, a] of [...this.d.apikeys]) if (a.expiresAt && a.expiresAt < now) this.#del('apikeys', k);
+    for (const [k, e] of [...this.d.enrolls]) if (!(e.expiresAt > now)) this.#del('enrolls', k);
   }
 
   // ---------- guest links ----------
@@ -432,6 +440,40 @@ export class State {
   }
   endInvite(hash) { return this.#del('invites', hash); }
 
+  // ---------- once across instances ----------
+  // A new credential, or an invite used up, decided by the database when several instances
+  // share one (backend insert/take). True only for the one call that made or took it; with
+  // state.db one process holds everything, so the check in memory already is the whole story.
+  // Rejects when the database does not answer within `ms` (the change may still land: it is
+  // then applied here too).
+  async insertCredential(c, ms = 5000) {
+    if (typeof c?.id !== 'string' || !c.id || this.d.credentials.has(c.id)) return false;
+    if (!this.backend.insert) return this.addCredential(c);
+    const p = Promise.resolve(this.backend.insert('credentials', c.id, c)).then((ok) => {
+      if (ok && !this.d.credentials.has(c.id)) this.#apply('credentials', c.id, c);
+      return !!ok;
+    });
+    return within(p, ms, 'adding a credential');
+  }
+  async takeInvite(hash, ms = 5000) {
+    if (!this.inviteByHash(hash)) return false;
+    if (!this.backend.take) return this.#del('invites', hash);
+    const p = Promise.resolve(this.backend.take('invites', hash)).then((ok) => { this.d.invites.delete(hash); return !!ok; });
+    return within(p, ms, 'using an invite');
+  }
+  // An enrolment link. scripts/enroll.mjs writes it straight into the shared database and
+  // every instance hears of it; it is used once, by whichever instance is asked first.
+  enrollment(hash) {
+    const e = typeof hash === 'string' ? this.d.enrolls.get(hash) : undefined;
+    return e && e.expiresAt > Date.now() ? e : null;
+  }
+  async takeEnrollment(hash, ms = 5000) {
+    if (!this.enrollment(hash)) return false;
+    if (!this.backend.take) return this.#del('enrolls', hash);
+    const p = Promise.resolve(this.backend.take('enrolls', hash)).then((ok) => { this.d.enrolls.delete(hash); return !!ok; });
+    return within(p, ms, 'using an enrolment link');
+  }
+
   // ---------- API keys ----------
   // For api.<domain>. Only the hash is kept; `hint` is the last four characters, enough to
   // tell keys apart in a list.
@@ -448,14 +490,29 @@ export class State {
     const k = this.d.apikeys.get(sha(token));
     return k && (!k.expiresAt || k.expiresAt > Date.now()) ? k : null;
   }
-  // Use count is kept in memory and written with "last used" at most once a minute.
-  touchApiKey(k) {
+  // Use counts (all calls, and per endpoint template such as /v1/music/playlists/{id}) are kept in
+  // memory and written with "last used" at most once a minute.
+  touchApiKey(k, endpoint) {
     k.uses = (k.uses || 0) + 1;
+    if (endpoint) {
+      const u = k.usage || (k.usage = {});
+      if (u[endpoint] || Object.keys(u).length < 100) u[endpoint] = (u[endpoint] || 0) + 1;
+    }
     if (!k.lastUsedAt || Date.now() - k.lastUsedAt > 60e3) { k.lastUsedAt = Date.now(); this.#save('apikeys', k); }
   }
   apiKeysOf(owner) {
     const now = Date.now(), id = String(owner);
     return [...this.d.apikeys.values()].filter((k) => k.owner === id && (!k.expiresAt || k.expiresAt > now));
+  }
+  // Name and scopes can change without a new token (anything using the key keeps working).
+  editApiKey(owner, id, { name, scopes }) {
+    const uid = String(owner), now = Date.now();
+    const k = [...this.d.apikeys.values()].find((a) => a.id === id && a.owner === uid && (!a.expiresAt || a.expiresAt > now));
+    if (!k) return null;
+    if (name !== undefined) k.name = name;
+    if (scopes !== undefined) k.scopes = scopes;
+    this.#save('apikeys', k);
+    return k;
   }
   endApiKey(owner, id) {
     const uid = String(owner);
