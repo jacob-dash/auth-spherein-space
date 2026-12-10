@@ -76,6 +76,16 @@ test('parseArgs: defaults, flags and validation', () => {
   assert.throws(() => opts(['--login', 'login']), /start with/);
   assert.throws(() => opts(['--args', 'x']), /need --exe/);
   assert.throws(() => opts(['--bogus']), /Unknown option/);
+  // registry flags
+  assert.equal(o.health, '/healthz');
+  assert.equal(o.id, 'demo');
+  assert.equal(opts(['--health', 'none']).health, null);
+  assert.throws(() => opts(['--health', 'healthz']), /starting with/);
+  assert.throws(() => opts(['--id', 'Bad Id']), /--id/);
+  assert.throws(() => opts(['--status-order', 'x']), /--status-order/);
+  assert.throws(() => opts(['--health', 'none', '--public']), /need a health path/);
+  const r = opts(['--id', 'demo2', '--public', '--status-group', 'media', '--status-order', '5', '--status-name', 'Demo TV', '--repair']);
+  assert.deepEqual([r.id, r.public, r.statusGroup, r.statusOrder, r.statusName, r.repair], ['demo2', true, 'media', 5, 'Demo TV', true]);
 });
 
 test('takenPorts reads the port map table and the taken line only', () => {
@@ -111,6 +121,8 @@ test('portProblems: refuses taken, listening and used ports, allows a resumed ru
   assert.match(music, /gateway site music/);
   assert.match(music, /Nova service music/);
   assert.match(portProblems(8700, base).join(), /gateway/);
+  const ids = { ...base, sites: [...base.sites, { host: 'noo2.spherein.space', id: 'zenith', upstream: 'http://127.0.0.1:8081' }], id: 'zenith' };
+  assert.match(portProblems(8895, ids).join(), /Nova id zenith is already site noo2/);
   // A re-run after step 2 put demo on 8890: the port being up (and later listed) is expected.
   const resumed = { ...base, taken: new Set([8890]), sites: [...base.sites, { host: 'demo.spherein.space', upstream: 'http://127.0.0.1:8890' }] };
   assert.deepEqual(portProblems(8890, resumed), []);
@@ -120,13 +132,13 @@ test('addSiteText appends one entry in the file layout and keeps every other byt
   const o = opts(['--guests', '--login', '/login', '--open', '/icon.svg', '--description', 'A demo', '--icon', '/icon.svg']);
   const e = siteEntry(o);
   assert.deepEqual(e, { host: 'demo.spherein.space', name: 'Demo', description: 'A demo', upstream: 'http://127.0.0.1:8890',
-    mode: 'enforce', guests: true, assertion: 'v2', icon: '/icon.svg', login: ['/login'], open: ['/icon.svg'] });
+    mode: 'enforce', guests: true, assertion: 'v2', icon: '/icon.svg', health: '/healthz', login: ['/login'], open: ['/icon.svg'] });
   const file = path.join(tmp, 'sphere.config.json');
   fs.writeFileSync(file, SITES);
   const next = addSiteText(fs.readFileSync(file, 'utf8'), e);
   const lastOld = '      "open": ["/icon.svg"]}';
   assert.ok(next.startsWith(SITES.slice(0, SITES.indexOf(lastOld) + lastOld.length) + ',\n'));
-  assert.ok(next.includes('\n    {"host": "demo.spherein.space", "name": "Demo", "description": "A demo", "upstream": "http://127.0.0.1:8890", "mode": "enforce", "guests": true, "assertion": "v2", "icon": "/icon.svg",\n      "login": ["/login"],\n      "open": ["/icon.svg"]}\n  ]\n}\n'));
+  assert.ok(next.includes('\n    {"host": "demo.spherein.space", "name": "Demo", "description": "A demo", "upstream": "http://127.0.0.1:8890", "mode": "enforce", "guests": true, "assertion": "v2", "icon": "/icon.svg", "health": "/healthz",\n      "login": ["/login"],\n      "open": ["/icon.svg"]}\n  ]\n}\n'));
   const parsed = JSON.parse(next);
   assert.equal(parsed.sites.length, 4);
   assert.equal(parsed.sites[1].openFile, '%USERPROFILE%\\Desktop\\Zenith\\panel\\data\\gateway-open.json');
@@ -136,7 +148,7 @@ test('addSiteText appends one entry in the file layout and keeps every other byt
 });
 
 test('public sites get no assertion; plain entries stay on one line', () => {
-  const e = siteEntry(opts(['--mode', 'public']));
+  const e = siteEntry(opts(['--mode', 'public', '--health', 'none']));
   assert.equal(e.assertion, undefined);
   assert.equal(renderSite(e), '{"host": "demo.spherein.space", "name": "Demo", "description": "Demo", "upstream": "http://127.0.0.1:8890", "mode": "public"}');
   assert.equal(siteEntry(opts(['--mode', 'sso'])).assertion, 'v2');
@@ -153,14 +165,34 @@ test('addSiteText works on the real config layout (a temp copy)', { skip: !fs.ex
   assert.ok(added.length <= 3, added.join('\n'));
 });
 
-test('addServiceText keeps backslashes, layout and other entries', () => {
-  const o = parseArgs(['demo', '8890', '--exe', 'C:\\Infra\\demo app\\dist\\demo.exe', '--project', 'C:\\Infra\\demo app']);
+test('siteEntry carries the registry fields Nova reads (waifu/app/registry.py)', () => {
+  const o = parseArgs(['demo', '8890', '--exe', 'C:\\Infra\\demo.exe', '--id', 'demotv', '--public', '--status-group', 'media',
+    '--status-order', '5', '--status-name', 'Demo TV']);
+  const e = siteEntry(o);
+  assert.deepEqual(Object.fromEntries(['id', 'health', 'task', 'statusGroup', 'statusOrder', 'statusName', 'public'].map((k) => [k, e[k]])),
+    { id: 'demotv', health: '/healthz', task: 'SphereDemo', statusGroup: 'media', statusOrder: 5, statusName: 'Demo TV', public: true });
+  // No task unless --exe makes one or it exists; no id when it is the name; no Nova fields at all with --health none.
+  const plain = siteEntry(opts());
+  assert.equal(plain.task, undefined);
+  assert.equal(plain.id, undefined);
+  assert.equal(siteEntry({ ...opts(), taskExists: true }).task, 'SphereDemo');
+  const none = siteEntry(opts(['--health', 'none', '--id', 'other']));
+  for (const k of ['id', 'health', 'task', 'public']) assert.equal(none[k], undefined, k);
+  // The one-line layout keeps them on the main line.
+  assert.match(renderSite(e), /"mode": "enforce", "assertion": "v2", "id": "demotv", "health": "\/healthz", "task": "SphereDemo", "statusGroup": "media", "statusOrder": 5, "statusName": "Demo TV", "public": true\}$/);
+});
+
+test('Nova config.json: untouched without --repair/--project; extras only, keeping backslashes and layout', () => {
+  assert.equal(serviceEntry(opts()), null);
+  assert.equal(serviceEntry(parseArgs(['demo', '8890', '--exe', 'C:\\Infra\\demo.exe'])), null);
+  const o = parseArgs(['demo', '8890', '--exe', 'C:\\Infra\\demo app\\dist\\demo.exe', '--project', 'C:\\Infra\\demo app', '--repair']);
   const svc = serviceEntry(o);
-  assert.equal(svc.url, 'http://127.0.0.1:8890');
-  assert.equal(svc.health_path, '/healthz');
+  for (const k of ['url', 'health_path', 'restart', 'task']) assert.equal(svc[k], undefined, k);
+  assert.equal(svc.id, 'demo');
   assert.deepEqual(svc.process, ['demo.exe']);
-  assert.deepEqual(svc.restart, { task: 'SphereDemo', port: 8890 });
-  const next = addServiceText(NOVA, svc);
+  assert.deepEqual(svc.repair_on, ['down']);
+  assert.equal(serviceEntry(opts(['--project', 'C:\\Infra\\x'])).repair_on, undefined);
+  const next = addServiceText(NOVA, svc, 8890);
   assert.ok(next.startsWith(NOVA.slice(0, NOVA.indexOf('    }\n  ],'))));
   const parsed = JSON.parse(next);
   assert.equal(parsed.cloudflare_key_file, 'C:\\keys\\cf.key');
@@ -169,15 +201,17 @@ test('addServiceText keeps backslashes, layout and other entries', () => {
   assert.deepEqual(parsed.mcp_tasks, [{ services: ['not', 'this', 'one'] }]);
   // Same layout as JSON.stringify(..., 2), which is how Nova's file is written.
   assert.equal(next, JSON.stringify(parsed, null, 2) + '\n');
-  assert.equal(addServiceText(next, svc), null);
-  assert.throws(() => addServiceText(next, { ...svc, url: 'http://127.0.0.1:1' }), /already has a service/);
+  assert.equal(addServiceText(next, svc, 8890), null);
+  // An entry with that id at another address is some other service: refused.
+  assert.throws(() => addServiceText(NOVA, { ...svc, id: 'music' }, 8890), /already has a service/);
+  assert.equal(addServiceText(NOVA, { ...svc, id: 'music' }, 8860), null);
 });
 
 test('addServiceText on a temp copy of the real Nova config', { skip: !fs.existsSync(path.join(os.homedir(), 'Desktop', 'Infrastructure', 'waifu', 'config.json')) }, () => {
   const copy = path.join(tmp, 'nova-copy.json');
   fs.copyFileSync(path.join(os.homedir(), 'Desktop', 'Infrastructure', 'waifu', 'config.json'), copy);
   const before = fs.readFileSync(copy, 'utf8');
-  const next = addServiceText(before, serviceEntry(opts()));
+  const next = addServiceText(before, serviceEntry(opts(['--repair'])), 8890);
   const a = JSON.parse(before.replace(/^\uFEFF/, '')), b = JSON.parse(next.replace(/^\uFEFF/, ''));
   assert.equal(b.services.length, a.services.length + 1);
   assert.deepEqual(b.services.slice(0, -1), a.services);

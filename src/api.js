@@ -3,25 +3,35 @@
 // Everything under /v1 needs an API key made in the portal (auth.<domain>, "API keys"):
 //   Authorization: Bearer sph_...      or      X-API-Key: sph_...
 // Never in the query string, where it would end up in browser history and logs. Each key has
-// scopes (health, traffic, web), an optional end date, and a rate limit. Only the reference
+// scopes (see SCOPES), an optional end date, and rate limits (BUCKETS). Only the reference
 // page (/), the OpenAPI document (/openapi.json), its assets and the liveness check /healthz
 // ({"ok":true}) answer without a key; they describe the API in general terms and name none of the sites.
 //
 // What answers never contain: upstream addresses or ports, file paths, visitor IPs, user or
 // GitHub ids, session or guest-link details, request paths. Services are named by the
 // first label of their public host name, which DNS already tells anyone.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import readline from 'node:readline';
+import { LOG_FILE_RE, readLog } from './telemetry.js';
+import { GAMES, BOARDS, createGames } from './games.js';
 import { spec } from './openapi.js';
+import { APP_BUCKETS, APP_SCOPES, createApps } from './apps.js';
 import { DNS_TYPES, WebError, bodyText, fetchPublic, lookup, readHtml } from './web.js';
 
 export const SCOPES = {
   health: 'Service status, response times and uptime',
   traffic: 'Request counts, error rates and latency seen by the gateway',
   web: 'Read public web pages, check URLs and TLS, look up DNS',
+  games: 'Minecraft and Hytale player data: seen, join date, stats, names, chat, deaths, leaderboards',
+  ...APP_SCOPES,
 };
-const LIMIT = { all: 120, web: 30 };   // requests per minute per key
+// Requests per key: `all` counts every call; a route may also count in one narrower bucket
+// (web tools, slow searches).
+const BUCKETS = { all: { limit: 120, windowMs: 60e3 }, web: { limit: 30, windowMs: 60e3 }, ...APP_BUCKETS };
+const LIMIT = Object.fromEntries(Object.entries(BUCKETS).map(([n, b]) => [n, b.limit]));
+const SLOW_MS = 1000;                  // /v1/traffic/slow keeps requests at least this slow
+const KEEP_RECENT = 500;               // errors and slow requests kept for /v1/traffic/errors|slow
 const BAD_KEYS_MAX = 20;               // failed key checks per address per 10 minutes
 
 const SLOT = 300e3;                    // traffic buckets: 5 minutes
@@ -35,7 +45,12 @@ const WIDTH = F.lat + LAT.length;
 const iso = (t) => (t ? new Date(t).toISOString() : null);
 const round = (n, d = 1) => (Number.isFinite(n) ? Math.round(n * 10 ** d) / 10 ** d : null);
 
-export function createApi({ host, authOrigin, sites, state, limits, addrKey, allowed, probe, dataDir, onEvent, root, log }) {
+export function createApi({ host, authOrigin, sites, state, limits, addrKey, allowed, probe, dataDir, onEvent, root, log, games: gamesCfg, assertFor, sources }) {
+  // ---------- games: player data read from the proxies' stats files (src/games.js) ----------
+  const games = createGames(gamesCfg, { log });
+  // ---------- apps: flights, music, manga, west, vpn, status page, metrics (src/apps.js) ----------
+  const apps = createApps({ sites, assertFor, sources, log });
+
   // ---------- services ----------
   // The sites the portal shows, plus the portal itself. id = first label of the host
   // ("home" for the bare domain).
@@ -92,11 +107,29 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
   // ---------- traffic: live 5-minute aggregates from the request log ----------
   const slots = new Map();   // slot -> Map(service id -> Float64Array(WIDTH))
   let lastPrune = 0;
+  // The last failed and slow requests, one row each: no path, query, visitor or address.
+  const recent = { errors: [], slow: [] };
+  function remember(list, row) {
+    list.push(row);
+    // The backfill adds older rows after newer live ones, so trim by time, not by arrival.
+    if (list.length > KEEP_RECENT * 1.2) { list.sort((a, b) => b.at - a.at); list.length = KEEP_RECENT; }
+  }
   function ingest(ev) {
     const t = Date.parse(ev.time);
     if (!(t > Date.now() - DAY)) return;
     const slot = Math.floor(t / SLOT);
     const id = idOfHost.get(ev['server.address']) || 'other';
+    {
+      const st = Number(ev['http.response.status_code']) || null, err = ev['error.type'] || null, ws = !!ev['sphere.websocket'];
+      const failed = st >= 500 || (err && err !== 'client_abort'), slow = !ws && ev.duration_ms >= SLOW_MS;
+      if (failed || slow) {
+        const row = { at: t, service: id, method: ev['http.request.method'] || null, status: st, error: err,
+          duration_ms: Number.isFinite(ev.duration_ms) ? round(ev.duration_ms, 1) : null, outcome: ev['sphere.outcome'] || null,
+          auth: ev['sphere.auth'] || null, websocket: ws, request_id: ev.trace_id || null };
+        if (failed) remember(recent.errors, row);
+        if (slow) remember(recent.slow, row);
+      }
+    }
     let m = slots.get(slot);
     if (!m) { m = new Map(); slots.set(slot, m); }
     let a = m.get(id);
@@ -132,9 +165,9 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
     const dir = path.join(dataDir, 'requests');
     const from = new Date(Date.now() - DAY).toISOString().slice(0, 10);
     try {
-      const files = fs.readdirSync(dir).filter((f) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(f) && f.slice(0, 10) >= from).sort();
+      const files = fs.readdirSync(dir).filter((f) => LOG_FILE_RE.test(f) && f.slice(0, 10) >= from).sort();
       for (const f of files) {
-        const rl = readline.createInterface({ input: fs.createReadStream(path.join(dir, f)), crlfDelay: Infinity });
+        const rl = readLog(path.join(dir, f));
         for await (const line of rl) {
           if (!line) continue;
           let ev; try { ev = JSON.parse(line); } catch { continue; }
@@ -193,9 +226,9 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
   // ---------- keys and limits ----------
   // Counted in the gateway's rate-limit counters (src/shared.js), so several instances share them.
   async function rate(k, bucket) {
-    const minute = Math.floor(Date.now() / 60e3);
-    const n = await limits.hit(`api:${k.id}:${bucket}:${minute}`, 90e3);
-    return { limit: LIMIT[bucket], remaining: Math.max(0, LIMIT[bucket] - n), reset: 60 - Math.floor((Date.now() / 1000) % 60), over: n > LIMIT[bucket] };
+    const b = BUCKETS[bucket], now = Date.now(), slot = Math.floor(now / b.windowMs);
+    const n = await limits.hit(`api:${k.id}:${bucket}:${slot}`, b.windowMs * 1.5);
+    return { bucket, limit: b.limit, remaining: Math.max(0, b.limit - n), reset: Math.ceil(((slot + 1) * b.windowMs - now) / 1000), over: n > b.limit };
   }
   function keyOf(req) {
     const auth = String(req.headers.authorization || '');
@@ -209,16 +242,16 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
     'x-robots-tag': 'noindex, nofollow', 'strict-transport-security': 'max-age=31536000; includeSubDomains',
     'referrer-policy': 'no-referrer',
     // Keys are bearer tokens, never cookies, so any origin may call (a script, another tool).
-    'access-control-allow-origin': '*', 'access-control-allow-headers': 'authorization, x-api-key, content-type',
-    'access-control-allow-methods': 'GET, OPTIONS', 'access-control-max-age': '600',
-    'access-control-expose-headers': 'x-request-id, ratelimit-limit, ratelimit-remaining, ratelimit-reset, retry-after',
+    'access-control-allow-origin': '*', 'access-control-allow-headers': 'authorization, x-api-key, content-type, if-none-match, mcp-protocol-version',
+    'access-control-allow-methods': 'GET, POST, OPTIONS', 'access-control-max-age': '600',
+    'access-control-expose-headers': 'etag, x-request-id, ratelimit-limit, ratelimit-remaining, ratelimit-reset, retry-after',
   };
   function send(res, status, body, type, extra = {}) {
     res.writeHead(status, { ...BASE, 'content-type': type, ...extra });
     res.end(body);
   }
-  const json = (res, status, obj, extra) => send(res, status, JSON.stringify(obj, null, 2), 'application/json; charset=utf-8', extra);
-  const fail = (res, status, code, message, extra) => json(res, status, { error: { code, message } }, extra);
+  const json = (res, status, obj, extra, indent = false) => send(res, status, indent ? JSON.stringify(obj, null, 2) : JSON.stringify(obj), 'application/json; charset=utf-8', extra);
+  const fail = (res, status, code, message, extra, indent) => json(res, status, { error: { code, message } }, extra, indent);
 
   const PAGE_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
     + "font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
@@ -243,7 +276,8 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
 <link rel="stylesheet" href="/static/reference.css">
 <script src="/static/reference.js" defer></script></head>
 <body data-keys="${authOrigin}/#api-keys"><noscript><p class="noscript">The reference needs JavaScript. The plain spec is at <a href="/openapi.json">/openapi.json</a>.</p></noscript></body></html>`;
-  const specJson = JSON.stringify(spec({ host, scopes: SCOPES, limits: LIMIT, dnsTypes: DNS_TYPES }), null, 2);
+  const specJson = JSON.stringify(spec({ host, scopes: SCOPES, limits: LIMIT, dnsTypes: DNS_TYPES, games: GAMES, boards: Object.keys(BOARDS) }));
+  const specEtag = `"${crypto.createHash('sha256').update(specJson).digest('base64url').slice(0, 27)}"`;
 
   const DURATION = /^(\d{1,4})(m|h)$/;
   function window(v, def, maxMs) {
@@ -275,11 +309,28 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
     return { status: up === list.length ? 'up' : up === 0 ? 'down' : 'degraded', up, down: list.length - up, total: list.length };
   }
 
+  // /v1/traffic/errors and /v1/traffic/slow: the kept rows, filtered.
+  function recentRows(which, u, order) {
+    const since = window(u.searchParams.get('since'), '24h', DAY);
+    if (!since) throw new WebError('bad_since', 'since is a duration from 5m to 24h, such as 15m, 1h or 24h.', 400);
+    const sid = u.searchParams.get('service');
+    if (sid && !byId.has(sid) && !['auth', 'api', 'other'].includes(sid)) throw new WebError('not_found', 'No service with that id.', 404);
+    const n = Number(u.searchParams.get('limit') ?? 50);
+    if (!Number.isInteger(n) || n < 1 || n > 200) throw new WebError('bad_param', 'limit is a whole number from 1 to 200.', 400);
+    const minMs = which === 'slow' ? Number(u.searchParams.get('min_ms') ?? SLOW_MS) : 0;
+    if (which === 'slow' && (!Number.isFinite(minMs) || minMs < SLOW_MS || minMs > 600e3)) throw new WebError('bad_param', `min_ms is from ${SLOW_MS} to 600000.`, 400);
+    const from = Date.now() - since;
+    const rows = recent[which].filter((r) => r.at >= from && (!sid || r.service === sid) && (which !== 'slow' || r.duration_ms >= minMs)).sort(order);
+    return { since: iso(from), until: iso(Date.now()), complete: backfilled, ...(which === 'slow' ? { min_ms: minMs } : {}),
+      total: rows.length, requests: rows.slice(0, n).map(({ at, ...r }) => ({ time: iso(at), ...r })) };
+  }
+
   // ---------- routes ----------
   const routes = {
     '/v1/me': { scope: null, run: (k, _u, lim) => ({
-      key: { id: k.id, name: k.name, scopes: k.scopes, created_at: iso(k.createdAt), expires_at: iso(k.expiresAt), last_used_at: iso(k.lastUsedAt) },
-      rate_limit: { limit: lim.limit, remaining: lim.remaining, reset_seconds: lim.reset, web_limit: LIMIT.web } }) },
+      key: { id: k.id, name: k.name, scopes: k.scopes, created_at: iso(k.createdAt), expires_at: iso(k.expiresAt), last_used_at: iso(k.lastUsedAt),
+        calls: k.uses || 0, calls_by_endpoint: { ...(k.usage || {}) } },
+      rate_limit: { limit: lim.limit, remaining: lim.remaining, reset_seconds: lim.reset, web_limit: LIMIT.web, stays_limit_per_hour: LIMIT.stays } }) },
     '/v1/status': { scope: 'health', run: async () => {
       await refresh();
       return { ...overall(), time: iso(Date.now()), gateway: { uptime_seconds: Math.round(process.uptime()), history_since: iso(started) } };
@@ -305,6 +356,8 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
       if (sid && !byId.has(sid) && !['auth', 'api', 'other'].includes(sid)) throw new WebError('not_found', 'No service with that id.', 404);
       return traffic(since, step, sid || null);
     } },
+    '/v1/traffic/errors': { scope: 'traffic', run: (_k, u) => recentRows('errors', u, (a, b) => b.at - a.at) },
+    '/v1/traffic/slow': { scope: 'traffic', run: (_k, u) => recentRows('slow', u, (a, b) => b.duration_ms - a.duration_ms || b.at - a.at) },
     '/v1/web/read': { scope: 'web', web: true, run: async (_k, u) => {
       const maxChars = Math.max(500, Math.min(100000, Number(u.searchParams.get('max_chars')) || 20000));
       const withLinks = u.searchParams.get('links') !== 'false';
@@ -337,52 +390,224 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
     '/v1/web/dns': { scope: 'web', web: true, run: (_k, u) => lookup(u.searchParams.get('name'), u.searchParams.get('type')) },
   };
 
+  // ---------- /v1/summary ----------
+  // One small answer with the headline of every part the key may read. Each part is asked at the
+  // same time and has SECTION_MS to answer; a part that fails or is late is listed under
+  // `unavailable` with its error instead of failing the whole answer (and never shows old data).
+  const SECTION_MS = 8000;
+  const SECTIONS = {
+    status: { scope: 'health', run: async () => {
+      await refresh();
+      return { ...overall(), down_now: services.filter((s) => live.get(s.id)?.status === 'down').map((s) => s.id) };
+    } },
+    ...apps.sections,
+  };
+  async function summary(k, u) {
+    const want = u.searchParams.get('only');
+    const names = want ? want.split(',').map((s) => s.trim()).filter(Boolean) : Object.keys(SECTIONS);
+    const unknown = names.filter((n) => !SECTIONS[n]);
+    if (unknown.length) throw new WebError('bad_param', `only is a comma list of: ${Object.keys(SECTIONS).join(', ')}.`, 400);
+    const mine = names.filter((n) => !SECTIONS[n].scope || k.scopes.includes(SECTIONS[n].scope));
+    const out = { time: iso(Date.now()) }, unavailable = {};
+    await Promise.all(mine.map(async (n) => {
+      let t;
+      const late = new Promise((_, reject) => { t = setTimeout(() => reject(new WebError('app_timeout', 'Took too long to answer.', 504)), SECTION_MS); });
+      try { out[n] = await Promise.race([SECTIONS[n].run(k, u), late]); } catch (e) {
+        out[n] = null;
+        unavailable[n] = e instanceof WebError ? { code: e.code, message: e.message } : { code: 'error', message: 'Could not answer.' };
+        if (!(e instanceof WebError)) log(`api: summary ${n}: ${e.message}`);
+      } finally { clearTimeout(t); }
+    }));
+    out.unavailable = unavailable;
+    return out;
+  }
+  routes['/v1/summary'] = { scope: null, run: summary };
+  for (const [name, r] of Object.entries(routes)) r.name = name;
+
+  // The route for a path, with `name` = its template (what usage counts and MCP tools are keyed by).
+  function resolve(p) {
+    const r = routes[p] || apps.route(p);
+    if (r) return r;
+    const game = /^\/v1\/(minecraft|hytale)(\/.*)?$/.exec(p);
+    if (game) {
+      const rest = (game[2] || '').replace(/^\/players\/[^/]+/, '/players/{player}').replace(/^\/uuid\/[^/]+$/, '/uuid/{name}');
+      return { name: `/v1/{game}${rest}`, scope: 'games', run: (_k, u) => games.run(game[1], game[2] || '', u) };
+    }
+    const svc = /^\/v1\/services\/([a-z0-9-]{1,40})$/.exec(p);
+    if (svc) return { name: '/v1/services/{id}', scope: 'health', run: async () => {
+      const s = byId.get(svc[1]);
+      if (!s) throw new WebError('not_found', 'No service with that id.', 404);
+      await refresh();
+      return { ...serviceView(s), history: uptimeSeries(s.id, 3600e3), traffic_24h: totals(trafficFor(s.id)) };
+    } };
+    return null;
+  }
+
+  // ---------- keys ----------
+  // The key on a request, or an answer saying why not. A few wrong keys from one address and it
+  // has to wait.
+  async function authorize(req, trace) {
+    const ip = addrKey(req);   // an IPv6 /64 counts as one address
+    if (await limits.count(`badkey:${ip}`) >= BAD_KEYS_MAX) return { error: [429, 'too_many_bad_keys', 'Too many wrong keys from here. Wait a few minutes.', { 'retry-after': '600' }] };
+    const token = keyOf(req);
+    const k = token && state.apiKey(token);
+    // A key works only while the account that made it is still allowed here.
+    if (!k || !k.owner || !allowed.has(String(k.owner))) {
+      if (token) await limits.hit(`badkey:${ip}`, 600e3);
+      return { error: [401, token ? 'bad_key' : 'no_key', token ? 'That API key is not valid, has expired or was revoked.'
+        : `Send an API key: Authorization: Bearer <key>. Keys are made at ${authOrigin}.`, { 'www-authenticate': 'Bearer realm="api"' }] };
+    }
+    if (trace) trace.auth = 'apikey';
+    return { k };
+  }
+  // Runs one route for a key: scope, rate limits, use count. `counted`: the request was already
+  // counted toward the key's limit (an MCP call counts once, however it is answered).
+  async function execute(k, route, url, { counted = null } = {}) {
+    if (route.scope && !k.scopes.includes(route.scope)) return { status: 403, error: ['missing_scope', `This key lacks the "${route.scope}" scope.`], headers: {} };
+    const extra = route.bucket || (route.web ? 'web' : null);
+    const lim = counted || await rate(k, 'all'), wlim = extra ? await rate(k, extra) : null;
+    const use = wlim && (wlim.over || wlim.remaining < lim.remaining) ? wlim : lim;
+    const headers = { 'ratelimit-limit': String(use.limit), 'ratelimit-remaining': String(use.remaining), 'ratelimit-reset': String(use.reset) };
+    if (lim.over || wlim?.over) {
+      const msg = wlim?.over && wlim.bucket === 'stays' ? `Hotel and car searches are limited to ${LIMIT.stays} an hour per key. Try again in ${Math.ceil(wlim.reset / 60)} minutes.`
+        : 'Rate limit reached. Try again in a minute.';
+      return { status: 429, error: ['rate_limited', msg], headers: { ...headers, 'retry-after': String(use.reset) } };
+    }
+    state.touchApiKey(k, route.name);
+    try {
+      return { status: 200, body: await route.run(k, url, lim), headers };
+    } catch (e) {
+      if (e instanceof WebError) return { status: e.status, error: [e.code, e.message], headers };
+      throw e;
+    }
+  }
+
+  // ---------- answers: compact JSON, ETag ----------
+  // Compact unless ?pretty=1. A strong ETag over the exact bytes: a caller that sends it back in
+  // If-None-Match gets an empty 304 when nothing changed (the call still counts toward its limit,
+  // and the data is still read fresh: the ETag saves bytes, never a check).
+  const pretty = (u) => ['1', 'true'].includes(u.searchParams.get('pretty'));
+  function answer(req, res, url, r) {
+    if (r.error) return fail(res, r.status, r.error[0], r.error[1], r.headers, pretty(url));
+    const body = pretty(url) ? JSON.stringify(r.body, null, 2) : JSON.stringify(r.body);
+    const etag = `"${crypto.createHash('sha256').update(body).digest('base64url').slice(0, 27)}"`;
+    const headers = { ...r.headers, etag, 'cache-control': 'private, no-cache' };
+    const inm = String(req.headers['if-none-match'] || '');
+    if (inm && inm.split(',').some((t) => t.trim().replace(/^W\//, '') === etag)) {
+      res.writeHead(304, { ...BASE, ...headers });
+      return res.end();
+    }
+    return send(res, 200, body, 'application/json; charset=utf-8', headers);
+  }
+
+  // ---------- MCP: the same endpoints as tools ----------
+  // Streamable HTTP, stateless: POST /mcp with one JSON-RPC message, a JSON answer back. Tools are
+  // made from the OpenAPI document (one per GET operation, named by its operationId), and the
+  // list a key sees holds only the tools its scopes allow. A tool call runs the endpoint exactly
+  // as a GET would (scope, limits, use count), so MCP adds no second set of rules.
+  const MCP_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
+  const MCP_MAX_BODY = 64 * 1024;
+  const specDoc = JSON.parse(specJson);
+  const tools = [];
+  for (const [tpl, item] of Object.entries(specDoc.paths)) {
+    const op = item.get;
+    if (!op?.operationId) continue;
+    const props = {}, required = [];
+    for (const prm of op.parameters || []) {
+      props[prm.name] = { ...prm.schema, description: prm.description };
+      if (prm.required) required.push(prm.name);
+    }
+    tools.push({ tpl, scope: op['x-scope'] || null, path: (op.parameters || []).filter((x) => x.in === 'path').map((x) => x.name),
+      def: { name: op.operationId, title: op.summary, description: `${op.summary}. ${String(op.description || '').split('\n\nScope:')[0]}`,
+        inputSchema: { type: 'object', properties: props, ...(required.length ? { required } : {}), additionalProperties: false },
+        annotations: { readOnlyHint: true, openWorldHint: op.tags?.[0] === 'Web' } } });
+  }
+  const toolByName = new Map(tools.map((t) => [t.def.name, t]));
+  function readBody(req) {
+    return new Promise((resolve, reject) => {
+      const chunks = []; let size = 0;
+      // 15 s for the whole body: the server has no request timeout of its own, and a body that
+      // never finishes would otherwise hold this request (and its socket) for ever.
+      const timer = setTimeout(() => { reject(new WebError('body_timeout', 'The request body took too long.', 408)); req.destroy(); }, 15e3);
+      const fail = (e) => { clearTimeout(timer); reject(e); };
+      req.on('data', (c) => { size += c.length; if (size > MCP_MAX_BODY) { fail(new WebError('too_large', 'Body over 64 KB.', 413)); req.destroy(); } else chunks.push(c); });
+      req.on('end', () => { clearTimeout(timer); resolve(Buffer.concat(chunks).toString('utf8')); });
+      req.on('error', fail);
+      req.on('close', () => fail(new Error('closed')));
+    });
+  }
+  const rpc = (id, result) => ({ jsonrpc: '2.0', id, result });
+  const rpcError = (id, code, message, data) => ({ jsonrpc: '2.0', id: id ?? null, error: { code, message, ...(data ? { data } : {}) } });
+  async function mcp(req, res, trace) {
+    if (req.method !== 'POST') return fail(res, 405, 'method_not_allowed', 'MCP takes POST (no event stream here).', { allow: 'POST, OPTIONS' });
+    const a = await authorize(req, trace);
+    if (a.error) return fail(res, a.error[0], a.error[1], a.error[2], a.error[3]);
+    const { k } = a;
+    let msg;
+    try { msg = JSON.parse(await readBody(req)); } catch (e) {
+      if (e instanceof WebError) return fail(res, e.status, e.code, e.message);
+      return json(res, 400, rpcError(null, -32700, 'Not JSON.'));
+    }
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg) || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
+      return json(res, 400, rpcError(msg?.id, -32600, 'One JSON-RPC 2.0 message per request.'));
+    }
+    // Notifications and answers to us need nothing back.
+    if (msg.id === undefined || msg.id === null) { res.writeHead(202, BASE); return res.end(); }
+    const lim = await rate(k, 'all');
+    const rl = { 'ratelimit-limit': String(lim.limit), 'ratelimit-remaining': String(lim.remaining), 'ratelimit-reset': String(lim.reset) };
+    if (lim.over) return json(res, 429, rpcError(msg.id, -32000, 'Rate limit reached. Try again in a minute.'), { ...rl, 'retry-after': String(lim.reset) });
+    const p = msg.params || {};
+    switch (msg.method) {
+      case 'initialize': {
+        const version = MCP_VERSIONS.includes(p.protocolVersion) ? p.protocolVersion : MCP_VERSIONS[0];
+        return json(res, 200, rpc(msg.id, { protocolVersion: version, capabilities: { tools: { listChanged: false } },
+          serverInfo: { name: 'sphere-api', title: 'Sphere API', version: specDoc.info.version },
+          instructions: 'Read-only views of the self-hosted apps: service health and traffic, fares and hotel/car prices, news, media lists, VPN, resources, game proxies and player data, tracked threads and web tools. Times are ISO 8601 UTC. Hotel and car searches are slow (up to a minute) and limited per hour: ask only when the user wants prices.' }), rl);
+      }
+      case 'ping': return json(res, 200, rpc(msg.id, {}), rl);
+      case 'tools/list':
+        return json(res, 200, rpc(msg.id, { tools: tools.filter((t) => !t.scope || k.scopes.includes(t.scope)).map((t) => t.def) }), rl);
+      case 'tools/call': {
+        const t = toolByName.get(p.name);
+        if (!t || (t.scope && !k.scopes.includes(t.scope))) return json(res, 200, rpcError(msg.id, -32602, `No tool named ${String(p.name).slice(0, 60)} for this key.`), rl);
+        const args = p.arguments && typeof p.arguments === 'object' ? p.arguments : {};
+        let pathname = t.tpl;
+        for (const name of t.path) {
+          if (args[name] === undefined || args[name] === '') return json(res, 200, rpcError(msg.id, -32602, `${name} is required.`), rl);
+          pathname = pathname.replace(`{${name}}`, encodeURIComponent(String(args[name])));
+        }
+        const u = new URL(`https://${host}${pathname}`);
+        for (const [name, v] of Object.entries(args)) if (!t.path.includes(name) && v !== undefined && v !== null) u.searchParams.set(name, Array.isArray(v) ? v.join(',') : String(v));
+        const route = resolve(u.pathname);
+        if (!route) return json(res, 200, rpcError(msg.id, -32602, 'No such endpoint.'), rl);
+        const r = await execute(k, route, u, { counted: lim });
+        const result = r.error
+          ? { content: [{ type: 'text', text: JSON.stringify({ error: { code: r.error[0], message: r.error[1] } }) }], isError: true }
+          : { content: [{ type: 'text', text: JSON.stringify(r.body) }], structuredContent: r.body };
+        return json(res, 200, rpc(msg.id, result), { ...rl, ...r.headers });
+      }
+      default: return json(res, 200, rpcError(msg.id, -32601, `Unknown method ${msg.method.slice(0, 60)}.`), rl);
+    }
+  }
+
   async function handle(req, res, url, trace) {
     const p = url.pathname;
     if (req.method === 'OPTIONS') { res.writeHead(204, BASE); return res.end(); }
-    if (req.method !== 'GET' && req.method !== 'HEAD') return fail(res, 405, 'method_not_allowed', 'Only GET.', { allow: 'GET, HEAD, OPTIONS' });
+    if (p === '/mcp') return mcp(req, res, trace);
+    if (req.method !== 'GET' && req.method !== 'HEAD') return fail(res, 405, 'method_not_allowed', 'Only GET (and POST to /mcp).', { allow: 'GET, HEAD, OPTIONS' });
     if (p === '/' || p === '/reference') return send(res, 200, page(), 'text/html; charset=utf-8', { 'content-security-policy': PAGE_CSP, 'x-frame-options': 'DENY', 'cache-control': 'no-cache' });
-    if (p === '/openapi.json') return send(res, 200, specJson, 'application/json; charset=utf-8', { 'cache-control': 'no-cache' });
+    if (p === '/openapi.json') return send(res, 200, specJson, 'application/json; charset=utf-8', { 'cache-control': 'no-cache', etag: specEtag });
     // liveness for monitors (Nova's App Monitor): no key, no work, says nothing about the sites
     if (p === '/healthz') return json(res, 200, { ok: true }, { 'cache-control': 'no-store' });
     if (ASSETS[p]) {
       const [f, type] = ASSETS[p];
       return send(res, 200, fs.readFileSync(path.join(root, f)), type, { 'cache-control': type.startsWith('image/') ? 'public, max-age=86400' : 'no-cache' });
     }
-    const svc = /^\/v1\/services\/([a-z0-9-]{1,40})$/.exec(p);
-    const route = routes[p] || (svc ? { scope: 'health', run: async () => {
-      const s = byId.get(svc[1]);
-      if (!s) throw new WebError('not_found', 'No service with that id.', 404);
-      await refresh();
-      return { ...serviceView(s), history: uptimeSeries(s.id, 3600e3), traffic_24h: totals(trafficFor(s.id)) };
-    } } : null);
+    const route = resolve(p);
     if (!route) return fail(res, 404, 'not_found', 'No such endpoint. See /openapi.json.');
-
-    // The key: a few wrong ones from one address and it has to wait.
-    const ip = addrKey(req);   // an IPv6 /64 counts as one address
-    if (await limits.count(`badkey:${ip}`) >= BAD_KEYS_MAX) return fail(res, 429, 'too_many_bad_keys', 'Too many wrong keys from here. Wait a few minutes.', { 'retry-after': '600' });
-    const token = keyOf(req);
-    const k = token && state.apiKey(token);
-    // A key works only while the account that made it is still allowed here.
-    if (!k || !k.owner || !allowed.has(String(k.owner))) {
-      if (token) await limits.hit(`badkey:${ip}`, 600e3);
-      return fail(res, 401, token ? 'bad_key' : 'no_key', token ? 'That API key is not valid, has expired or was revoked.'
-        : `Send an API key: Authorization: Bearer <key>. Keys are made at ${authOrigin}.`, { 'www-authenticate': 'Bearer realm="api"' });
-    }
-    if (trace) trace.auth = 'apikey';
-    if (route.scope && !k.scopes.includes(route.scope)) return fail(res, 403, 'missing_scope', `This key lacks the "${route.scope}" scope.`);
-    const lim = await rate(k, 'all'), wlim = route.web ? await rate(k, 'web') : null;
-    const use = wlim && wlim.remaining < lim.remaining ? wlim : lim;
-    const rl = { 'ratelimit-limit': String(use.limit), 'ratelimit-remaining': String(use.remaining), 'ratelimit-reset': String(use.reset) };
-    if (lim.over || wlim?.over) return fail(res, 429, 'rate_limited', 'Rate limit reached. Try again in a minute.', { ...rl, 'retry-after': String(use.reset) });
-    state.touchApiKey(k);
-    try {
-      const out = await route.run(k, url, lim);
-      return json(res, 200, out, rl);
-    } catch (e) {
-      if (e instanceof WebError) return fail(res, e.status, e.code, e.message, rl);
-      throw e;
-    }
+    const a = await authorize(req, trace);
+    if (a.error) return fail(res, a.error[0], a.error[1], a.error[2], a.error[3]);
+    return answer(req, res, url, await execute(a.k, route, url));
   }
   function trafficFor(id) {
     const a = new Float64Array(WIDTH), from = Math.floor((Date.now() - DAY) / SLOT);

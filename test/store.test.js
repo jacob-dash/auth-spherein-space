@@ -31,7 +31,7 @@ test('every change is one row, and survives a restart', async () => {
   await st.close();
 
   st = await State.open({ dataDir: dir });
-  assert.deepEqual(st.counts(), { credentials: 1, sessions: 1, users: 1, passes: 1, members: 1, invites: 1, apikeys: 1 });
+  assert.deepEqual(st.counts(), { credentials: 1, sessions: 1, users: 1, passes: 1, members: 1, invites: 1, apikeys: 1, enrolls: 0 });
   assert.equal(st.session(keep).login, 'owner');
   assert.equal(st.session(gone), null);
   assert.equal(st.credential('cred-1').counter, 7);
@@ -47,7 +47,7 @@ test('every change is one row, and survives a restart', async () => {
   assert.equal(st.session(ms), null);
   assert.equal(st.credential('cred-m'), undefined);
   assert.equal(st.invite(invite), null);
-  assert.deepEqual(st.counts(), { credentials: 1, sessions: 1, users: 1, passes: 1, members: 0, invites: 0, apikeys: 1 });
+  assert.deepEqual(st.counts(), { credentials: 1, sessions: 1, users: 1, passes: 1, members: 0, invites: 0, apikeys: 1, enrolls: 0 });
   await st.close();
 });
 
@@ -261,6 +261,27 @@ test('a key id that is already registered is never replaced', async () => {
   await st.close();
 });
 
+test('across instances one new credential id and one invite go to one request only', async () => {
+  // Two instances on one table, with the database deciding (insert/take, as PostgreSQL does).
+  const table = slowBackend();
+  table.insert = (k, key, v) => Promise.resolve(table.table.has(`${k} ${key}`) ? false : (table.table.set(`${k} ${key}`, [k, key, v]), true));
+  table.take = (k, key) => Promise.resolve(table.table.delete(`${k} ${key}`));
+  const a = await State.open({ backend: table });
+  const m = a.newMember('1', 'Sam', ['x.test'], 0);
+  const invite = a.newInvite(m.id, 3600e3);
+  table.land(); await a.durable();
+  const b = await State.open({ backend: table });
+  const hash = sha(invite);
+  assert.ok(a.inviteByHash(hash) && b.inviteByHash(hash), 'both instances see the invite');
+  const took = await Promise.all([a.takeInvite(hash), b.takeInvite(hash)]);
+  assert.deepEqual(took.sort(), [false, true], 'only one of them uses it');
+  const cred = { id: 'new-id', publicKey: 'k', counter: 0, transports: [], userId: `m:${m.id}`, login: 'Sam', name: 'Phone', createdAt: 1 };
+  const added = await Promise.all([a.insertCredential(cred), b.insertCredential({ ...cred, publicKey: 'other' })]);
+  assert.deepEqual(added.sort(), [false, true], 'only one of them adds the id');
+  assert.equal(await a.insertCredential(cred), false, 'and never again');
+  await a.close(); await b.close();
+});
+
 test('a "last seen" never brings back a session another instance ended', async () => {
   // Two instances on one table. B's write is slow; A ends the session meanwhile.
   const table = slowBackend();
@@ -315,4 +336,38 @@ test('rows of a kind the gateway does not know are ignored, not a crash', async 
   assert.ok(st.session('ok'));
   st.heard('toString', 'x', { a: 1 });
   await st.close();
+});
+
+test('PostgreSQL: a link made by scripts/enroll.mjs reaches every instance and is used by one', { skip: !PG && 'SPHERE_TEST_DATABASE_URL not set' }, async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { openPostgres } = await import('../src/store-pg.js');
+  const open = async () => {
+    const st = new State(null);
+    st.backend = await openPostgres(PG, { onChange: (k, key, v) => st.heard(k, key, v), onReload: (rows) => st.reloaded(rows) });
+    st.reloaded(await st.backend.load());
+    return st;
+  };
+  const a = await open(), b = await open();
+  const until = async (fn, what) => { for (let i = 0; i < 150; i++) { if (fn()) return; await sleep(20); } assert.fail(what); };
+  try {
+    const d = tmp(), cfg = path.join(d, 'config.json');
+    fs.writeFileSync(cfg, JSON.stringify({ authHost: 'auth.test.local', allowedGithubIds: [77] }));
+    const script = (...args) => spawnSync(process.execPath, [path.join(import.meta.dirname, '..', 'scripts', 'enroll.mjs'), ...args],
+      { encoding: 'utf8', env: { ...process.env, SPHERE_AUTH_DATABASE_URL: PG, SPHERE_AUTH_CONFIG: cfg, SPHERE_AUTH_DATA: d } });
+    const check = script('--check');
+    assert.equal(check.status, 0, check.stderr);
+    assert.match(check.stdout, /PostgreSQL/);
+    assert.equal(a.counts().enrolls, 0, '--check makes nothing');
+    const made = script('--login', 'owner');
+    assert.equal(made.status, 0, made.stderr);
+    const t = /https:\/\/auth\.test\.local\/enroll\?t=([A-Za-z0-9_-]{43})/.exec(made.stdout)?.[1];
+    assert.ok(t, made.stdout);
+    assert.equal(fs.existsSync(path.join(d, 'enroll.json')), false, 'no file when there is a database');
+    const hash = sha(t);
+    await until(() => a.enrollment(hash) && b.enrollment(hash), 'the instances never heard of the link');
+    assert.deepEqual({ ...a.enrollment(hash), expiresAt: 0 }, { userId: '77', login: 'owner', expiresAt: 0 });
+    const took = await Promise.all([a.takeEnrollment(hash), b.takeEnrollment(hash)]);
+    assert.deepEqual(took.sort(), [false, true], 'exactly one instance uses it');
+    await until(() => !a.enrollment(hash) && !b.enrollment(hash), 'still offered after use');
+  } finally { await a.close(); await b.close(); }
 });

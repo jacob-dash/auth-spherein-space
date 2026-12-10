@@ -301,12 +301,12 @@ export function portalPage() {
 
   <dialog id="apikey-dialog" class="dialog">
     <form method="dialog" id="apikey-form">
-      <h3>New API key</h3>
+      <h3 id="apikey-title">New API key</h3>
       <p class="muted" id="apikey-text">For scripts and tools that read api.spherein.space. Pick only the scopes it needs.</p>
       <div id="apikey-make" class="stack">
         <label class="field"><span>Name</span><input id="apikey-name" maxlength="40" autocomplete="off" placeholder="e.g. Home dashboard"></label>
         <fieldset class="field"><legend>Scopes</legend><div class="checks" id="apikey-scopes"></div></fieldset>
-        <label class="field"><span>Works for</span><select id="apikey-days">
+        <label class="field" id="apikey-days-field"><span>Works for</span><select id="apikey-days">
           <option value="30">30 days</option><option value="90" selected>90 days</option>
           <option value="365">1 year</option><option value="0">No end date</option></select></label>
       </div>

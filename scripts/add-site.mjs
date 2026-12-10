@@ -6,11 +6,16 @@
 // Steps (each is skipped when it is already done, so a failed run can simply be repeated):
 //   1. port check: refuse a port that is listening, used by another gateway site or Nova service,
 //      or listed in ~/.claude/SPHERE.md (port map rows and the "Taken, don't reuse" line)
-//   2. site entry in sphere.config.json (a targeted text insert; every other line stays as it was)
+//   2. site entry in sphere.config.json (a targeted text insert; every other line stays as it was).
+//      The entry is also Nova's service registry (waifu/app/registry.py): it carries "health" and,
+//      when given, "id", "task", "public", "statusGroup", "statusOrder" and "statusName".
 //   3. gateway restart through ~/.claude/sphere-restart.ps1 (skipped when the running gateway
 //      started after sphere.config.json last changed)
 //   4. tunnel rule + DNS through scripts/tunnel-add.mjs
-//   5. services entry in Nova's config.json (Nova is not restarted: that is left to you)
+//   5. only with --repair or --project: a services entry in Nova's config.json with the extras the
+//      registry has no field for (project, process, logs, repair_on, repair_after_minutes, notes).
+//      Without them Nova's config.json is not touched. Either way Nova only starts monitoring the
+//      site after a restart, which is left to you.
 //   6. with --exe: a scheduled task that starts the app from its folder, logs to a file, and has a
 //      1-minute "start if not running" trigger with IgnoreNew
 //   7. prints the port-map row for SPHERE.md
@@ -20,9 +25,16 @@
 //   --guests                    allow guests and members ("guests": true)
 //   --login /a,/b  --open /x    paths for the site entry (repeatable or comma separated)
 //   --title Name --description "..." --icon /icon.svg
-//   --health /healthz           Nova's health_path (default /healthz)
-//   --project <dir>             Nova's project folder (default: the exe's folder, else Infrastructure/<name>)
-//   --task Name                 scheduled task name (default Sphere<Name>)
+//   --health /healthz|none      registry "health": the path Nova's App Monitor fetches on the local port
+//                               (default /healthz; none leaves the site unmonitored)
+//   --id <id>                   registry "id": Nova's service id, when it is not <name>
+//   --public                    registry "public": shown on status.spherein.space
+//   --status-group <g>          registry "statusGroup" (home, newsmap, nova, flights, media, games)
+//   --status-order <n> --status-name <Name>
+//   --repair                    Nova extras: auto-repair when down 5 minutes (repair_on, project, process, logs)
+//   --project <dir>             Nova extras: the project folder (default: the exe's folder, else Infrastructure/<name>)
+//   --task Name                 scheduled task name (default Sphere<Name>); written as registry "task"
+//                               when --exe creates it or it already exists
 //   --exe <path> [--cwd <dir>] [--log <file>|none] [--args ...]
 //                               create the task; --args takes the rest of the command line. The
 //                               output goes to --log (default %LOCALAPPDATA%\sphere-<name>\server.log)
@@ -69,6 +81,12 @@ export function parseArgs(argv) {
       case '--description': o.description = val(); break;
       case '--icon': o.icon = val(); break;
       case '--health': o.health = val(); break;
+      case '--id': o.id = val(); break;
+      case '--public': o.public = true; break;
+      case '--status-group': o.statusGroup = val(); break;
+      case '--status-order': o.statusOrder = val(); break;
+      case '--status-name': o.statusName = val(); break;
+      case '--repair': o.repair = true; break;
       case '--project': o.project = val(); break;
       case '--task': o.task = val(); break;
       case '--exe': o.exe = val(); break;
@@ -90,6 +108,15 @@ export function parseArgs(argv) {
   if (o.guests && o.mode === 'public') throw new Error('--guests makes no sense on a public site');
   for (const p of [...o.login, ...o.open]) if (!p.startsWith('/')) throw new Error(`Paths start with /: ${p}`);
   if ((o.cwd || o.log || o.args.length) && !o.exe) throw new Error('--cwd, --log and --args need --exe');
+  if (o.health === 'none') o.health = null;
+  else if (!o.health.startsWith('/')) throw new Error(`--health is a path starting with /: ${o.health}`);
+  o.id ||= name;
+  if (!/^[a-z][a-z0-9_-]{0,30}$/.test(o.id)) throw new Error(`--id must match Nova's service ids ([a-z][a-z0-9_-]{0,30}): ${o.id}`);
+  if (o.statusOrder !== undefined) {
+    o.statusOrder = Number(o.statusOrder);
+    if (!Number.isFinite(o.statusOrder)) throw new Error('--status-order must be a number');
+  }
+  if (!o.health && (o.public || o.statusGroup || o.repair)) throw new Error('--public, --status-group and --repair need a health path');
   o.title ||= name[0].toUpperCase() + name.slice(1);
   o.task ||= 'Sphere' + name.split('-').map((s) => s[0].toUpperCase() + s.slice(1)).join('');
   if (o.exe) {
@@ -155,6 +182,7 @@ export function portProblems(port, { listening, taken, sites = [], services = []
   const resumed = (ownSite && portOf(ownSite.upstream) === port) || (ownService && portOf(ownService.url) === port);
   for (const s of sites) if (s.host !== host && portOf(s.upstream) === port) p.push(`used by gateway site ${s.host}`);
   for (const s of services) if (s.id !== id && s.url && portOf(s.url) === port) p.push(`used by Nova service ${s.id}`);
+  for (const s of sites) if (s.host !== host && id && s.id === id) p.push(`Nova id ${id} is already site ${s.host}`);
   if (taken.has(port) && !resumed) p.push('listed as taken in SPHERE.md');
   if (listening.has(port) && !resumed && !forcePort) p.push('something is listening on it (use --force-port if that is this app)');
   if (port === GATEWAY_PORT) p.push('that is the gateway');
@@ -207,6 +235,16 @@ export function siteEntry(o) {
   if (o.guests) e.guests = true;
   if (o.mode !== 'public') e.assertion = 'v2';
   if (o.icon) e.icon = o.icon;
+  // Registry fields (waifu/app/registry.py): a site with none of them is not one of Nova's services.
+  if (o.health) {
+    if (o.id && o.id !== o.name) e.id = o.id;
+    e.health = o.health;
+    if (o.exe || o.taskExists) e.task = o.task;
+    if (o.statusGroup) e.statusGroup = o.statusGroup;
+    if (o.statusOrder !== undefined) e.statusOrder = o.statusOrder;
+    if (o.statusName) e.statusName = o.statusName;
+    if (o.public) e.public = true;
+  }
   if (o.login?.length) e.login = o.login;
   if (o.open?.length) e.open = o.open;
   return e;
@@ -230,24 +268,29 @@ export function addSiteText(text, entry) {
   return appendToArray(text, 'sites', renderSite(entry), entry);
 }
 
+// Nova's config.json entry: only what the registry has no field for (url, health, task and the status
+// fields come from the site entry). null when no flag asks for one.
 export function serviceEntry(o) {
+  if (!o.repair && !o.projectGiven) return null;
   const host = `${o.name}.spherein.space`;
-  const s = { id: o.name, name: o.title, url: `http://127.0.0.1:${o.port}`, health_path: o.health, project: o.project };
+  const s = { id: o.id, project: o.project };
   if (o.exe) s.process = [path.basename(o.exe)];
   if (o.log) s.logs = [o.log];
-  s.repair_on = ['down'];
-  s.repair_after_minutes = 5;
-  if (o.exe || o.taskExists) s.restart = { task: o.task, port: o.port };
+  if (o.repair) {
+    s.repair_on = ['down'];
+    s.repair_after_minutes = 5;
+  }
   s.notes = `${o.title} at ${host} (behind sphere-auth, ${o.mode}), 127.0.0.1:${o.port}.`
     + (o.exe || o.taskExists ? ` The scheduled task ${o.task} starts it and starts it again within a minute if it stops; restart it with powershell -ExecutionPolicy Bypass -File ~/.claude/sphere-restart.ps1 -Task ${o.task} -Port ${o.port}.` : '');
   return s;
 }
 
-export function addServiceText(text, svc) {
+// port: the site's; an entry with that id at another address is a different service.
+export function addServiceText(text, svc, port) {
   const cfg = JSON.parse(text.replace(/^﻿/, ''));
   const have = (cfg.services || []).find((s) => s.id === svc.id);
   if (have) {
-    if (have.url && have.url !== svc.url) throw new Error(`Nova already has a service "${svc.id}" at ${have.url}; not changed.`);
+    if (have.url && portOf(have.url) !== port) throw new Error(`Nova already has a service "${svc.id}" at ${have.url}; not changed.`);
     return null;
   }
   return appendToArray(text, 'services', JSON.stringify(svc, null, 2), svc);
@@ -349,11 +392,11 @@ async function main(argv) {
   const novaText = readText(NOVA_CFG);
   const sites = JSON.parse(siteText).sites || [];
   const services = JSON.parse(novaText).services || [];
-  const existing = services.find((s) => s.id === o.name);
+  const existing = services.find((s) => s.id === o.id);
   if (existing?.project && !o.projectGiven && !o.exe) o.project = existing.project;
   const netstat = execFileSync('netstat', ['-ano', '-p', 'TCP'], { encoding: 'utf8' });
   const problems = portProblems(o.port, { listening: listeningPorts(netstat), taken: takenPorts(fs.existsSync(SPHERE_MD) ? readText(SPHERE_MD) : ''),
-    sites, services, host, id: o.name, forcePort: o.forcePort });
+    sites, services, host, id: o.id, forcePort: o.forcePort });
   if (problems.length) { say(1, `port ${o.port} refused: ${problems.join('; ')}`); process.exitCode = 1; return; }
   say(1, `port ${o.port} is free`);
 
@@ -385,12 +428,16 @@ async function main(argv) {
     await tunnel.add(host, { dryRun: dry, log: (m) => console.log('    ' + m) });
   }
 
-  // 5. Nova service
+  // 5. Nova: the site entry above is her registry; config.json only for extras a flag asked for
+  const restartNova = 'powershell -File ~/Desktop/Infrastructure/NewsMap/scripts/stop-nova.ps1';
   const svc = serviceEntry(o);
-  const newNova = addServiceText(novaText, svc);
-  if (!newNova) say(5, `Nova already has a service "${o.name}": skipped`);
+  const newNova = svc && addServiceText(novaText, svc, o.port);
+  if (!o.health) say(5, 'no health path (--health none): Nova does not monitor this site');
+  else if (!svc) say(5, `Nova monitors it from the site entry (GET 127.0.0.1:${o.port}${o.health}); her config.json is not touched. Restart Nova to start: ${restartNova}`);
+  else if (!newNova) say(5, `Nova already has a services entry "${o.id}": skipped`);
   else if (dry) say(5, `would add to Nova's config.json services:\n    ${JSON.stringify(svc, null, 2).replace(/\n/g, '\n    ')}`);
-  else say(5, `added service "${o.name}" to Nova's config.json (backup ${writeWithBackup(NOVA_CFG, newNova, `before-${o.name}`)}). Restart Nova to start monitoring it: powershell -File ~/Desktop/Infrastructure/NewsMap/scripts/stop-nova.ps1`);
+  else say(5, `added extras for "${o.id}" to Nova's config.json (backup ${writeWithBackup(NOVA_CFG, newNova, `before-${o.name}`)}). Restart Nova to start monitoring it: ${restartNova}`);
+  if (o.public) say(5, `status.spherein.space shows it with an icon copy at waifu/web/status/icons/${o.id}.svg (or .png): add one`);
 
   // 6. scheduled task
   if (!o.exe) say(6, o.taskExists ? `task ${o.task} exists` : 'no --exe: no scheduled task created');

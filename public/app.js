@@ -427,20 +427,28 @@
   }
 
   // ---------- API keys ----------
+  // The three endpoints a key calls most, so unneeded scopes are easy to spot.
+  const topUsage = (u = {}) => {
+    const top = Object.entries(u).sort((a, b) => b[1] - a[1]).slice(0, 3);
+    return top.length ? `<span class="mono muted">${top.map(([p, n]) => `${esc(p.slice(3))} ${n}`).join(' · ')}</span>` : '';
+  };
   function renderApiKeys() {
     $('api-keys').hidden = !me.manage || !me.api;
     if (!me.manage || !me.api) return;
     $('api-docs').href = me.api + '/';
     const ul = $('apikeys');
     if (!me.apikeys.length) {
-      ul.innerHTML = `<li class="empty">Make a key to read stats and use the web tools at ${esc(me.api.replace('https://', ''))}.</li>`;
+      ul.innerHTML = `<li class="empty">Make a key to read stats, app data (fares, media, VPN, resources), connect an MCP client or use the web tools at ${esc(me.api.replace('https://', ''))}.</li>`;
       return;
     }
     ul.innerHTML = me.apikeys.map((k) => `<li>
       <span class="row-icon">${I.code}</span>
       <span class="row-text"><b>${esc(k.name)} <span class="chip mono">…${esc(k.hint)}</span></b>
-        <span>${k.scopes.map(esc).join(', ')} · ${k.expiresAt ? 'until ' + esc(until(k.expiresAt)) : 'no end date'} · ${k.lastUsedAt ? 'used ' + esc(ago(k.lastUsedAt)) : 'never used'}</span></span>
+        <span>${k.scopes.map(esc).join(', ')} · ${k.expiresAt ? 'until ' + esc(until(k.expiresAt)) : 'no end date'} · ${k.lastUsedAt ? `used ${esc(ago(k.lastUsedAt))}, ${k.uses} call${k.uses === 1 ? '' : 's'}` : 'never used'}</span>
+        ${topUsage(k.usage)}</span>
+      <button class="btn sm ghost" data-edit="${esc(k.id)}">Edit</button>
       <button class="btn sm ghost danger" data-revoke="${esc(k.id)}">Revoke</button></li>`).join('');
+    ul.querySelectorAll('[data-edit]').forEach((b) => { b.onclick = () => apikeyDialog(me.apikeys.find((x) => x.id === b.dataset.edit)); });
     ul.querySelectorAll('[data-revoke]').forEach((b) => {
       const k = me.apikeys.find((x) => x.id === b.dataset.revoke);
       b.onclick = () => ask({
@@ -450,12 +458,15 @@
     });
   }
 
-  function apikeyDialog() {
+  // With `edit` (a key from the list): change its name and scopes; the key itself stays the same.
+  function apikeyDialog(edit) {
     const d = $('apikey-dialog'), okb = $('apikey-ok'), msg = $('apikey-msg');
-    checks($('apikey-scopes'), Object.entries(me.scopes).map(([k, v]) => ({ value: k, label: k, hint: v })), ['health']);
-    $('apikey-name').value = '';
+    checks($('apikey-scopes'), Object.entries(me.scopes).map(([k, v]) => ({ value: k, label: k, hint: v })), edit ? edit.scopes : ['health']);
+    $('apikey-name').value = edit ? edit.name : '';
+    $('apikey-title').textContent = edit ? 'Edit API key' : 'New API key';
+    $('apikey-days-field').hidden = !!edit;
     $('apikey-make').hidden = false; $('apikey-done').hidden = true; $('apikey-text').hidden = false; msg.hidden = true;
-    okb.innerHTML = '<span>Create key</span>'; okb.className = 'btn primary'; okb.disabled = false;
+    okb.innerHTML = `<span>${edit ? 'Save' : 'Create key'}</span>`; okb.className = 'btn primary'; okb.disabled = false;
     $('apikey-cancel').textContent = 'Cancel';
     let key = null;
     d.showModal();
@@ -469,6 +480,12 @@
       if (!name) { msg.textContent = 'Name the key.'; msg.hidden = false; return; }
       if (!scopes.length) { msg.textContent = 'Pick at least one scope.'; msg.hidden = false; return; }
       msg.hidden = true; busy(okb, true);
+      if (edit) {
+        const r = await post('/api/apikeys/edit', { id: edit.id, name, scopes });
+        busy(okb, false);
+        if (!r.ok) { msg.textContent = r.data.error || 'Could not save the key.'; msg.hidden = false; return; }
+        toast('Key saved'); d.close(); return;
+      }
       const r = await post('/api/apikeys/create', { name, scopes, days: Number($('apikey-days').value) });
       busy(okb, false);
       if (!r.ok) { msg.textContent = r.data.error || 'Could not make the key.'; msg.hidden = false; return; }

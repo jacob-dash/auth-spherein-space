@@ -17,11 +17,11 @@
     "add-site": "node scripts/add-site.mjs",
     "clients:check": "node scripts/clients-sync.mjs --check",
     "clients:sync": "node scripts/clients-sync.mjs --write",
-    "clients:test": "node --test test/clients.test.js && cargo test --manifest-path clients/rust/Cargo.toml",
+    "clients:test": "node --test test/clients.test.js test/kit.test.js && cargo test --manifest-path clients/rust/Cargo.toml",
     "state": "node --experimental-sqlite --disable-warning=ExperimentalWarning scripts/state.mjs"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22.5"
   },
   "repository": {
     "type": "git",

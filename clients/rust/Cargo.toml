@@ -7,9 +7,10 @@ edition = "2021"
 publish = false
 
 [lib]
-path = "sphere_auth.rs"
+path = "lib.rs"
 
 [dependencies]
 ring = "0.17"
 base64 = "0.22"
 serde_json = "1"
+serde = "1"

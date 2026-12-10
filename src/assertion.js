@@ -1,15 +1,18 @@
 // The identity assertion the gateway hands each site: X-Sphere-Auth.
 //
-//   v1.<base64url(JSON payload)>.<base64url(HMAC-SHA256(shared key, "v1." + payload))>
 //   v2.<base64url(JSON payload)>.<base64url(Ed25519 signature over "v2." + payload)>
 //
 // payload: { sub: "<github id>", login, host, iat, exp, amr: ["github"|"hwk"|"device"|"guest", ...] }
 // It is minted fresh for every proxied request, lives 60 seconds and names the
 // host it was minted for, so a site can't replay it against another site.
 //
-// v1 needs every site to hold the same secret, so any site that leaks shared.key lets
-// someone mint assertions for every other site. v2 sites only hold the public key
-// (signing.pub); the private key lives in the gateway's memory and changes on each start.
+// Sites only hold the public key (signing.pub), so a site that leaks everything it has still
+// cannot mint an assertion for another site. The private key lives in the gateway's memory:
+// made fresh on each start, or loaded from SPHERE_AUTH_SIGNING_KEY_FILE when several
+// instances must sign with one key (src/store.js signingKeys).
+//
+// There was a v1 (HMAC with one key shared by every site). It was retired on 2026-12-07 and
+// its code is gone: nothing here can mint or check one.
 import crypto from 'node:crypto';
 
 export const HEADER = 'x-sphere-auth';
@@ -23,22 +26,6 @@ function claims(body, host, now) {
   try { p = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')); } catch { return null; }
   if (!p || p.host !== String(host || '').toLowerCase() || !(p.exp >= now) || p.iat > now + 30) return null;
   return p;
-}
-
-export function sign(key, who, now = Math.floor(Date.now() / 1000)) {
-  const body = payload(who, now);
-  const mac = crypto.createHmac('sha256', key).update('v1.' + body).digest();
-  return `v1.${body}.${b64(mac)}`;
-}
-
-export function verify(key, token, host, now = Math.floor(Date.now() / 1000)) {
-  if (typeof token !== 'string') return null;
-  const [v, body, mac] = token.split('.');
-  if (v !== 'v1' || !body || !mac) return null;
-  const want = crypto.createHmac('sha256', key).update('v1.' + body).digest();
-  const got = Buffer.from(mac, 'base64url');
-  if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) return null;
-  return claims(body, host, now);
 }
 
 export function signV2(privateKey, who, now = Math.floor(Date.now() / 1000)) {

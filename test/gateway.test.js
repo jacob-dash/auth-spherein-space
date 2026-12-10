@@ -13,8 +13,12 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const AUTH = 'auth.test.local', ENF = 'enf.test.local', SSO = 'sso.test.local', PANEL = 'panel.test.local', DOWN = 'down.test.local';
+const HWK = 'hwk.test.local';   // requireAmr ["hwk"]
+const BRIDGE = '/bridge/' + 'K'.repeat(30);   // a secret open path in its openFile
 const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
-const TOKENS = { device: 'device-token', key: 'key-token', member: 'member-token', ended: 'ended-member-token' };
+// Real session tokens are 32 random bytes in base64url (43 characters); only that shape is read.
+const TOKENS = { device: 'device-token'.padEnd(43, 'D'), key: 'key-token'.padEnd(43, 'K'), member: 'member-token'.padEnd(43, 'M'),
+  ended: 'ended-member-token'.padEnd(43, 'E') };
 const API = 'api.test.local';
 // node:sqlite needs a flag before Node 22.13.
 const SQLITE_FLAG = process.allowedNodeEnvironmentFlags.has('--experimental-sqlite') ? ['--experimental-sqlite', '--disable-warning=ExperimentalWarning'] : [];
@@ -32,8 +36,22 @@ before(async () => {
     upstreamSeen.push(req.url);
     if (req.url === '/body') { let b = ''; req.on('data', (c) => { b += c; }); req.on('end', () => res.end('got ' + b)); return; }
     if (req.url === '/echo') return res.end(JSON.stringify(req.headers));
+    // sphere-metrics, for the API's metrics views (apiSources below)
+    if (req.url === '/api/now') return res.end(JSON.stringify({ time: Math.floor(Date.now() / 1000), cpus: 4, pc: { cpu: 5, mem_used_mb: 100, mem_total_mb: 400 }, apps: [{ id: 'x', cpu: 1, private_mb: 9, working_set_mb: 9, processes: 1 }] }));
     if (req.url === '/hang') { hanging.push(res); return; }   // never answers: holds a request open
+    if (req.url === '/cut') {   // dies part way through its answer
+      res.writeHead(200, { 'content-type': 'text/plain', 'content-length': '1000' });
+      res.write('partial');
+      setTimeout(() => res.socket.destroy(), 60);
+      return;
+    }
     if (req.url === '/rid') { res.setHeader('x-request-id', 'chosen-by-the-site'); return res.end('ok'); }
+    if (req.url === '/own-headers') {
+      res.setHeader('x-frame-options', 'DENY'); res.setHeader('referrer-policy', 'no-referrer');
+      res.setHeader('x-content-type-options', 'nosniff');
+      return res.end('ok');
+    }
+    if (req.url === '/csp-frames') { res.setHeader('content-security-policy', "frame-ancestors 'self' https://x.example"); return res.end('ok'); }
     if (req.url.startsWith('/static')) { res.setHeader('cache-control', 'public, max-age=31536000, immutable'); return res.end('asset'); }
     if (req.url === '/cookie') {
       res.setHeader('set-cookie', ['__Secure-sphere=planted; Domain=test.local; Path=/; Secure', 'keep=1; Path=/']);
@@ -48,10 +66,13 @@ before(async () => {
   gwPort = await freePort();
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sphere-auth-test-'));
   const cfg = path.join(dir, 'config.json');
-  fs.writeFileSync(cfg, JSON.stringify({ domain: 'test.local', authHost: AUTH, apiHost: API, port: gwPort, sessionDays: 14, allowedGithubIds: [1],
+  fs.writeFileSync(path.join(dir, 'hwk-open.json'), JSON.stringify({ open: [BRIDGE] }));
+  fs.writeFileSync(cfg, JSON.stringify({ domain: 'test.local', authHost: AUTH, apiHost: API, apiSources: { metrics: { url: up }, newsmap: { url: up, host: 'newsmap.test.local' }, threads: { url: up } }, port: gwPort, sessionDays: 14, allowedGithubIds: [1],
     sites: [{ host: ENF, name: 'Enf', upstream: up, mode: 'enforce', open: ['/pub/icon.png', '/static/open.js'], guests: true },
       { host: SSO, name: 'Sso', upstream: up, mode: 'sso', guests: true },
       { host: PANEL, name: 'Panel', upstream: up, mode: 'enforce', assertion: 'v2' },
+      { host: HWK, name: 'Hwk', upstream: up, mode: 'enforce', assertion: 'v2', requireAmr: ['hwk'], guests: true,
+        login: ['/login'], open: ['/pub/icon.png'], openFile: path.join(dir, 'hwk-open.json') },
       { host: DOWN, name: 'Down', upstream: `http://127.0.0.1:${await freePort()}`, mode: 'public' }] }));
   const now = Date.now(), session = (amr) => ({ userId: '1', login: 't', amr, createdAt: now, seenAt: now, expiresAt: now + 86400e3, ua: '' });
   fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({
@@ -61,7 +82,7 @@ before(async () => {
       [sha(TOKENS.member)]: { ...session(['passkey', 'member']), userId: 'm:sam1', login: 'Sam' },
       [sha(TOKENS.ended)]: { ...session(['passkey', 'member']), userId: 'm:old1', login: 'Old' } },
     members: {
-      sam1: { id: 'sam1', name: 'Sam', hosts: [ENF], owner: '1', webauthnId: 'BBBBBBBBBBBBBBBBBBBBBB', createdAt: now, expiresAt: null, seenAt: null },
+      sam1: { id: 'sam1', name: 'Sam', hosts: [ENF, HWK], owner: '1', webauthnId: 'BBBBBBBBBBBBBBBBBBBBBB', createdAt: now, expiresAt: null, seenAt: null },
       old1: { id: 'old1', name: 'Old', hosts: [ENF], owner: '1', webauthnId: 'CCCCCCCCCCCCCCCCCCCCCC', createdAt: now - 9e6, expiresAt: now - 1000, seenAt: null },
     },
   }));
@@ -75,7 +96,13 @@ before(async () => {
   });
 });
 
-after(() => { for (const r of hanging) r.destroy(); gw?.kill(); upstream?.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+// Waits for the gateway to exit first: on Windows its state.db stays locked until then (EBUSY).
+after(async () => {
+  for (const r of hanging) r.destroy();
+  if (gw && gw.exitCode === null) await new Promise((resolve) => { gw.once('exit', resolve); gw.kill(); });
+  upstream?.close();
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+});
 
 function request(host, p, { method = 'GET', headers = {}, body } = {}) {
   return new Promise((resolve, reject) => {
@@ -191,7 +218,7 @@ test('a guest link opens one site only, until it is turned off', async () => {
   assert.equal(seen.status, 200);
   const h = JSON.parse(seen.body);
   assert.equal(h['x-sphere-user'], 'guest');
-  assert.match(h['x-sphere-auth'], /^v1\./);
+  assert.match(h['x-sphere-auth'], /^v2\./);
   assert.equal(h.cookie, 'keep=1');   // the link's cookie stays with the gateway
   assert.equal((await request(ENF, '/secret', { headers: { cookie } })).status, 200);
   assert.match(await raw(`GET /ws HTTP/1.1\r\nHost: ${ENF}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nCookie: ${cookie}\r\n\r\n`), / 101 /);
@@ -253,6 +280,75 @@ test('cross-site writes and websockets do not carry your identity', async () => 
 test('a planted cookie with the session name cannot hide the real one', async () => {
   const r = await request(AUTH, '/api/me', { headers: { cookie: `__Secure-sphere=planted; __Secure-sphere=${TOKENS.key}` } });
   assert.equal(r.status, 200);
+  // Many junk values do not push it out: only token-shaped ones count, and up to 32 of those.
+  const junk = Array.from({ length: 40 }, (_, i) => `__Secure-sphere=junk${i}`);
+  const shaped = Array.from({ length: 20 }, (_, i) => `__Secure-sphere=${String(i).padEnd(43, 'z')}`);
+  const many = await request(AUTH, '/api/me', { headers: { cookie: [...junk, ...shaped, `__Secure-sphere=${TOKENS.key}`].join('; ') } });
+  assert.equal(many.status, 200);
+});
+
+test('a key registration cannot be finished by a weaker session', async () => {
+  const r = await post('/webauthn/register/verify', { response: {} }, TOKENS.device);
+  assert.equal(r.status, 403);
+});
+
+// ---------- requireAmr ----------
+test('a requireAmr site takes only a session with that sign-in method', async () => {
+  const key = { cookie: `__Secure-sphere=${TOKENS.key}` }, dev = { cookie: `__Secure-sphere=${TOKENS.device}` };
+  const ok = await request(HWK, '/echo', { headers: key });
+  assert.equal(ok.status, 200);
+  assert.deepEqual(claimsOf(JSON.parse(ok.body)).amr, ['hwk']);
+  // a device-code session is signed out here: the sign-in page for a page, 401 for an API call
+  const page = await request(HWK, '/x', { headers: { ...dev, accept: 'text/html' } });
+  assert.equal(page.status, 303);
+  assert.equal(page.headers.location, `https://${AUTH}/login?rd=${encodeURIComponent(`https://${HWK}/x`)}`);
+  const api = await request(HWK, '/echo', { headers: dev });
+  assert.equal(api.status, 401);
+  assert.ok(!api.body.includes('x-sphere-auth'));
+  assert.equal((await request(HWK, '/login', { headers: dev })).status, 303, 'its own sign-in page goes to the portal');
+  assert.match(await raw(`GET /ws HTTP/1.1\r\nHost: ${HWK}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nCookie: ${dev.cookie}\r\n\r\n`), / 401 /);
+  assert.match(await raw(`GET /ws HTTP/1.1\r\nHost: ${HWK}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nCookie: ${key.cookie}\r\n\r\n`), / 101 /);
+  // the same device session still works where requireAmr is not set
+  assert.equal((await request(ENF, '/secret', { headers: dev })).status, 200);
+  // the portal asks for a key sign-in instead of sending it straight back (which would loop)
+  const login = await request(AUTH, `/login?rd=${encodeURIComponent(`https://${HWK}/x`)}`, { headers: dev });
+  assert.equal(login.status, 200);
+  assert.match(login.body, /Hwk needs a sign-in with your security key/);
+  const back = await request(AUTH, `/login?rd=${encodeURIComponent(`https://${HWK}/x`)}`, { headers: key });
+  assert.equal(back.status, 303);
+  assert.equal(back.headers.location, `https://${HWK}/x`);
+  assert.equal((await request(AUTH, `/login?rd=${encodeURIComponent(`https://${ENF}/`)}`, { headers: dev })).status, 303);
+  // no icon fetched as a session the site would not take
+  assert.equal((await request(AUTH, `/site-icon/${HWK}`, { headers: dev })).status, 404);
+});
+
+test('a requireAmr site never takes guests or members, and its open paths stay open', async () => {
+  assert.equal((await post('/api/passes/create', { host: HWK, hours: 24 }, TOKENS.key)).status, 400);
+  const me = JSON.parse((await request(AUTH, '/api/me', { headers: { cookie: `__Secure-sphere=${TOKENS.key}` } })).body);
+  assert.equal(me.sites.find((x) => x.host === HWK).share, false);
+  assert.equal((await request(HWK, '/echo', { headers: asMember })).status, 401);
+  // open paths and the secret openFile path need no session at all
+  assert.equal((await request(HWK, '/pub/icon.png')).status, 200);
+  const bridge = await request(HWK, BRIDGE);
+  assert.equal(bridge.status, 200);
+  assert.equal(bridge.body, `site saw ${BRIDGE}`);
+  assert.match(await raw(`GET ${BRIDGE} HTTP/1.1\r\nHost: ${HWK}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`), / 101 /);
+  // ...and with a device session they still answer, just without an assertion
+  const dev = await request(HWK, '/pub/icon.png', { headers: { cookie: `__Secure-sphere=${TOKENS.device}` } });
+  assert.equal(dev.status, 200);
+});
+
+test('site answers get safe headers unless the site set its own', async () => {
+  const r = await request(SSO, '/x');
+  assert.equal(r.headers['x-content-type-options'], 'nosniff');
+  assert.equal(r.headers['referrer-policy'], 'strict-origin-when-cross-origin');
+  assert.equal(r.headers['x-frame-options'], 'SAMEORIGIN');
+  const own = await request(SSO, '/own-headers');
+  assert.equal(own.headers['x-frame-options'], 'DENY');
+  assert.equal(own.headers['referrer-policy'], 'no-referrer');
+  assert.equal(own.headers['x-content-type-options'], 'nosniff');
+  const csp = await request(SSO, '/csp-frames');
+  assert.equal(csp.headers['x-frame-options'], undefined, 'a CSP frame-ancestors is left to decide framing');
 });
 
 test('v2 sites get an Ed25519 assertion that verifies with signing.pub only', async () => {
@@ -270,18 +366,19 @@ test('the client verifier turns guests away unless asked', async () => {
   const { signV2 } = await import('../src/assertion.js');
   const fake = crypto.generateKeyPairSync('ed25519');
   const h = JSON.parse((await request(PANEL, '/echo', { headers: { cookie: `__Secure-sphere=${TOKENS.key}` } })).body);
-  assert.equal(identity(h['x-sphere-auth'], PANEL).sub, '1');
-  assert.equal(identity(signV2(fake.privateKey, { sub: 1, login: 't', host: PANEL, amr: ['hwk'] }), PANEL), null);
+  assert.equal(identity(h['x-sphere-auth'], null, { expectHost: PANEL }).sub, '1');
+  assert.equal(identity(signV2(fake.privateKey, { sub: 1, login: 't', host: PANEL, amr: ['hwk'] }), null, { expectHost: PANEL }), null);
   // a guest token signed by a key the verifier trusts
   fs.writeFileSync(path.join(dir, 'other.pub'), fake.publicKey.export({ type: 'spki', format: 'pem' }));
   process.env.SPHERE_AUTH_PUBLIC_KEY_FILE = path.join(dir, 'other.pub');
   const guest = signV2(fake.privateKey, { sub: 1, login: 'guest', host: PANEL, amr: ['guest'] });
-  assert.equal(identity(guest, PANEL), null);
-  assert.equal(identity(guest, PANEL, { guests: true }).login, 'guest');
+  assert.equal(identity(guest, null, { expectHost: PANEL }), null);
+  assert.equal(identity(guest, null, { expectHost: PANEL, guests: true }).login, 'guest');
   // A pinned hostname wins over the Host header: a token for another site is refused even
   // when the request claims that site's Host.
   const forEnf = signV2(fake.privateKey, { sub: 1, login: 't', host: ENF, amr: ['hwk'] });
-  assert.equal(identity(forEnf, ENF).sub, '1');
+  assert.equal(identity(forEnf, null, { expectHost: ENF }).sub, '1');
+  assert.equal(identity(forEnf, ENF), null);   // the Host header alone never decides
   assert.equal(identity(forEnf, ENF, { expectHost: PANEL }), null);
   assert.equal(identity(forEnf, null, { expectHost: ENF.toUpperCase() }).sub, '1');
   assert.equal(identity(forEnf, PANEL, { expectHost: [PANEL, ENF] }).sub, '1');
@@ -406,6 +503,24 @@ test('wall refusals, guest-link tokens and unknown hosts are logged safely', asy
 
   const odd = await request('attacker-chosen.example', '/');
   assert.equal((await eventFor(odd.headers['x-request-id']))['server.address'], 'unknown');
+});
+
+test('everything after /bridge/, /play/, /pass/ and /invite/ is kept out of the log, right key or wrong', async () => {
+  const cases = [
+    [HWK, BRIDGE, '/:secret'],                                      // the real key (its openFile)
+    [HWK, '/bridge/KKKKKKKKKKKKKKKKKKKKKKKKKKKKKX', '/bridge/:token'],   // a near miss
+    [HWK, '/bridge/short', '/bridge/:token'],
+    [SSO, '/play/plaYkeY9?name=someone', '/play/:token'],
+    [SSO, '/x/Play/qwzv/def', '/x/Play/:token'],
+    [AUTH, '/pass/short', '/pass/:token'],
+    [AUTH, '/invite/nope', '/invite/:token'],
+  ];
+  for (const [host, p, want] of cases) {
+    const r = await request(host, p);
+    assert.equal((await eventFor(r.headers['x-request-id']))['url.path'], want, p);
+  }
+  const all = fs.readdirSync(path.join(dir, 'requests')).map((f) => fs.readFileSync(path.join(dir, 'requests', f), 'utf8')).join('');
+  for (const leak of ['KKKKKKKKKKKKKKKKKKKKKKKKKKKKKX', 'short', 'plaYkeY9', 'qwzv', 'nope', 'someone']) assert.ok(!all.includes(leak), `request log holds ${leak}`);
 });
 
 test('a site that is down is logged with the upstream error, and the error page carries the id', async () => {
@@ -551,8 +666,82 @@ test('every /v1 endpoint needs a valid key with the right scope', async () => {
   assert.ok(!JSON.stringify(listed).includes(k));
   // revoked: gone at once
   const id = listed.find((x) => x.hint === k.slice(-4)).id;
+  // edited: same key, new scopes, works at once
+  assert.equal(JSON.parse((await api('/v1/metrics/now', bearer(k))).body).error.code, 'missing_scope');
+  assert.equal((await post('/api/apikeys/edit', { id, scopes: ['health', 'nope'] }, TOKENS.key)).status, 400);
+  assert.equal((await post('/api/apikeys/edit', { id: 'nope', scopes: ['health'] }, TOKENS.key)).status, 404);
+  assert.equal((await post('/api/apikeys/edit', { id, scopes: ['health'] }, TOKENS.device)).status, 403);
+  const ed = await post('/api/apikeys/edit', { id, name: 'renamed', scopes: ['health', 'metrics'] }, TOKENS.key);
+  assert.equal(ed.status, 200, ed.body);
+  assert.deepEqual(JSON.parse(ed.body).key.scopes, ['health', 'metrics']);
+  assert.notEqual(JSON.parse((await api('/v1/metrics/now', bearer(k))).body).error?.code, 'missing_scope');
+  assert.equal(JSON.parse((await api('/v1/me', bearer(k))).body).key.name, 'renamed');
   assert.equal((await post('/api/apikeys/revoke', { id }, TOKENS.key)).status, 200);
   assert.equal((await api('/v1/me', bearer(k))).status, 401);
+});
+
+test('API answers: compact JSON, ETag and 304, ?pretty=1, per-endpoint use counts', async () => {
+  const k = await newKey(['health', 'metrics']);
+  const r = await api('/v1/metrics/now', bearer(k));
+  assert.equal(r.status, 200, r.body);
+  assert.ok(!r.body.includes('\n'), 'compact by default');
+  assert.equal(JSON.parse(r.body).pc.memory_total_mb, 400);
+  assert.match(r.headers.etag, /^"[A-Za-z0-9_-]{27}"$/);
+  assert.equal(r.headers['cache-control'], 'private, no-cache');
+  const again = await api('/v1/metrics/now', { ...bearer(k), 'if-none-match': r.headers.etag });
+  assert.equal(again.status, 304);
+  assert.equal(again.body, '');
+  assert.ok(again.headers['ratelimit-remaining']);
+  assert.equal((await api('/v1/metrics/now', { ...bearer(k), 'if-none-match': '"other"' })).status, 200);
+  assert.ok((await api('/v1/metrics/now?pretty=1', bearer(k))).body.includes('\n  '));
+  const me = JSON.parse((await api('/v1/me', bearer(k))).body);
+  assert.equal(me.key.calls_by_endpoint['/v1/metrics/now'], 4);
+  await api('/v1/services/nope', bearer(k));
+  assert.equal(JSON.parse((await api('/v1/me', bearer(k))).body).key.calls_by_endpoint['/v1/services/{id}'], 1, 'counted by template, not by id');
+  const listed = JSON.parse((await request(AUTH, '/api/me', { headers: owner })).body).apikeys.find((x) => x.hint === k.slice(-4));
+  assert.equal(listed.usage['/v1/metrics/now'], 4);
+});
+
+test('summary: only the parts the key may read, failures listed not fatal', async () => {
+  const k = await newKey(['health', 'metrics']);
+  const r = JSON.parse((await api('/v1/summary', bearer(k))).body);
+  assert.ok(r.status && typeof r.status.total === 'number');
+  assert.equal(r.metrics.memory_total_mb, 400);
+  for (const part of ['flights', 'music', 'manga', 'anime', 'west', 'vpn']) assert.ok(!(part in r), `${part} needs a scope this key lacks`);
+  assert.deepEqual(r.unavailable, {});
+  const only = JSON.parse((await api('/v1/summary?only=metrics', bearer(k))).body);
+  assert.deepEqual(Object.keys(only).sort(), ['metrics', 'time', 'unavailable']);
+  assert.equal(JSON.parse((await api('/v1/summary?only=nope', bearer(k))).body).error.code, 'bad_param');
+  const media = await newKey(['media']);
+  const m = JSON.parse((await api('/v1/summary', bearer(media))).body);
+  assert.equal(m.anime, null);
+  assert.ok(m.unavailable.anime.code, 'a part that cannot answer is listed with why');
+});
+
+test('MCP: tools follow the key\'s scopes and run like GETs', async () => {
+  const k = await newKey(['health', 'metrics']);
+  const mcp = (body, headers = bearer(k)) => request(API, '/mcp', { method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...headers } });
+  assert.equal((await mcp({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }, {})).status, 401);
+  const init = JSON.parse((await mcp({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } } })).body);
+  assert.equal(init.result.protocolVersion, '2025-06-18');
+  assert.ok(init.result.capabilities.tools);
+  assert.equal((await mcp({ jsonrpc: '2.0', method: 'notifications/initialized' })).status, 202);
+  const list = JSON.parse((await mcp({ jsonrpc: '2.0', id: 2, method: 'tools/list' })).body).result.tools;
+  const names = list.map((t) => t.name);
+  assert.ok(names.includes('getMetricsNow') && names.includes('getStatus') && names.includes('getSummary'));
+  assert.ok(!names.includes('getVpn') && !names.includes('readPage'), 'no tools outside the key\'s scopes');
+  assert.equal(list.find((t) => t.name === 'getMetricsNow').annotations.readOnlyHint, true);
+  const call = JSON.parse((await mcp({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'getMetricsNow', arguments: {} } })).body).result;
+  assert.equal(call.structuredContent.pc.memory_total_mb, 400);
+  assert.equal(JSON.parse(call.content[0].text).cpus, 4);
+  const bad = JSON.parse((await mcp({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'getService', arguments: { id: 'nope' } } })).body).result;
+  assert.equal(bad.isError, true);
+  assert.equal(JSON.parse(bad.content[0].text).error.code, 'not_found');
+  assert.equal(JSON.parse((await mcp({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'getVpn', arguments: {} } })).body).error.code, -32602);
+  assert.equal(JSON.parse((await mcp({ jsonrpc: '2.0', id: 6, method: 'nope' })).body).error.code, -32601);
+  assert.equal((await request(API, '/mcp', { headers: bearer(k) })).status, 405);
+  assert.equal(JSON.parse((await request(API, '/mcp', { method: 'POST', body: '{bad', headers: bearer(k) })).body).error.code, -32700);
+  assert.equal(JSON.parse((await api('/v1/me', bearer(k))).body).key.calls_by_endpoint['/v1/metrics/now'], 1, 'a tool call counts like the GET');
 });
 
 test('health and traffic answers carry no upstream addresses, ports or paths', async () => {
@@ -560,7 +749,7 @@ test('health and traffic answers carry no upstream addresses, ports or paths', a
   const svc = await api('/v1/services', bearer(k));
   assert.equal(svc.status, 200);
   const list = JSON.parse(svc.body).services;
-  assert.deepEqual(list.map((s) => s.id).sort(), ['down', 'enf', 'panel', 'sso']);
+  assert.deepEqual(list.map((s) => s.id).sort(), ['down', 'enf', 'hwk', 'panel', 'sso']);
   assert.equal(list.find((s) => s.id === 'down').status, 'down');
   assert.equal(list.find((s) => s.id === 'enf').access, 'private');
   assert.ok(!svc.body.includes('127.0.0.1') && !svc.body.includes('upstream'));
@@ -580,6 +769,20 @@ test('health and traffic answers carry no upstream addresses, ports or paths', a
   assert.equal((await api('/v1/traffic?service=nope', bearer(k))).status, 404);
   const ov = JSON.parse((await api('/v1/overview', bearer(k))).body);
   assert.ok(ov.traffic_24h && ov.traffic_24h.requests > 0);
+  // the failed requests (an earlier test asked a site that is down), with ids but no paths
+  const errs = await api('/v1/traffic/errors?service=down', bearer(k));
+  assert.equal(errs.status, 200, errs.body);
+  const e = JSON.parse(errs.body);
+  assert.ok(e.total > 0 && e.requests.every((x) => x.service === 'down'));
+  assert.match(e.requests[0].request_id, /^[0-9a-f]{32}$/);
+  assert.match(e.requests[0].time, /Z$/);
+  for (const bad of ['/secret', 'url.path', 'client', '127.0.0.1']) assert.ok(!errs.body.includes(bad), `errors mention ${bad}`);
+  const slow = JSON.parse((await api('/v1/traffic/slow?since=1h&min_ms=1000', bearer(k))).body);
+  assert.equal(slow.min_ms, 1000);
+  assert.ok(Array.isArray(slow.requests));
+  assert.equal((await api('/v1/traffic/slow?min_ms=5', bearer(k))).status, 400);
+  assert.equal((await api('/v1/traffic/errors?limit=0', bearer(k))).status, 400);
+  assert.equal((await api('/v1/traffic/errors?service=nope', bearer(k))).status, 404);
 });
 
 test('web tools refuse the PC itself, the LAN and odd URLs', async () => {
@@ -595,6 +798,18 @@ test('web tools refuse the PC itself, the LAN and odd URLs', async () => {
   }
   assert.equal(JSON.parse((await api('/v1/web/dns?name=localhost', bearer(k))).body).error.code, 'bad_name');
   assert.equal(JSON.parse((await api('/v1/web/dns?name=example.com&type=AXFR', bearer(k))).body).error.code, 'bad_type');
+});
+
+test('hotel and car searches have their own hourly limit per key', async () => {
+  const k = await newKey(['stays']);
+  let last;
+  for (let i = 0; i < 13; i++) last = await api('/v1/stays/hotels?place=Lisbon&checkin=2027-03-01&checkout=2027-03-04', bearer(k));
+  assert.equal(last.status, 429);
+  assert.match(JSON.parse(last.body).error.message, /12 an hour/);
+  assert.ok(Number(last.headers['retry-after']) > 0);
+  assert.equal(last.headers['ratelimit-limit'], '12');
+  assert.equal((await api('/v1/me', bearer(k))).status, 200, 'other endpoints still answer');
+  assert.equal(JSON.parse((await api('/v1/me', bearer(k))).body).rate_limit.stays_limit_per_hour, 12);
 });
 
 test('API keys are rate limited per key', async () => {
@@ -652,5 +867,67 @@ test('an upload that stops arriving is cut off', async () => {
     rq.write('only part of it');
   });
   assert.equal(status, 408);
+  await alive();
+});
+
+test('a site that dies part way through its answer ends the request instead of hanging it', async () => {
+  const outcome = await new Promise((resolve) => {
+    const rq = http.request({ host: '127.0.0.1', port: gwPort, path: '/cut', headers: { host: SSO } }, (r) => {
+      r.resume();
+      r.on('end', () => resolve('complete'));
+      r.on('aborted', () => resolve('cut'));
+      r.on('error', () => resolve('cut'));
+      r.on('close', () => resolve('cut'));
+    });
+    rq.on('error', () => resolve('cut'));
+    rq.end();
+    setTimeout(() => { resolve('hung'); rq.destroy(); }, 5000);
+  });
+  assert.equal(outcome, 'cut');
+  await alive();
+});
+
+test('an open path is edge-cacheable only for someone signed out, a secret open path never', async () => {
+  const signedIn = { cookie: `__Secure-sphere=${TOKENS.key}` };
+  assert.equal((await request(ENF, '/static/open.js')).headers['cdn-cache-control'], undefined);
+  assert.equal((await request(ENF, '/static/open.js', { headers: signedIn })).headers['cdn-cache-control'], 'no-store');
+  const secret = await request(HWK, BRIDGE);
+  assert.equal(secret.status, 200);
+  assert.equal(secret.headers['cdn-cache-control'], 'no-store');
+  assert.match(secret.headers['cache-control'], /private/);
+});
+
+test('a JSON body that is not an object is turned away like any bad request', async () => {
+  for (const body of ['null', '[]', '42', '"x"', 'true', '{', '']) {
+    for (const p of ['/webauthn/login/options', '/webauthn/login/verify', '/api/keys/rename', '/api/sessions/end', '/api/passes/create',
+      '/api/passes/end', '/api/device/check', '/api/device/approve', '/api/keys/delete']) {
+      const r = await request(AUTH, p, { method: 'POST', body,
+        headers: { origin: `https://${AUTH}`, 'content-type': 'application/json', cookie: `__Secure-sphere=${TOKENS.key}` } });
+      assert.ok(r.status < 500, `${p} with ${body || '(nothing)'}: ${r.status}`);
+    }
+  }
+  await alive();
+  assert.ok(!/error on .*TypeError/.test(output), output);
+});
+
+test('an enrolment link works once, and a broken enroll.json is not a crash', async () => {
+  const link = (t) => request(AUTH, `/enroll?t=${t}`, { headers: { 'cf-connecting-ip': '198.51.100.90' } });
+  const write = (obj) => fs.writeFileSync(path.join(dir, 'enroll.json'), typeof obj === 'string' ? obj : JSON.stringify(obj));
+  const t = crypto.randomBytes(32).toString('base64url');
+  for (const bad of ['null', '[]', '{}', '{"hash":5,"exp":9e15}', 'not json']) {
+    write(bad);
+    assert.equal((await link(t)).status, 400, bad);
+  }
+  write({ hash: sha(t), userId: '2', login: 'stranger', exp: Date.now() + 60e3 });
+  assert.equal((await link(t)).status, 400, 'not an allowed owner');
+  write({ hash: sha(t), userId: '1', login: 't', exp: Date.now() - 1 });
+  assert.equal((await link(t)).status, 400, 'expired');
+  write({ hash: sha(t), userId: '1', login: 't', exp: Date.now() + 60e3 });
+  assert.equal((await link('wrong')).status, 400);
+  const ok = await request(AUTH, `/enroll?t=${t}`, { headers: { 'cf-connecting-ip': '198.51.100.91' } });
+  assert.equal(ok.status, 303);
+  assert.match(String(ok.headers['set-cookie']), /__Secure-sphere=/);
+  assert.equal(fs.existsSync(path.join(dir, 'enroll.json')), false, 'used up');
+  assert.equal((await request(AUTH, `/enroll?t=${t}`, { headers: { 'cf-connecting-ip': '198.51.100.92' } })).status, 400, 'only once');
   await alive();
 });

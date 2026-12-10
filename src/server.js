@@ -56,9 +56,9 @@ import {
   generateAuthenticationOptions, generateRegistrationOptions,
   verifyAuthenticationResponse, verifyRegistrationResponse,
 } from '@simplewebauthn/server';
-import { HEADER, sign, signV2 } from './assertion.js';
+import { HEADER, signV2 } from './assertion.js';
 import { proxyHttp, proxyUpgrade, smuggledBody } from './proxy.js';
-import { DATA_DIR, State, github, sharedKey, signingKeys } from './store.js';
+import { DATA_DIR, State, github, signingKeys } from './store.js';
 import { openShared } from './shared.js';
 import { invitePage, linkPage, loginPage, memberPage, passLandingPage, passPage, portalPage } from './pages.js';
 import { SCOPES, createApi } from './api.js';
@@ -80,18 +80,28 @@ for (const s of SITES.values()) {
   s.open = new Set([...ALWAYS_OPEN, ...(s.open || [])]);
   s.login = new Set(s.login || []);
   s.guests = s.guests === true && s.mode !== 'public';
-  s.assertion ||= 'v1';
-  if (!['v1', 'v2'].includes(s.assertion)) throw new Error(`${s.host}: "assertion" must be "v1" or "v2"`);
+  // v2 (Ed25519) is the only kind: v1 (one HMAC key shared by every site) was retired on 2026-12-07.
+  s.assertion ||= 'v2';
+  if (s.assertion !== 'v2') throw new Error(`${s.host}: "assertion" must be "v2" (v1 is retired)`);
+  // "requireAmr": ["hwk"]: only a session made with one of these sign-in methods counts as
+  // signed in on this site (a device-code session does not, so a code talked out of you
+  // never reaches Nova, the VPN panel, noo or orbi). Such a site never takes guests or People.
+  s.requireAmr = Array.isArray(s.requireAmr) && s.requireAmr.length ? s.requireAmr.map(String) : null;
+  if (s.requireAmr && s.guests) {
+    s.guests = false;
+    console.log(new Date().toISOString(), `${s.host}: "requireAmr" set, so "guests" is ignored`);
+  }
+}
+// Whether this visitor (a session, a member or a guest) may be signed in on this site.
+// Guests never are where requireAmr is set, whatever else their amr holds.
+function amrOk(site, v) {
+  if (!site.requireAmr) return true;
+  const amr = Array.isArray(v?.amr) ? v.amr : [];
+  return !amr.includes('guest') && site.requireAmr.some((a) => amr.includes(a));
 }
 const ALLOWED = new Set(CFG.allowedGithubIds.map(String));
-// The shared HMAC key is only made (and kept) while some site still verifies v1.
-// Public sites never get an assertion, so their (default) v1 doesn't count.
-const KEY = [...SITES.values()].some((s) => s.mode !== 'public' && s.assertion === 'v1') ? sharedKey() : null;
 const SIGNER = signingKeys();
-function assertion(site, s) {
-  const who = { sub: s.userId, login: s.login, host: site.host.toLowerCase(), amr: s.amr };
-  return site.assertion === 'v2' ? signV2(SIGNER.privateKey, who) : sign(KEY, who);
-}
+const assertion = (site, s) => signV2(SIGNER.privateKey, { sub: s.userId, login: s.login, host: site.host.toLowerCase(), amr: s.amr });
 // Records that last (keys, sessions, guest links, people, API keys): src/store.js.
 const state = await State.open({ log });
 // What lasts minutes (sign-in flows, device codes) and the rate-limit counters: src/shared.js.
@@ -126,7 +136,10 @@ const FLOW_TTL = 10 * 60e3;
 // as "flow:<id>" with the id in the flow cookie.
 const DEVICE = '__Host-sphere-device';
 const DEVICE_TTL = 10 * 60e3;
-const DEVICES_MAX = 1000;
+// Codes started in ten minutes, over every address. One address gets 10 (and 3 waiting), so
+// this only bites a flood from hundreds of addresses; it bounds what the store must hold
+// (about 300 bytes each) and is high enough that such a flood cannot easily shut real devices out.
+const DEVICES_MAX = 5000;
 const DEVICES_PER_IP = 3;
 // A waiting device, in the shared store: "dev:<code>" -> { poll (hash of the device's cookie), exp, rd,
 // ua, ip, from, country, approved?: {userId, login, by} }; "devpoll:<that hash>" -> its code;
@@ -158,6 +171,22 @@ const STATIC = {
   '/static/apple-touch-icon.png': ['assets/apple-touch-icon.png', 'image/png'],
   '/favicon.ico': ['assets/favicon-32.png', 'image/png'],
 };
+// The portal's own files, kept in memory: they are asked for on every sign-in page, and a
+// read from disk on each request blocks every site's traffic for as long as the disk takes.
+// A changed file (a deploy restarts anyway; this is for working on the pages) is picked up
+// within 5 s, looked at in the background.
+const staticCache = new Map();   // file -> { body, m, checked, busy }
+function staticFile(f) {
+  const full = path.join(ROOT, f);
+  let c = staticCache.get(f);
+  if (!c) { c = { body: fs.readFileSync(full), m: fs.statSync(full).mtimeMs, checked: Date.now(), busy: false }; staticCache.set(f, c); }
+  else if (!c.busy && Date.now() - c.checked > 5000) {
+    c.busy = true;
+    fs.promises.stat(full).then(async (st) => { if (st.mtimeMs !== c.m) { c.body = await fs.promises.readFile(full); c.m = st.mtimeMs; } })
+      .catch(() => { /* keep what we have */ }).finally(() => { c.checked = Date.now(); c.busy = false; });
+  }
+  return c.body;
+}
 const SECURITY = {
   'content-security-policy': "default-src 'self'; img-src 'self' https://avatars.githubusercontent.com data:; "
     + "frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://github.com",
@@ -192,7 +221,10 @@ function cookies(req) {
 }
 // Every value sent under a name. Another subdomain can set a cookie with the session's name
 // for a more specific path, which the browser then sends first: that must not hide the real one.
-const cookieValues = (req, name) => cookieList(req).filter(([n]) => n === name).map(([, v]) => v).slice(0, 8);
+// Only token-shaped values (32 random bytes, base64url: 43 characters) count, and up to 32 of
+// them, so a pile of junk cookies planted on narrower paths cannot push the real one out.
+const TOKEN_SHAPE = /^[A-Za-z0-9_-]{43}$/;
+const cookieValues = (req, name) => cookieList(req).filter(([n, v]) => n === name && TOKEN_SHAPE.test(v)).map(([, v]) => v).slice(0, 32);
 function setCookie(res, name, value, { maxAge, domain } = {}) {
   const parts = [`${name}=${encodeURIComponent(value)}`, 'Path=/', 'Secure', 'HttpOnly', 'SameSite=Lax'];
   if (domain) parts.push(`Domain=${domain}`);
@@ -206,7 +238,14 @@ function send(res, status, body, type = 'text/html; charset=utf-8', extra = {}) 
 }
 const json = (res, status, obj) => send(res, status, JSON.stringify(obj), 'application/json');
 const redirect = (res, to) => { res.writeHead(303, { ...SECURITY, location: to }); res.end(); };
-const clientIp = (req) => String(req.headers['cf-connecting-ip'] || req.socket.remoteAddress || '');
+// The visitor's address. CF-Connecting-IP is whatever the peer wrote, so with
+// SPHERE_AUTH_TRUSTED_PROXIES set (addresses or CIDRs, comma separated: where the tunnel's
+// connector reaches this port from) it only counts from those peers; from anyone else the
+// header is ignored and the peer's own address is used. Unset: any peer is believed, which
+// is right only while nothing but the tunnel and this machine can reach the port.
+const TRUSTED = telemetry.trustedPeers(process.env.SPHERE_AUTH_TRUSTED_PROXIES);
+const forwardedIp = (req) => telemetry.forwardedIp(req, TRUSTED);
+const clientIp = (req) => String(forwardedIp(req) || req.socket.remoteAddress || '');
 // Who a rate limit counts: the address, or for IPv6 its /64, since one connection
 // usually holds a whole /64 and could otherwise use a fresh address for every request.
 function addrKey(req) {
@@ -218,12 +257,26 @@ function addrKey(req) {
   return groups.slice(0, 4).map((g) => (parseInt(g, 16) || 0).toString(16)).join(':') + '::/64';
 }
 
+// A JSON object from the request body. Anything else that parses (null, a number, a list)
+// is refused here, so no handler has to wonder what `body.x` does on it; and the body has
+// 15 s to arrive, since the server itself has no request timeout (long polls need that).
+const BODY_WAIT = 15e3;
 function readJson(req, limit = 64 * 1024) {
   return new Promise((resolve, reject) => {
     let size = 0; const chunks = [];
-    req.on('data', (c) => { size += c.length; if (size > limit) { reject(new Error('too large')); req.destroy(); } else chunks.push(c); });
-    req.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); } catch (e) { reject(e); } });
-    req.on('error', reject);
+    const timer = setTimeout(() => { reject(new Error('body took too long')); req.destroy(); }, BODY_WAIT);
+    const fail = (e) => { clearTimeout(timer); reject(e); };
+    req.on('data', (c) => { size += c.length; if (size > limit) { fail(new Error('too large')); req.destroy(); } else chunks.push(c); });
+    req.on('end', () => {
+      clearTimeout(timer);
+      try {
+        const v = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+        if (v === null || typeof v !== 'object' || Array.isArray(v)) throw new Error('not a JSON object');
+        resolve(v);
+      } catch (e) { reject(e); }
+    });
+    req.on('error', fail);
+    req.on('close', () => fail(new Error('closed')));
   });
 }
 
@@ -348,7 +401,7 @@ setInterval(() => {
 const LOOPBACK = /^(127\.|::1$|::ffff:127\.)/;
 // The tier a request is counted under, or null when it is not counted.
 function trafficTier(req, host) {
-  if (!req.headers['cf-connecting-ip'] && LOOPBACK.test(req.socket.remoteAddress || '')) return null;
+  if (!forwardedIp(req) && LOOPBACK.test(req.socket.remoteAddress || '')) return null;
   if (sessionOf(req)) return null;
   if (memberOf(req)) return 'guest';
   const p = SITES.get(host)?.guests ? state.pass(cookies(req)[PASS]) : null;
@@ -540,6 +593,12 @@ async function registerOptions(req, res, s) {
 }
 
 async function registerVerify(req, res, s) {
+  // The same strength checks as registerOptions: a weaker session in the same browser must not
+  // be able to finish a registration a key session started.
+  if (state.credentialsOf(s.userId).length && !s.amr.includes('hwk') && !s.amr.includes('enroll')) {
+    return json(res, 403, { error: 'Sign in with one of your security keys first to add another.' });
+  }
+  if (!['hwk', 'enroll', 'github'].some((a) => s.amr.includes(a))) return json(res, 403, { error: WEAK });
   const flow = await flowOf(req);
   if (!flow?.challenge || flow.register !== s.userId) return json(res, 400, { error: 'This registration expired. Try again.' });
   const body = await readJson(req).catch(() => null);
@@ -553,9 +612,11 @@ async function registerVerify(req, res, s) {
   if (!v.verified) return json(res, 400, { error: 'The key could not be registered.' });
   const c = v.registrationInfo.credential;
   const name = String(body.name || '').trim().slice(0, 40) || `Key ${state.credentialsOf(s.userId).length + 1}`;
-  if (!state.addCredential({ id: c.id, publicKey: Buffer.from(c.publicKey).toString('base64url'), counter: c.counter,
+  // Once across instances: the database decides whether this id is new (src/store.js).
+  const added = await state.insertCredential({ id: c.id, publicKey: Buffer.from(c.publicKey).toString('base64url'), counter: c.counter,
     transports: c.transports || [], userId: s.userId, login: s.login, name,
-    aaguid: v.registrationInfo.aaguid, createdAt: Date.now(), lastUsedAt: null })) {
+    aaguid: v.registrationInfo.aaguid, createdAt: Date.now(), lastUsedAt: null }).catch((e) => { throw new Busy(e.message); });
+  if (!added) {
     log(`refused a security key whose id is already registered (${s.login}, ${clientIp(req)})`);
     return json(res, 409, { error: 'That key is already registered.' });
   }
@@ -567,21 +628,39 @@ async function registerVerify(req, res, s) {
 }
 
 // ---------- enrolment ----------
-// `npm run enroll` on the PC writes a one-time link (enroll.json holds only its hash).
-// Opening it gives a one-hour session whose only real use is registering a key:
-// whoever can run commands on this PC could change the gateway anyway.
+// `npm run enroll` makes a one-time link and stores only its hash: as an `enrolls` record in
+// the shared database when there is one (every instance hears of it, and the database decides
+// which one uses it), else as enroll.json in the data folder of the one process there is.
+// Opening it gives a one-hour session meant for registering a key. canApprove() also accepts
+// it, so for that hour it can do what a key session does on the portal: approve devices, make
+// guest links, People and API keys, sign other browsers out. That is accepted on purpose:
+// making the link needs a command on this PC, and whoever can run one could change the
+// gateway anyway. It is not a key session on the sites: requireAmr ["hwk"] turns it away.
 async function enroll(req, res, url) {
-  const f = path.join(DATA_DIR, 'enroll.json');
-  let e = null;
-  try { e = JSON.parse(fs.readFileSync(f, 'utf8')); } catch { /* none */ }
   const given = crypto.createHash('sha256').update(String(url.searchParams.get('t') || '')).digest('hex');
   if (await limited(req)) return send(res, 429, loginPage({ error: 'Too many failed attempts. Try again in a few minutes.' }));
-  if (!e || e.exp < Date.now() || given.length !== e.hash.length
-      || !crypto.timingSafeEqual(Buffer.from(given), Buffer.from(e.hash)) || !ALLOWED.has(String(e.userId))) {
+  let e = null;
+  const rec = state.enrollment(given);
+  if (rec) {
+    // Taken before it is honoured: of two requests (or two instances) only one gets a session.
+    let mine = false;
+    try { mine = await state.takeEnrollment(given); } catch (err) { throw new Busy(`enrolment: ${err.message}`); }
+    if (mine) e = { userId: rec.userId, login: rec.login };
+  } else {
+    const f = path.join(DATA_DIR, 'enroll.json');
+    let j = null;
+    try { j = JSON.parse(fs.readFileSync(f, 'utf8')); } catch { /* none */ }
+    if (j && typeof j === 'object' && typeof j.hash === 'string' && j.exp > Date.now() && given.length === j.hash.length
+        && crypto.timingSafeEqual(Buffer.from(given), Buffer.from(j.hash))) {
+      fs.rmSync(f, { force: true });
+      e = { userId: j.userId, login: j.login };
+    }
+  }
+  if (!e || !ALLOWED.has(String(e.userId))) {
     await failed(req);
     return send(res, 400, loginPage({ error: 'That enrolment link is used up or expired. Run npm run enroll again.' }));
   }
-  fs.rmSync(f, { force: true });
+  e.login = typeof e.login === 'string' && e.login ? e.login.slice(0, 64) : String(e.userId);
   state.user(String(e.userId), e.login);
   const token = state.newSession(String(e.userId), e.login, ['enroll'], 1 / 24, req.headers['user-agent']);
   await saved(token);
@@ -705,11 +784,17 @@ function probe(site) {
 // Each site's own icon, fetched through its local port as the signed-in user, kept an hour.
 const icons = new Map();    // host -> { at, type, body } (body null: none)
 function siteIcon(site, s) {
+  // A session the site would not take gets no assertion for it, not even for its icon
+  // (and the miss is not kept, so a stronger session still gets the icon).
+  if (site.mode !== 'public' && !amrOk(site, s)) return Promise.resolve({ type: null, body: null });
   const hit = icons.get(site.host);
   if (hit && Date.now() - hit.at < 3600e3) return Promise.resolve(hit);
   const u = new URL(site.upstream);
   return new Promise((resolve) => {
-    const keep = (type, body) => { const r = { at: Date.now(), type, body }; icons.set(site.host, r); resolve(r); };
+    let done = false;
+    const keep = (type, body, at = Date.now()) => { if (done) return; done = true; const r = { at, type, body }; icons.set(site.host, r); resolve(r); };
+    // The site did not answer (restarting, hung, cut off): asked again in a minute, not an hour.
+    const miss = () => keep(null, null, Date.now() - 3600e3 + 60e3);
     if (!site.icon) return keep(null, null);
     const rq = http.get({ hostname: u.hostname === 'localhost' ? '127.0.0.1' : u.hostname, port: u.port || 80, path: site.icon,
       headers: { host: site.host, ...(site.mode === 'public' ? {} : { [HEADER]: assertion(site, s) }) },
@@ -718,9 +803,14 @@ function siteIcon(site, s) {
       const chunks = []; let size = 0;
       r.on('data', (c) => { size += c.length; if (size < 512e3) chunks.push(c); });
       r.on('end', () => (r.statusCode === 200 && /^image\//.test(type) && size < 512e3 ? keep(type, Buffer.concat(chunks)) : keep(null, null)));
+      // An answer cut off half way emits no 'end': without these the portal page that asked would never finish.
+      r.on('error', miss);
+      r.on('close', miss);
     });
     rq.on('timeout', () => rq.destroy());
-    rq.on('error', () => keep(null, null));
+    rq.on('error', miss);
+    // 3 s for the whole answer, not only between its bytes.
+    setTimeout(() => { if (!done) { rq.destroy(); miss(); } }, 3000);
   });
 }
 
@@ -835,7 +925,8 @@ const cleanName = (v) => String(v || '').replace(/[\u0000-\u001f\u007f]/g, '').t
 async function memberApi(req, res, s, action) {
   if (!canApprove(s)) return json(res, 403, { error: WEAK });
   const body = await readJson(req).catch(() => ({}));
-  const inviteUrl = (id) => `${ORIGIN}/invite/${state.newInvite(id, INVITE_TTL)}`;
+  // Handed out only once the store has it: another instance must know the invite too.
+  const inviteUrl = async (id) => { const link = `${ORIGIN}/invite/${state.newInvite(id, INVITE_TTL)}`; await saved(); return link; };
   if (action === 'create') {
     const name = cleanName(body.name), hosts = shareableHosts(body), days = Number(body.days ?? 0);
     if (!name) return json(res, 400, { error: 'Give them a name.' });
@@ -845,7 +936,7 @@ async function memberApi(req, res, s, action) {
     const m = state.newMember(s.userId, name, hosts, days * 86400e3);
     await saved();
     log(`${s.login} added member ${m.id} for ${hosts.join(', ')}`);
-    return json(res, 200, { ok: true, member: publicMember(m), invite: inviteUrl(m.id) });
+    return json(res, 200, { ok: true, member: publicMember(m), invite: await inviteUrl(m.id) });
   }
   const m = state.membersOf(s.userId).find((x) => x.id === String(body.id || ''));
   if (!m) return json(res, 404, { error: 'No such person.' });
@@ -866,7 +957,7 @@ async function memberApi(req, res, s, action) {
   if (action === 'invite') {
     if (!state.member(m.id)) return json(res, 409, { error: 'Their access has ended. Extend it first.' });
     log(`${s.login} made a new invite for member ${m.id}`);
-    return json(res, 200, { ok: true, invite: inviteUrl(m.id) });
+    return json(res, 200, { ok: true, invite: await inviteUrl(m.id) });
   }
   if (action === 'remove') {
     state.removeMember(s.userId, m.id);
@@ -920,24 +1011,27 @@ async function inviteVerify(req, res) {
   } catch (e) { await failed(req); return json(res, 400, { error: `The passkey could not be saved: ${e.message}` }); }
   if (!v.verified) { await failed(req); return json(res, 400, { error: 'The passkey could not be saved.' }); }
   const m = inv.member, c = v.registrationInfo.credential;
-  // The invite is good for one passkey: checked again now that the waiting is over.
-  if (!state.inviteByHash(inv.hash)) return json(res, 400, { error: 'This invite expired. Open the link again.' });
-  if (!state.addCredential({ id: c.id, publicKey: Buffer.from(c.publicKey).toString('base64url'), counter: c.counter,
+  // The invite is good for one passkey: it is used up first, and only the one request (on
+  // whichever instance) that took it goes on to save a passkey.
+  if (!await state.takeInvite(inv.hash).catch((e) => { throw new Busy(e.message); })) {
+    return json(res, 400, { error: 'This invite expired. Open the link again.' });
+  }
+  const added = await state.insertCredential({ id: c.id, publicKey: Buffer.from(c.publicKey).toString('base64url'), counter: c.counter,
     transports: c.transports || [], userId: `m:${m.id}`, login: m.name, name: device(req.headers['user-agent']),
-    aaguid: v.registrationInfo.aaguid, createdAt: Date.now(), lastUsedAt: Date.now() })) {
+    aaguid: v.registrationInfo.aaguid, createdAt: Date.now(), lastUsedAt: Date.now() }).catch((e) => { throw new Busy(e.message); });
+  if (!added) {
     await failed(req);
     log(`refused a passkey whose id is already registered (member ${m.id}, ${clientIp(req)})`);
-    return json(res, 409, { error: 'That passkey could not be saved. Try another device.' });
+    return json(res, 409, { error: 'That passkey could not be saved. Ask for a new invite and try another device.' });
   }
-  state.endInvite(inv.hash);
   await saved();
   log(`member ${m.id} saved a passkey`);
   json(res, 200, { ok: true, next: await memberSignIn(req, res, m, null) });
 }
 
 // ---------- API keys ----------
-function publicApiKey({ id, name, scopes, hint, createdAt, expiresAt, lastUsedAt, uses }) {
-  return { id, name, scopes, hint, createdAt, expiresAt, lastUsedAt, uses: uses || 0 };
+function publicApiKey({ id, name, scopes, hint, createdAt, expiresAt, lastUsedAt, uses, usage }) {
+  return { id, name, scopes, hint, createdAt, expiresAt, lastUsedAt, uses: uses || 0, usage: { ...(usage || {}) } };
 }
 async function apiKeyApi(req, res, s, action) {
   if (!canApprove(s)) return json(res, 403, { error: WEAK });
@@ -954,6 +1048,17 @@ async function apiKeyApi(req, res, s, action) {
     log(`${s.login} made an API key (${scopes.join(', ')})`);
     return json(res, 200, { ok: true, key });
   }
+  if (action === 'edit') {
+    const name = body.name === undefined ? undefined : cleanName(body.name);
+    const scopes = body.scopes === undefined ? undefined : [...new Set(Array.isArray(body.scopes) ? body.scopes.map(String) : [])];
+    if (name !== undefined && !name) return json(res, 400, { error: 'Name the key.' });
+    if (scopes !== undefined && (!scopes.length || !scopes.every((x) => x in SCOPES))) return json(res, 400, { error: 'Pick at least one scope.' });
+    const k = state.editApiKey(s.userId, String(body.id || ''), { name, scopes });
+    if (!k) return json(res, 404, { error: 'No such key.' });
+    await settled('changing an API key');
+    log(`${s.login} changed an API key (${k.scopes.join(', ')})`);
+    return json(res, 200, { ok: true, key: publicApiKey(k) });
+  }
   if (action === 'revoke') {
     const ok = state.endApiKey(s.userId, String(body.id || ''));
     await settled('revoking an API key');
@@ -967,7 +1072,7 @@ async function portal(req, res, url) {
   const p = url.pathname;
   if (STATIC[p]) {
     const [f, type] = STATIC[p];
-    return send(res, 200, fs.readFileSync(path.join(ROOT, f)), type,
+    return send(res, 200, staticFile(f), type,
       { 'cache-control': type.startsWith('image/') ? 'public, max-age=86400' : 'no-cache' });
   }
   // An instance that has not heard the others' changes for a minute says so, and the balancer
@@ -994,14 +1099,19 @@ async function portal(req, res, url) {
   if (p === '/invite/verify' && req.method === 'POST') return inviteVerify(req, res);
   if (p === '/login' && req.method === 'GET') {
     const rd = url.searchParams.get('rd');
-    if (s && url.searchParams.get('step') !== 'key') return redirect(res, safeReturn(rd));
+    // A session that site would not take (a device-code one on a requireAmr site) signs in
+    // again here: sending it back would only loop between the two.
+    const back = safeReturn(rd), backSite = SITES.get(new URL(back).hostname);
+    const weak = s && backSite && !amrOk(backSite, s);
+    if (s && !weak && url.searchParams.get('step') !== 'key') return redirect(res, back);
     // A member is already in: back to the site if it is theirs, else their page (it says what they can open).
-    if (ms) { const back = safeReturn(rd); return redirect(res, ms.member.hosts.includes(new URL(back).hostname) ? back : '/'); }
+    if (ms) return redirect(res, ms.member.hosts.includes(new URL(back).hostname) ? back : '/');
     const flow = await flowOf(req);
     const step = url.searchParams.get('step') === 'key' && flow?.pending ? 'key' : 'start';
     const pending = flow?.pending;
     return send(res, 200, loginPage({ step, github: !!github(), login: pending?.login, id: pending?.id,
-      site: siteName(step === 'key' ? flow?.rd : rd) }));
+      site: siteName(step === 'key' ? flow?.rd : rd),
+      error: weak && step === 'start' ? `${backSite.name} needs a sign-in with your security key on this browser.` : undefined }));
   }
   if (p === '/auth/github' && req.method === 'GET') return githubStart(req, res, url);
   if (p === '/auth/github/callback' && req.method === 'GET') return githubCallback(req, res, url);
@@ -1066,7 +1176,7 @@ async function portal(req, res, url) {
   }
   const people = /^\/api\/members\/(create|update|invite|remove)$/.exec(p);
   if (people && req.method === 'POST') return memberApi(req, res, s, people[1]);
-  const keyAction = /^\/api\/apikeys\/(create|revoke)$/.exec(p);
+  const keyAction = /^\/api\/apikeys\/(create|edit|revoke)$/.exec(p);
   if (keyAction && req.method === 'POST') return apiKeyApi(req, res, s, keyAction[1]);
   if (p === '/api/device/check' && req.method === 'POST') return deviceCheck(req, res, s);
   if (p === '/api/device/approve' && req.method === 'POST') return deviceApprove(req, res, s);
@@ -1146,6 +1256,16 @@ function siteResponse(headers, edgeCache = true, traceId) {
     if (!headers['set-cookie'].length) delete headers['set-cookie'];
   }
   headers['strict-transport-security'] ||= HSTS;
+  // Safe defaults for answers that set none of their own (a site's own value always wins).
+  // X-Frame-Options only where the site has no CSP frame-ancestors either (that one overrides it
+  // in browsers): no site is framed by another origin through the gateway. NewsMap frames
+  // Nova's status page and the Market Wall frames Nova at 127.0.0.1 directly, not through here;
+  // a site framing its own pages (NewsMap's /streamwall/) is same-origin.
+  headers['x-content-type-options'] ||= 'nosniff';
+  headers['referrer-policy'] ||= 'strict-origin-when-cross-origin';
+  if (!headers['x-frame-options'] && !/frame-ancestors/i.test(String(headers['content-security-policy'] || ''))) {
+    headers['x-frame-options'] = 'SAMEORIGIN';
+  }
   if (!edgeCache) {
     for (const k of ['cdn-cache-control', 'cloudflare-cdn-cache-control', 'surrogate-control']) delete headers[k];
     headers['cdn-cache-control'] = 'no-store';
@@ -1171,9 +1291,15 @@ function crossSite(req, host, upgrade = false) {
   return fetchSite === 'cross-site' || fetchSite === 'same-site';
 }
 // The visitor, as far as this request may act for them.
+// A session the site's requireAmr does not accept counts as no session at all there.
 function visitorOf(req, sitecfg, host, upgrade = false) {
   if (crossSite(req, host, upgrade)) return null;
-  return sessionOf(req) || (sitecfg.mode !== 'public' ? memberOn(req, host) || guestOf(req, host) : null);
+  const v = sessionOf(req) || (sitecfg.mode !== 'public' ? memberOn(req, host) || guestOf(req, host) : null);
+  if (v && !amrOk(sitecfg, v)) {
+    if (req[TRACE]) req[TRACE].auth = `${v.amr.join('+')}:refused`;
+    return null;
+  }
+  return v;
 }
 
 // The path exactly as the site will get it, when the sign-in wall has to decide on it.
@@ -1188,29 +1314,38 @@ function wallPath(req) {
 // A site may keep secret open paths (the VPN's websocket path) in its own data folder
 // instead of this repo: `openFile` names a JSON file { "open": ["/path", ...] }, with
 // %VARIABLES% expanded. It is read again whenever it changes; unreadable means none.
-// Its mtime is checked at most every OPEN_FILE_RECHECK_MS (it used to be a stat on every
-// request to that site), so a change (Orbi rewrites its file) takes effect within 2 s.
+// It is read once at start, and its mtime checked every OPEN_FILE_RECHECK_MS in the
+// background, so a change (Orbi rewrites its file) takes effect within about 2 s. No request
+// ever waits on the file: it can sit on a mount of another machine's disk, and a blocking
+// stat there held every site's requests while that mount was slow.
 const OPEN_FILE_RECHECK_MS = 2000;
-function openFromFile(sitecfg) {
-  if (!sitecfg.openFile) return null;
-  const now = Date.now();
-  const c = sitecfg.openCache;
-  if (c && now - c.checked < OPEN_FILE_RECHECK_MS) return c.set;
-  try {
-    const f = sitecfg.openFile.replace(/%([A-Za-z0-9_]+)%/g, (_, k) => process.env[k] || '');
-    const m = fs.statSync(f).mtimeMs;
-    if (c?.m !== m || !c.set) {
-      const list = JSON.parse(fs.readFileSync(f, 'utf8').replace(/^﻿/, '')).open;
-      const ok = Array.isArray(list) ? list.filter((x) => typeof x === 'string' && x.startsWith('/') && x.length > 8) : [];
-      sitecfg.openCache = { m, set: new Set(ok), checked: now };
-    } else {
-      c.checked = now;
-    }
-  } catch {
-    sitecfg.openCache = { m: null, set: null, checked: now };
-  }
-  return sitecfg.openCache.set;
+const openFilePath = (sitecfg) => sitecfg.openFile.replace(/%([A-Za-z0-9_]+)%/g, (_, k) => process.env[k] || '');
+function openList(text) {
+  const list = JSON.parse(String(text).replace(/^﻿/, '')).open;
+  return new Set(Array.isArray(list) ? list.filter((x) => typeof x === 'string' && x.startsWith('/') && x.length > 8) : []);
 }
+async function refreshOpen(sitecfg) {
+  const c = sitecfg.openCache;
+  if (c.busy) return;   // the last look has not come back: never pile them up
+  c.busy = true;
+  try {
+    const f = openFilePath(sitecfg);
+    const m = (await fs.promises.stat(f)).mtimeMs;
+    if (c.m !== m || !c.set) { c.set = openList(await fs.promises.readFile(f, 'utf8')); c.m = m; }
+  } catch { c.m = null; c.set = null; }
+  c.busy = false;
+}
+for (const sitecfg of SITES.values()) {
+  if (!sitecfg.openFile) continue;
+  sitecfg.openCache = { m: null, set: null, busy: false };
+  try {
+    const f = openFilePath(sitecfg);
+    sitecfg.openCache.m = fs.statSync(f).mtimeMs;
+    sitecfg.openCache.set = openList(fs.readFileSync(f, 'utf8'));
+  } catch { sitecfg.openCache.m = null; sitecfg.openCache.set = null; }
+  setInterval(() => refreshOpen(sitecfg), OPEN_FILE_RECHECK_MS).unref();
+}
+const openFromFile = (sitecfg) => sitecfg.openCache?.set || null;
 const isOpen = (sitecfg, req) => {
   const p = wallPath(req);
   return p !== null && (sitecfg.open.has(p) || !!openFromFile(sitecfg)?.has(p));
@@ -1260,9 +1395,12 @@ function site(req, res, url, host) {
     }
     return json(res, 401, { error: 'Sign in at ' + ORIGIN });
   }
-  // The edge may keep what everyone gets alike: a public site, an open path, or an sso
-  // site's page for someone not signed in.
-  const edgeCache = sitecfg.mode === 'public' || isOpen(sitecfg, req) || (sitecfg.mode === 'sso' && !s);
+  // The edge may keep what everyone gets alike: a public site, or for someone not signed in
+  // an sso site's page or a path the config lists as open. Never an answer made for a visitor
+  // the site was told about (an open path too gets their assertion), and never a secret path
+  // from a site's openFile: its URL is the key, and an edge copy would outlive a rotated key.
+  const wp = wallPath(req);
+  const edgeCache = sitecfg.mode === 'public' || (!s && (sitecfg.mode === 'sso' || (wp !== null && sitecfg.open.has(wp))));
   t.outcome = 'proxy';
   proxyHttp(req, res, sitecfg.upstream, siteHeaders(req, sitecfg, s), (h) => siteResponse(h, edgeCache, t.traceId), t);
 }
@@ -1280,7 +1418,9 @@ function logged(req, host, extra) {
 }
 
 const api = API ? createApi({ host: API, authOrigin: ORIGIN, sites: CFG.sites, state, limits, addrKey, allowed: ALLOWED, probe, dataDir: DATA_DIR,
-  onEvent: telemetry.onEvent, root: ROOT, log }) : null;
+  onEvent: telemetry.onEvent, root: ROOT, log, games: CFG.games, sources: CFG.apiSources,
+  // App connectors (src/apps.js) call a site as the key's owner, marked amr ["api"]: never "hwk" or "guest".
+  assertFor: (site, k) => assertion(site, { userId: k.owner, login: state.user(k.owner).login, amr: ['api'] }) }) : null;
 
 const server = http.createServer(async (req, res) => {
   const host = String(req.headers.host || '').toLowerCase().replace(/:\d+$/, '');
@@ -1362,8 +1502,23 @@ server.on('upgrade', async (req, socket, head) => {
 });
 
 // Last line of defence: log and keep serving rather than drop every site.
-process.on('uncaughtException', (e) => log(`uncaught: ${e.stack || e}`));
-process.on('unhandledRejection', (e) => log(`unhandled rejection: ${e?.stack || e}`));
+// One stray error is survived. A run of them means the process is no longer in a state worth
+// trusting (the same fault on every request, or damage that keeps resurfacing): then it exits
+// and whatever supervises it (the cluster, the scheduled task) starts a clean one, while the
+// other instance keeps serving.
+const CRASH_WINDOW = 60e3, CRASH_MAX = 20;
+let crashes = [];
+function survived(kind, e) {
+  log(`${kind}: ${e?.stack || e}`);
+  const now = Date.now();
+  crashes = crashes.filter((t) => now - t < CRASH_WINDOW);
+  crashes.push(now);
+  if (crashes.length < CRASH_MAX) return;
+  log(`${CRASH_MAX} unexpected errors within a minute: exiting to be restarted`);
+  setTimeout(() => process.exit(1), 250).unref();
+}
+process.on('uncaughtException', (e) => survived('uncaught', e));
+process.on('unhandledRejection', (e) => survived('unhandled rejection', e));
 // ...except when the listener itself fails (port taken): exit so the scheduled task retries.
 server.on('error', (e) => { log(`server error: ${e.stack || e}`); process.exit(1); });
 
