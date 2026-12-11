@@ -2,7 +2,7 @@
 //
 //   v2.<base64url(JSON payload)>.<base64url(Ed25519 signature over "v2." + payload)>
 //
-// payload: { sub: "<github id>", login, host, iat, exp, amr: ["github"|"hwk"|"device"|"guest", ...] }
+// payload: { sub: "<github id>", login, host, iat, exp, amr: ["github"|"discord"|"hwk"|"device"|"guest", ...] }
 // It is minted fresh for every proxied request, lives 60 seconds and names the
 // host it was minted for, so a site can't replay it against another site.
 //

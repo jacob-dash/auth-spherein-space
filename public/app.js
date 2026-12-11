@@ -51,6 +51,7 @@
   const method = (amr = []) => amr.includes('enroll') ? 'Enrolment link'
     : amr.includes('device') ? 'Approved from another device'
     : amr.includes('github') && amr.includes('hwk') ? 'GitHub + security key'
+    : amr.includes('discord') && amr.includes('hwk') ? 'Discord + security key'
       : amr.includes('hwk') ? 'Security key' : 'GitHub only';
   const keyError = (e) => e?.name === 'NotAllowedError' ? 'Cancelled, or the key took too long. Try again.'
     : e?.name === 'InvalidStateError' ? 'That key is already registered.'

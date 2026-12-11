@@ -67,7 +67,8 @@ before(async () => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sphere-auth-test-'));
   const cfg = path.join(dir, 'config.json');
   fs.writeFileSync(path.join(dir, 'hwk-open.json'), JSON.stringify({ open: [BRIDGE] }));
-  fs.writeFileSync(cfg, JSON.stringify({ domain: 'test.local', authHost: AUTH, apiHost: API, apiSources: { metrics: { url: up }, newsmap: { url: up, host: 'newsmap.test.local' }, threads: { url: up } }, port: gwPort, sessionDays: 14, allowedGithubIds: [1],
+  fs.writeFileSync(path.join(dir, 'discord.json'), JSON.stringify({ client_id: 'dc-client', client_secret: 'dc-secret' }));
+  fs.writeFileSync(cfg, JSON.stringify({ domain: 'test.local', authHost: AUTH, apiHost: API, apiSources: { metrics: { url: up }, newsmap: { url: up, host: 'newsmap.test.local' }, threads: { url: up } }, port: gwPort, sessionDays: 14, allowedGithubIds: [1], discordOwners: { 999: '1', 888: '2' },
     sites: [{ host: ENF, name: 'Enf', upstream: up, mode: 'enforce', open: ['/pub/icon.png', '/static/open.js'], guests: true },
       { host: SSO, name: 'Sso', upstream: up, mode: 'sso', guests: true },
       { host: PANEL, name: 'Panel', upstream: up, mode: 'enforce', assertion: 'v2' },
@@ -929,5 +930,25 @@ test('an enrolment link works once, and a broken enroll.json is not a crash', as
   assert.match(String(ok.headers['set-cookie']), /__Secure-sphere=/);
   assert.equal(fs.existsSync(path.join(dir, 'enroll.json')), false, 'used up');
   assert.equal((await request(AUTH, `/enroll?t=${t}`, { headers: { 'cf-connecting-ip': '198.51.100.92' } })).status, 400, 'only once');
+  await alive();
+});
+
+test('Discord sign-in starts at Discord with identify only and needs the flow it started', async () => {
+  // Its own address: the refused callback below counts as a failed sign-in for it.
+  const from = { headers: { 'cf-connecting-ip': '198.51.100.77' } };
+  const page = await request(AUTH, '/login', from);
+  assert.match(page.body, /href="\/auth\/discord"/);
+  const start = await request(AUTH, '/auth/discord?rd=' + encodeURIComponent(`https://${ENF}/x`), from);
+  assert.equal(start.status, 303);
+  const to = new URL(start.headers.location);
+  assert.equal(to.origin + to.pathname, 'https://discord.com/oauth2/authorize');
+  assert.equal(to.searchParams.get('client_id'), 'dc-client');
+  assert.equal(to.searchParams.get('scope'), 'identify');
+  assert.equal(to.searchParams.get('redirect_uri'), `https://${AUTH}/auth/discord/callback`);
+  assert.ok(to.searchParams.get('state').length >= 32);
+  assert.doesNotMatch(start.headers.location, /dc-secret/);
+  // A callback with no flow of its own (or a made-up state) is refused before Discord is asked anything.
+  const bad = await request(AUTH, '/auth/discord/callback?code=x&state=' + to.searchParams.get('state'), from);
+  assert.equal(bad.status, 400);
   await alive();
 });

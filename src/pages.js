@@ -6,6 +6,7 @@ export const MARK = '<img class="mark" src="/static/logo-192.png" alt="" width="
 
 export const ICON = {
   key: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.6 17.4A2 2 0 0 0 2 18.8V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.2a2 2 0 0 0 1.4-.6l.8-.8a6.5 6.5 0 1 0-4-4Z"/><circle cx="16.5" cy="7.5" r="1.2" class="dotfill"/></svg>',
+  discord: '<svg class="fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.32 4.37a19.8 19.8 0 0 0-4.89-1.52.07.07 0 0 0-.08.04c-.21.38-.44.87-.61 1.25a18.3 18.3 0 0 0-5.49 0 12.6 12.6 0 0 0-.62-1.25.08.08 0 0 0-.08-.04 19.7 19.7 0 0 0-4.89 1.52.07.07 0 0 0-.03.03C.53 9.05-.32 13.58.1 18.06c0 .02.01.04.03.06a19.9 19.9 0 0 0 5.99 3.03.08.08 0 0 0 .08-.03c.46-.63.87-1.3 1.23-1.99a.08.08 0 0 0-.04-.1 13.1 13.1 0 0 1-1.87-.9.08.08 0 0 1-.01-.13l.37-.29a.07.07 0 0 1 .08-.01c3.93 1.79 8.18 1.79 12.06 0a.07.07 0 0 1 .08 0l.37.3a.08.08 0 0 1 0 .13c-.6.35-1.22.65-1.87.89a.08.08 0 0 0-.04.11c.36.7.77 1.36 1.22 1.99a.08.08 0 0 0 .09.03 19.8 19.8 0 0 0 6-3.03.08.08 0 0 0 .03-.06c.5-5.18-.84-9.67-3.55-13.66a.06.06 0 0 0-.03-.03ZM8.02 15.33c-1.18 0-2.16-1.09-2.16-2.42 0-1.33.96-2.42 2.16-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.33-.96 2.42-2.16 2.42Zm7.97 0c-1.18 0-2.15-1.09-2.15-2.42 0-1.33.95-2.42 2.15-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.33-.95 2.42-2.16 2.42Z"/></svg>',
   github: '<svg class="fill" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>',
   out: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 17l-5-5 5-5M5 12h11"/></svg>',
   tv: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="12" rx="1.5"/><path d="M8 20h8"/></svg>',
@@ -57,11 +58,11 @@ const shell = (title, body, cls = '') => `<!doctype html>
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 <script src="/static/webauthn.js"></script><script src="/static/app.js"></script></body></html>`;
 
-export function loginPage({ step = 'start', github = true, login, id, error, site } = {}) {
+export function loginPage({ step = 'start', github = true, discord = false, login, id, via, error, site } = {}) {
   const inner = step === 'key'
     ? `<div class="who-card">
          ${id ? `<img class="avatar" src="https://avatars.githubusercontent.com/u/${encodeURIComponent(id)}?s=96" alt="">` : ''}
-         <div><b>${esc(login)}</b><span>Signed in with GitHub</span></div>
+         <div><b>${esc(login)}</b><span>Signed in with ${via === 'discord' ? 'Discord' : 'GitHub'}</span></div>
        </div>
        <div class="touch" aria-hidden="true">${ICON.key}</div>
        <p class="lede">Touch your security key to finish.</p>
@@ -73,6 +74,7 @@ export function loginPage({ step = 'start', github = true, login, id, error, sit
     : `<div class="choices">
          <button class="btn choice" id="key-login">${ICON.key}<span>Sign in with passkey or key</span></button>
          ${github ? `<a class="btn choice" id="github-login" href="/auth/github">${ICON.github}<span>Sign in with GitHub</span></a>` : ''}
+         ${discord ? `<a class="btn choice" id="discord-login" href="/auth/discord">${ICON.discord}<span>Sign in with Discord</span></a>` : ''}
          <button class="btn choice" id="device-login" data-tv-autofocus>${ICON.tv}<span>Sign in with another device</span></button>
        </div>`;
   // Shown instead of the choices once the device has a code (public/app.js).

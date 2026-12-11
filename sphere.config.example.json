@@ -8,6 +8,7 @@
   "allowedGithubIds": [
     1234567
   ],
+  "discordOwners": { "123456789012345678": "1234567" },
   "sites": [
     {"host": "example.com", "name": "Home", "description": "Landing page", "upstream": "http://127.0.0.1:8710", "mode": "public", "icon": "/favicon.png"},
     {"host": "dash.example.com", "name": "Dashboard", "description": "Private dashboard", "upstream": "http://127.0.0.1:8720", "mode": "enforce", "icon": "/icon.svg",

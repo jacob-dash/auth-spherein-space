@@ -58,7 +58,7 @@ import {
 } from '@simplewebauthn/server';
 import { HEADER, signV2 } from './assertion.js';
 import { proxyHttp, proxyUpgrade, smuggledBody } from './proxy.js';
-import { DATA_DIR, State, github, signingKeys } from './store.js';
+import { DATA_DIR, State, discord, github, signingKeys } from './store.js';
 import { openShared } from './shared.js';
 import { invitePage, linkPage, loginPage, memberPage, passLandingPage, passPage, portalPage } from './pages.js';
 import { SCOPES, createApi } from './api.js';
@@ -100,6 +100,9 @@ function amrOk(site, v) {
   return !amr.includes('guest') && site.requireAmr.some((a) => amr.includes(a));
 }
 const ALLOWED = new Set(CFG.allowedGithubIds.map(String));
+// Discord user id -> the owner's GitHub id it stands for. Only an owner can be named here.
+const DISCORD_OWNERS = new Map(Object.entries(CFG.discordOwners || {})
+  .map(([d, g]) => [String(d), String(g)]).filter(([, g]) => ALLOWED.has(g)));
 const SIGNER = signingKeys();
 const assertion = (site, s) => signV2(SIGNER.privateKey, { sub: s.userId, login: s.login, host: site.host.toLowerCase(), amr: s.amr });
 // Records that last (keys, sessions, guest links, people, API keys): src/store.js.
@@ -518,6 +521,75 @@ async function githubCallback(req, res, url) {
   }
 }
 
+// ---------- Discord ----------
+// Same place as GitHub in the sign-in, for an owner whose Discord id is in discordOwners: it
+// only names the account, and the security key always finishes it (no Discord-only bootstrap).
+// The session is the owner's GitHub id, so sites see no difference.
+const DISCORD_CALLBACK = `${ORIGIN}/auth/discord/callback`;
+const discordReady = () => !!discord() && DISCORD_OWNERS.size > 0;
+
+async function discordStart(req, res, url) {
+  const dc = discord();
+  if (!discordReady()) return send(res, 503, loginPage({ error: 'Discord sign-in is not set up.' }));
+  if (await tooMany(req, 'flow', 30)) return send(res, 429, loginPage({ error: TOO_MANY }));
+  const oauthState = crypto.randomBytes(24).toString('base64url');
+  await startFlow(res, { oauthState, rd: url.searchParams.get('rd') });
+  const q = new URLSearchParams({ client_id: dc.client_id, redirect_uri: DISCORD_CALLBACK, response_type: 'code',
+    scope: 'identify', state: oauthState, prompt: 'none' });
+  redirect(res, `https://discord.com/oauth2/authorize?${q}`);
+}
+
+async function discordCallback(req, res, url) {
+  const flow = await flowOf(req), dc = discord();
+  const st = url.searchParams.get('state') || '';
+  const expired = 'That Discord sign-in expired or was not started here. Try again.';
+  if (await limited(req)) return send(res, 429, loginPage({ error: 'Too many failed attempts. Try again in a few minutes.' }));
+  if (!dc || !flow?.oauthState || st.length !== flow.oauthState.length
+      || !crypto.timingSafeEqual(Buffer.from(st), Buffer.from(flow.oauthState))) {
+    await failed(req);
+    return send(res, 400, loginPage({ error: expired }));
+  }
+  if (!await claimFlow(flow, 'oauthState')) return send(res, 400, loginPage({ error: expired }));
+  // Cancelled on Discord's page: back to the choices, not an error.
+  if (url.searchParams.get('error') === 'access_denied') return redirect(res, `${ORIGIN}/login`);
+  const basic = 'Basic ' + Buffer.from(`${encodeURIComponent(dc.client_id)}:${encodeURIComponent(dc.client_secret)}`).toString('base64');
+  try {
+    const t = await fetch('https://discord.com/api/v10/oauth2/token', {
+      method: 'POST', headers: { authorization: basic, 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+      body: new URLSearchParams({ grant_type: 'authorization_code', code: url.searchParams.get('code') || '', redirect_uri: DISCORD_CALLBACK }),
+      signal: AbortSignal.timeout(15000),
+    }).then((r) => r.json());
+    if (!t.access_token) throw new Error(t.error || 'no token');
+    const u = await fetch('https://discord.com/api/v10/users/@me', {
+      headers: { authorization: `Bearer ${t.access_token}`, accept: 'application/json', 'user-agent': 'sphere-auth' },
+      signal: AbortSignal.timeout(15000),
+    }).then((r) => r.json());
+    // The token was only needed to learn who this is; let it go.
+    fetch('https://discord.com/api/v10/oauth2/token/revoke', {
+      method: 'POST', headers: { authorization: basic, 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ token: t.access_token, token_type_hint: 'access_token' }),
+    }).catch(() => {});
+    const did = String(u.id || ''), owner = DISCORD_OWNERS.get(did);
+    if (!owner) {
+      await failed(req);
+      log(`refused Discord account ${u.username} (${did}) from ${clientIp(req)}`);
+      return send(res, 403, loginPage({ error: `Discord account ${u.username || '?'} is not allowed here.` }));
+    }
+    if (!state.credentialsOf(owner).length) {
+      log(`Discord sign-in for ${owner} refused: no security key registered yet`);
+      return send(res, 403, loginPage({ error: 'Register a security key first (sign in with GitHub); Discord then works as the first step.' }));
+    }
+    const login = state.user(owner).login;
+    flow.pending = { id: owner, login, via: 'discord' }; flow.oauthState = null;
+    await saveFlow(flow);
+    return redirect(res, `${ORIGIN}/login?step=key`);
+  } catch (e) {
+    if (e instanceof Busy) throw e;
+    log(`Discord sign-in failed: ${e.message}`);
+    return send(res, 502, loginPage({ error: 'Discord did not complete the sign-in. Try again.' }));
+  }
+}
+
 // ---------- WebAuthn ----------
 async function loginOptions(req, res) {
   if (await tooMany(req, 'flow', 30)) return json(res, 429, { error: TOO_MANY });
@@ -570,7 +642,7 @@ async function loginVerify(req, res) {
   state.usedCredential(cred, v.authenticationInfo.newCounter);
   if (member) return json(res, 200, { ok: true, next: await memberSignIn(req, res, member, flow.rd) });
   const u = state.user(cred.userId);
-  const amr = flow.pending ? ['github', 'hwk'] : ['hwk'];
+  const amr = flow.pending ? [flow.pending.via === 'discord' ? 'discord' : 'github', 'hwk'] : ['hwk'];
   json(res, 200, { ok: true, next: await signIn(req, res, { id: cred.userId, login: u.login }, amr, flow.rd) });
 }
 
@@ -1109,12 +1181,14 @@ async function portal(req, res, url) {
     const flow = await flowOf(req);
     const step = url.searchParams.get('step') === 'key' && flow?.pending ? 'key' : 'start';
     const pending = flow?.pending;
-    return send(res, 200, loginPage({ step, github: !!github(), login: pending?.login, id: pending?.id,
+    return send(res, 200, loginPage({ step, github: !!github(), discord: discordReady(), login: pending?.login, id: pending?.id, via: pending?.via,
       site: siteName(step === 'key' ? flow?.rd : rd),
       error: weak && step === 'start' ? `${backSite.name} needs a sign-in with your security key on this browser.` : undefined }));
   }
   if (p === '/auth/github' && req.method === 'GET') return githubStart(req, res, url);
   if (p === '/auth/github/callback' && req.method === 'GET') return githubCallback(req, res, url);
+  if (p === '/auth/discord' && req.method === 'GET') return discordStart(req, res, url);
+  if (p === '/auth/discord/callback' && req.method === 'GET') return discordCallback(req, res, url);
   if (p === '/webauthn/login/options' && req.method === 'POST') return loginOptions(req, res);
   if (p === '/webauthn/login/verify' && req.method === 'POST') return loginVerify(req, res);
   if (p === '/enroll' && req.method === 'GET') return enroll(req, res, url);
@@ -1540,4 +1614,4 @@ for (const sig of ['SIGTERM', 'SIGINT']) {
     Promise.allSettled([state.close(), shared.close()]).then(bye);
   });
 }
-server.listen(CFG.port, BIND, () => log(`sphere-auth on ${BIND}:${CFG.port} (data: ${DATA_DIR}, store: ${state.backend.name}, shared: ${shared.remote ? 'redis' : 'memory'}, GitHub ${github() ? 'ready' : 'NOT set up'})`));
+server.listen(CFG.port, BIND, () => log(`sphere-auth on ${BIND}:${CFG.port} (data: ${DATA_DIR}, store: ${state.backend.name}, shared: ${shared.remote ? 'redis' : 'memory'}, GitHub ${github() ? 'ready' : 'NOT set up'}, Discord ${discordReady() ? 'ready' : 'off'})`));
