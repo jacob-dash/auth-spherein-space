@@ -447,8 +447,10 @@
       <span class="row-text"><b>${esc(k.name)} <span class="chip mono">…${esc(k.hint)}</span></b>
         <span>${k.scopes.map(esc).join(', ')} · ${k.expiresAt ? 'until ' + esc(until(k.expiresAt)) : 'no end date'} · ${k.lastUsedAt ? `used ${esc(ago(k.lastUsedAt))}, ${k.uses} call${k.uses === 1 ? '' : 's'}` : 'never used'}</span>
         ${topUsage(k.usage)}</span>
-      <button class="btn sm ghost" data-edit="${esc(k.id)}">Edit</button>
-      <button class="btn sm ghost danger" data-revoke="${esc(k.id)}">Revoke</button></li>`).join('');
+      <span class="row-actions">
+        <button class="btn ghost icon" data-edit="${esc(k.id)}" title="Edit" aria-label="Edit ${esc(k.name)}">${I.pencil}</button>
+        <button class="btn ghost icon danger" data-revoke="${esc(k.id)}" title="Revoke" aria-label="Revoke ${esc(k.name)}">${I.trash}</button>
+      </span></li>`).join('');
     ul.querySelectorAll('[data-edit]').forEach((b) => { b.onclick = () => apikeyDialog(me.apikeys.find((x) => x.id === b.dataset.edit)); });
     ul.querySelectorAll('[data-revoke]').forEach((b) => {
       const k = me.apikeys.find((x) => x.id === b.dataset.revoke);
