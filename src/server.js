@@ -62,6 +62,7 @@ import { DATA_DIR, State, discord, github, signingKeys } from './store.js';
 import { openShared } from './shared.js';
 import { invitePage, linkPage, loginPage, memberPage, passLandingPage, passPage, portalPage } from './pages.js';
 import { SCOPES, createApi } from './api.js';
+import { createAnubis } from './anubis.js';
 import * as telemetry from './telemetry.js';
 import { TRACE, TRACE_HEADERS } from './telemetry.js';
 
@@ -1496,6 +1497,26 @@ const api = API ? createApi({ host: API, authOrigin: ORIGIN, sites: CFG.sites, s
   // App connectors (src/apps.js) call a site as the key's owner, marked amr ["api"]: never "hwk" or "guest".
   assertFor: (site, k) => assertion(site, { userId: k.owner, login: state.user(k.owner).login, amr: ['api'] }) }) : null;
 
+// Anubis for visitors who are not signed in, on the hosts its config section lists (src/anubis.js).
+const anubis = createAnubis(CFG.anubis, log);
+if (anubis) for (const h of anubis.hosts) if (h !== AUTH && !SITES.has(h)) throw new Error(`anubis.hosts: ${h} is not a site or the portal`);
+// Paths that must answer without a browser: health checks, the portal's own files (a site's
+// wall page uses its stylesheet), a site's open paths (icons, manifest, secret openFile paths)
+// and guest links.
+function anubisOpen(host, req, p) {
+  if (p === '/healthz') return true;
+  if (host === AUTH) return !!STATIC[p];
+  const sitecfg = SITES.get(host);
+  return !sitecfg || isOpen(sitecfg, req) || p.startsWith(PASS_PATH);
+}
+function anubisGate(req, res, url, host, t) {
+  const local = !forwardedIp(req) && LOOPBACK.test(req.socket.remoteAddress || '');
+  return anubis.gate(req, res, { host, path: url.pathname, ip: clientIp(req), t,
+    skip: local || !!sessionOf(req) || !!memberOf(req),
+    open: anubisOpen(host, req, url.pathname),
+    fix: (h) => siteResponse(h, false, t.traceId) });
+}
+
 const server = http.createServer(async (req, res) => {
   const host = String(req.headers.host || '').toLowerCase().replace(/:\d+$/, '');
   const t = telemetry.begin(req, res);
@@ -1513,6 +1534,7 @@ const server = http.createServer(async (req, res) => {
   }
   res.once('close', release);
   try {
+    if (anubis?.hosts.has(host) && await anubisGate(req, res, url, host, t)) return;
     if (host === AUTH) { t.outcome = 'portal'; return await portal(req, res, url); }
     if (api && host === API) { t.outcome = 'api'; return await api.handle(req, res, url, t); }
     if (SITES.has(host)) return await site(req, res, url, host);
