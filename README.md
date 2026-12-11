@@ -1,237 +1,425 @@
 <img src="assets/logo-192.png" width="64" height="64" alt="">
 
-# auth.spherein.space
+# sphere-auth
 
-One sign-in for every `*.spherein.space` site: **GitHub + YubiKey** (WebAuthn), or the
-YubiKey alone with its PIN. Each site's own "Sign in with GitHub" keeps working too.
+A self-hosted single sign-on gateway: one sign-in (GitHub plus a security key, or the key alone) in front of every site on a domain.
 
-```
-browser ──► Cloudflare ──► cloudflared ──► sphere-auth (127.0.0.1:8700) ──► the site's own port
-                                              │  auth.spherein.space = portal
-                                              └─ signed in? add X-Sphere-Auth (signed, 60 s, per host)
-```
+![Node.js 22.5+](https://img.shields.io/badge/node-%3E%3D22.5-339933?logo=nodedotjs&logoColor=white)
+![WebAuthn](https://img.shields.io/badge/auth-WebAuthn%20%2B%20GitHub-555)
+![Self-hosted](https://img.shields.io/badge/self--hosted-Cloudflare%20Tunnel-F38020?logo=cloudflare&logoColor=white)
 
-It is written for one person's set of self-hosted apps on one Windows PC behind a
-Cloudflare Tunnel, but nothing in it is specific to that domain: copy
-`sphere.config.example.json` to `sphere.config.json` and fill in your own.
+sphere-auth sits between a Cloudflare Tunnel and a set of self-hosted web apps. Every hostname on the
+tunnel points at the gateway; the gateway proxies each one to the app's own local port, and tells the app
+who the visitor is with a short-lived, per-host, Ed25519-signed header (`X-Sphere-Auth`). The apps never run
+their own login. The portal at `auth.<domain>` is where you sign in, manage security keys and devices, and
+hand out guest links, member accounts and API keys.
+
+It was written for one person's set of apps on `spherein.space`, but nothing in it is tied to that domain:
+copy [`sphere.config.example.json`](sphere.config.example.json) to `sphere.config.json` and fill in your own.
+
+## Contents
+
+- [Features](#features)
+- [How it works](#how-it-works)
+- [Requirements](#requirements)
+- [Quick start](#quick-start)
+- [Configuration](#configuration)
+- [Signing in](#signing-in)
+- [Guest links and People](#guest-links-and-people)
+- [Verifying the header in a site](#verifying-the-header-in-a-site)
+- [API host](#api-host)
+- [Security model](#security-model)
+- [Request log and tracing](#request-log-and-tracing)
+- [Storage and running several instances](#storage-and-running-several-instances)
+- [Deployment](#deployment)
+- [Scripts](#scripts)
+- [Development](#development)
+- [Project layout](#project-layout)
+
+## Features
+
+**Sign-in**
+- Security key alone (discoverable WebAuthn credential, PIN required), or GitHub OAuth followed by the key.
+  GitHub on its own only works until the first key is registered.
+- Optional Discord OAuth as an alternative first step for an owner; the security key still finishes it.
+- Device codes for TVs and phones that can't use a key, approved from a browser that signed in with one.
+- One-time enrolment link from the command line, for the first key or for getting back in after losing every key.
+
+**Access control per site**
+- Three modes: `enforce` (private), `sso` (public, signed-in visitors are identified), `public` (no header, no wall).
+- `requireAmr` to accept only sessions made with a given method (for example only security-key sessions on an admin panel).
+- Open paths (icons, manifests) and secret open paths read from a file the app can rewrite.
+
+**Sharing**
+- Guest links: a time-limited link into one or several sites, no account needed, revocable from the portal.
+- People: named members with their own passkey, a chosen set of sites and an optional end date.
+
+**API host** (optional)
+- `api.<domain>` answered by the gateway itself: service health, traffic, web tools and per-deployment app views,
+  with scoped API keys, rate limits, an OpenAPI 3.1 document and a stateless MCP server.
+
+**Operations**
+- One JSON line per request with OpenTelemetry field names, W3C trace ids returned as `X-Request-Id`.
+- Per-address traffic limits on every host.
+- SQLite store for one instance; PostgreSQL plus Redis for several instances behind a balancer.
+- Shared verifier libraries for Node, Python and Rust in [`clients/`](clients), synced into each app.
+- Scripts to add a site end to end and to publish a hostname on the tunnel with automatic rollback.
 
 ## How it works
 
-- The tunnel sends every site hostname to the gateway; the gateway proxies each to the
-  site's local port (`sphere.config.json`), HTTP and websockets, keeping the `Host` header.
-- **Portal session** (`__Secure-sphere`, cookie on `.spherein.space`, 14 days). The gateway
-  strips it before anything reaches a site, and strips any `X-Sphere-Auth` a visitor sends.
-- **Signed in at the portal** → every proxied request carries `X-Sphere-Auth`
-  (`src/assertion.js`), which the site verifies and treats as signed in. The verifiers
-  (`clients/sphere_auth.py`, `clients/sphere-auth.mjs`, `clients/rust/sphere_auth.rs`; v2 only,
-  host pinned, 120 s lifetime cap, `amr` required) are the single source: each site keeps a
-  vendored copy, listed in `clients/consumers.json`. Edit only the file in `clients/`, then
-  `npm run clients:sync`; `npm run clients:check` (also part of `npm test`) fails when a copy
-  drifts. `npm run clients:test` tests the JS, Python and Rust versions.
-  - The assertion is `v2`: Ed25519. The gateway makes a fresh key pair on every start (or
-    loads one from `SPHERE_AUTH_SIGNING_KEY_FILE` when several instances share it), keeps the
-    private half in memory only, and writes the public half to
-    `%LOCALAPPDATA%\sphere-auth\signing.pub`, which the verifiers read on every check. A site
-    that leaks its files can't forge anything.
-  - There was a `v1` (HMAC with a `shared.key` every site held, so one leaking site could mint
-    for all of them). It is gone: the gateway cannot mint one, the verifiers refuse one, and a
-    site entry that says `"assertion": "v1"` stops the gateway at start. Delete any
-    `shared.key` still lying in the data folder.
-  - Each assertion names the host it was made for, and a site must say which name is its own:
-    `identity(token, null, { expectHost: 'west.spherein.space' })` /
-    `identity(token, None, expect_host="west.spherein.space")` (a list is allowed). Without
-    it the verifiers sign nobody in. The request's `Host` header is never used for this: the
-    sender picks it, so an assertion for another site could be replayed under a matching one.
-- **Not signed in** → the portal's sign-in page, on every site. `enforce` sites send any
-  page visit there (API calls get a 401). The `login` paths a site lists (its own `/login`,
-  `/auth/github`, ...) are sent there too, so even an `sso` site signs in at the portal.
-  With a portal session those paths pass through, so a site that doesn't trust the header
-  yet can still finish its own sign-in.
+```mermaid
+flowchart LR
+    B[Browser] --> CF[Cloudflare]
+    CF --> T[cloudflared tunnel]
+    T --> G["sphere-auth gateway<br/>(port 8700)"]
+    G -->|"auth.&lt;domain&gt;"| P[Portal: sign-in, keys,<br/>guest links, People, API keys]
+    G -->|"api.&lt;domain&gt;"| A[API, answered in-process]
+    G -->|"site host + X-Sphere-Auth"| S1[App on its own port]
+    G --> S2[App on its own port]
+    G -.-> DB[("Records:<br/>SQLite or PostgreSQL")]
+    G -.-> R[("Short-lived state:<br/>memory or Redis")]
+```
 
-Per-site settings:
+1. The tunnel sends every site hostname to the gateway. The gateway proxies HTTP and websockets to the
+   site's `upstream`, keeping the `Host` header.
+2. The portal session is the `__Secure-sphere` cookie on the parent domain (lifetime
+   `sessionDays`; 14 in the example config). The gateway strips it, and any visitor-sent `X-Sphere-Auth`, before anything reaches a site.
+3. When the visitor has a session, every proxied request carries a fresh `X-Sphere-Auth` assertion
+   ([`src/assertion.js`](src/assertion.js)):
 
-| Key | |
+   ```
+   v2.<base64url(JSON payload)>.<base64url(Ed25519 signature over "v2." + payload)>
+   payload: { sub, login, host, amr, iat, exp }      lifetime 60 s
+   ```
+
+   `sub` is the owner's GitHub id, `host` the site it was minted for, and `amr` the sign-in methods
+   (`github`, `discord`, `hwk`, `device`, `guest`, `member`, `api`, ...).
+4. Without a session, `enforce` sites send page visits to the portal's sign-in page and answer API calls and
+   websockets with 401. A site's own `login` paths are sent to the portal too, so every site signs in the same way.
+
+```mermaid
+sequenceDiagram
+    participant V as Visitor
+    participant G as Gateway
+    participant P as Portal (auth.<domain>)
+    participant S as Site
+    V->>G: GET https://app.<domain>/
+    G-->>V: 303 to /login?rd=... (enforce site, no session)
+    V->>P: Security key (or GitHub, then key)
+    P-->>V: Set __Secure-sphere, 303 back to the site
+    V->>G: GET https://app.<domain>/ (with cookie)
+    G->>S: GET / + X-Sphere-Auth (v2, host-pinned, 60 s)
+    S-->>G: 200
+    G-->>V: 200 (+ security headers, X-Request-Id)
+```
+
+## Requirements
+
+- Node.js 22.5 or newer. The record store uses `node:sqlite`, which needs no flag from 22.13 and
+  `--experimental-sqlite` on 22.5 to 22.12; `npm start` and `npm test` pass the flag either way.
+- A domain on Cloudflare with a Cloudflare Tunnel (`cloudflared`) whose hostnames point at the gateway.
+- A GitHub OAuth app (callback `https://<authHost>/auth/github/callback`).
+- A security key or passkey that supports discoverable credentials.
+- Optional, for several instances: PostgreSQL (`pg` package) and Redis or a Redis-compatible server such as
+  Valkey (`ioredis` package). Both packages are optional dependencies that `npm install` brings in.
+
+## Quick start
+
+```sh
+git clone https://github.com/jacob-dash/auth-spherein-space.git
+cd auth-spherein-space
+npm install
+cp sphere.config.example.json sphere.config.json   # then edit: domain, hosts, upstreams, your GitHub id
+```
+
+Create a GitHub OAuth app with the callback `https://<authHost>/auth/github/callback` and save its
+credentials as `github.json` in the data folder (see [Storage](#storage-and-running-several-instances)):
+
+```json
+{ "client_id": "...", "client_secret": "..." }
+```
+
+Then start it and point the tunnel at it:
+
+```sh
+npm start                    # listens on 127.0.0.1:<port> from the config
+npm run tunnel:status        # what each hostname points at now
+npm run tunnel:cutover       # route the configured hosts through the gateway (backs up the ingress first)
+```
+
+Open `https://<authHost>/`, sign in with GitHub, and register at least two security keys (a spare key or a
+phone passkey) so losing one doesn't lock you out. From then on GitHub alone is never enough.
+
+> [!IMPORTANT]
+> Whatever can reach the gateway's port is believed about the visitor's address (`CF-Connecting-IP`). Keep it
+> on `127.0.0.1` or a private network only the tunnel can reach, and set `SPHERE_AUTH_TRUSTED_PROXIES` when
+> it listens anywhere else.
+
+## Configuration
+
+### Environment variables
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SPHERE_AUTH_CONFIG` | `sphere.config.json` in the repo | Path to the config file. |
+| `SPHERE_AUTH_DATA` | `sphere-auth` under `%LOCALAPPDATA%` (Windows) or `$HOME/.local/share` | Data folder: OAuth app files, `signing.pub`, `state.db`, request logs. |
+| `SPHERE_AUTH_BIND` | `127.0.0.1` | Listen address. The port comes from the config. |
+| `SPHERE_AUTH_TRUSTED_PROXIES` | unset (any peer is believed) | Addresses or CIDRs, comma separated. `CF-Connecting-IP` then counts only from these peers; from anyone else the peer's own address is used. Name every address the tunnel connector can arrive from, or all visitors share one rate-limit bucket. |
+| `SPHERE_AUTH_DATABASE_URL` | unset (SQLite) | PostgreSQL connection string for the records. Also accepted as `SPHERE_AUTH_DATABASE_URL_FILE`. |
+| `SPHERE_AUTH_REDIS_URL` | unset (memory) | Redis URL for sign-in flows, device codes and rate-limit counters. Also `_FILE`. |
+| `SPHERE_AUTH_REDIS_PREFIX` | `sphere:` | Key prefix, to share one Redis between setups. |
+| `SPHERE_AUTH_SIGNING_KEY_FILE` | unset (fresh key per start) | Ed25519 private key (PEM, PKCS#8) that every instance loads. |
+| `SPHERE_AUTH_BODY_IDLE_MS` | `120000` | How long a proxied request body may go without a byte before the request gets a 408. |
+| `SPHERE_AUTH_LOG_FLUSH_MS` | `1000` | How often the request log is flushed to disk. |
+| `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_ZONE_ID`, `CLOUDFLARE_TUNNEL_ID` | unset | Credentials for the tunnel scripts. |
+| `CLOUDFLARE_CONFIG` | unset | Alternatively, a JSON file with `cloudflare_key_file` (a file holding the token), `cloudflare_account_id`, `cloudflare_zone_id`, `cloudflare_tunnel_id`. |
+
+### Top-level config keys
+
+| Key | Meaning |
 | --- | --- |
-| `mode` | `enforce` (no portal session, no site, except the `open` paths; the home-screen manifest, `/favicon.ico` and `/robots.txt` are always open), `sso` (open to anyone; signed-in visitors get the header), `public` (no header, no wall) |
-| `open` | exact paths that skip the wall (icons, a manifest) |
-| `openFile` | a JSON file `{"open": [...]}` outside the repo for secret open paths (a tunnel client's websocket path); `%VARS%` expand, re-read when it changes |
-| `login` | the site's own sign-in paths, sent to the portal while signed out |
-| `guests` | `true` to allow guest links (off by default: never on an admin panel) |
-| `assertion` | `v2` (the default and the only kind; anything else stops the gateway at start) |
-| `requireAmr` | e.g. `["hwk"]`: only a session made with one of these sign-in methods counts as signed in here. Any other session (a device-code one, an enrolment link) is treated as signed out on this site: the sign-in page for pages, 401 for API calls and websockets. Never guests or People. Open paths are unaffected |
-| `hidden` | left off the portal's app list |
+| `domain` | Parent domain. The session cookie and the WebAuthn relying party use it. |
+| `authHost` | The portal's hostname, for example `auth.example.com`. |
+| `apiHost` | Optional. A hostname the gateway answers itself as the [API host](#api-host). Must not also be a site or the portal. |
+| `port` | Listen port (8700 in the example). |
+| `sessionDays` | Lifetime of a portal session. |
+| `deviceSessionDays` | Lifetime of a session made with a device code (default 7, never longer than `sessionDays`). |
+| `allowedGithubIds` | Numeric GitHub ids (not logins) of the owners. Only these can sign in as owner. |
+| `discordOwners` | Optional. Map of Discord user id to an owner's GitHub id, for Discord as a first step. |
+| `requestLog` | Optional. `{ "days": 7, "enabled": true }`; `days` is 1 to 90. |
+| `games`, `apiSources` | Optional. Data sources for the API host's game and app views (see [`src/games.js`](src/games.js), [`src/apps.js`](src/apps.js)). |
+| `sites` | The list of sites (below). |
+
+### Site keys
+
+| Key | Meaning |
+| --- | --- |
+| `host` | The site's hostname. |
+| `upstream` | Where to proxy it, for example `http://127.0.0.1:8720`. |
+| `name`, `description`, `icon` | Shown on the portal's app list. `icon` is a path on the site, fetched through the gateway. |
+| `mode` | `enforce`: nothing reaches the site without a session except open paths. `sso`: open to anyone, signed-in visitors get the header. `public`: no header, no wall. |
+| `open` | Exact paths that skip the wall on an `enforce` site. `/favicon.ico`, `/robots.txt`, `/manifest.json` and `/manifest.webmanifest` are always open. |
+| `openFile` | A JSON file `{"open": [...]}` outside the repo with secret open paths (for example a tunnel client's websocket path). `%VARS%` expand; the file is re-read when it changes. Paths from it are never cached at the edge and are hidden in the request log. |
+| `login` | The site's own sign-in paths. While signed out they are sent to the portal; with a session they pass through. |
+| `guests` | `true` to allow guest links and People on this site. Off by default; never on an admin panel. Ignored on `public` sites. |
+| `requireAmr` | For example `["hwk"]`: only a session made with one of these methods counts as signed in here. Any other session (device code, enrolment link) is treated as signed out. Such a site never takes guests or People. Open paths are unaffected. |
+| `assertion` | `v2`, the default and the only kind. Anything else stops the gateway at start. |
+| `hidden` | Left off the portal's app list and the API's service list. |
+
+Other keys in a site entry are ignored by the gateway, so the same entry can carry fields for your own
+monitoring tools (the `add-site` script writes `health`, `id`, `task`, `public` and `status*` fields there).
 
 ## Signing in
 
-1. **Security key**: discoverable credential, PIN required. One touch.
-2. **GitHub, then the security key**. GitHub on its own only works until the first key is
-   registered; after that it is never enough on its own.
-3. **Another device**, for a TV or phone that can't use the key: "Sign in with another
-   device" shows a code (valid 10 min). On a browser signed in with a key, open
-   `auth.spherein.space/link` (or "Sign in a device" in the portal), enter it and approve.
-   Only the browser that asked for the code can pick up the session. A session made this
-   way lasts `deviceSessionDays` (default 7) and can't approve other devices, add, rename
-   or remove keys, or sign other browsers out. Type the code yourself: `/link` never takes
-   it from the address, so nobody can send you a ready-to-approve link.
+1. **Security key.** Discoverable credential, PIN required. One touch.
+2. **GitHub, then the security key.** GitHub alone only works until the first key is registered.
+3. **Discord, then the security key** (optional). Only for Discord ids listed in `discordOwners`, and refused
+   until that owner has a key. The session's `amr` is `["discord", "hwk"]`. Save the Discord application's
+   credentials as `discord.json` in the data folder (redirect `https://<authHost>/auth/discord/callback`, scope `identify`).
+4. **Another device.** A TV or phone that can't use the key chooses "Sign in with another device" and gets a
+   code (valid 10 minutes). On a browser signed in with a key, open `https://<authHost>/link`, type the code and
+   approve. Only the browser that asked for the code can pick up the session. Such a session lasts
+   `deviceSessionDays` and can't approve other devices, manage keys or sign other browsers out. `/link` never
+   reads the code from the address, so nobody can send you a ready-to-approve link.
 
-Adding or removing keys needs a session that used a key. The last key can't be removed
-(that would quietly let GitHub alone sign in again): add the replacement first. Register at
-least two keys (a spare YubiKey, or a phone passkey) so losing one doesn't lock you out.
+Adding or removing keys needs a session that used a key. The last key can't be removed (that would quietly let
+GitHub alone sign in again): add the replacement first.
 
-**Enrolment without GitHub:** `npm run enroll` prints a one-time link (15 min) that signs
-you in for an hour, just long enough to register a key. It is also the way back in if every
-key is lost. Run it with the gateway's own environment, so the link lands where the running
-gateway looks: with `SPHERE_AUTH_DATABASE_URL` set it is stored in PostgreSQL and every
-instance honours it once (in a container: `kubectl -n sphere exec gateway-0 -c gateway --
-node scripts/enroll.mjs`); otherwise it is `enroll.json` in the data folder of the one
-process. `npm run enroll -- --check` only says where a link would go and makes nothing.
+**Enrolment without GitHub.** `npm run enroll` prints a one-time link (15 minutes) that signs you in for an
+hour, long enough to register a key. Run it with the gateway's own environment so the link lands where the
+running gateway looks: with `SPHERE_AUTH_DATABASE_URL` set it is stored in PostgreSQL and any instance honours it
+once (in a container: `kubectl exec <gateway-pod> -- node scripts/enroll.mjs`); otherwise it is `enroll.json`
+in the data folder. `npm run enroll -- --check` only says where a link would go.
 
-## Guest links
+## Guest links and People
 
-To let someone use one app (one with `"guests": true`) without an account: right-click it in the portal (or
-**Guest links → New link**), pick how long it works (1 hour to 30 days) and copy the link,
-`https://<site>/.sphere/pass/<token>`. Opening it leaves a host-only `__Host-sphere-pass`
-cookie on that site, so it lets them into that site and nothing else: no portal, no other
-app. **Turn off** in the portal stops it on their next request. The link works on any number
-of devices until then, and is shown only once (only its hash is stored).
+### Guest links
 
-Sites only trust your GitHub id, so the assertion carries your id as `sub`, with
-`login: "guest"` and `amr: ["guest"]`. The verifiers in `clients/` turn guests away unless the
-site asks for them (`identity(token, host, { guests: true })` / `guests=True`), and a site
-that does must keep them out of settings and anything else only you should do. Making or
-turning off links needs a key-made session, like approving devices.
+To let someone use one app with `"guests": true` without an account: right-click it in the portal (or
+**Guest links > New link**), choose how long it works (1 hour, 1 day, 7 days or 30 days) and copy the link,
+`https://<site>/.sphere/pass/<token>`. Opening it leaves a host-only `__Host-sphere-pass` cookie on that site,
+so it opens that site and nothing else: no portal, no other app. The link works on any number of devices until
+it expires or you press **Turn off** in the portal, which stops it on the next request. It is shown once; only its
+hash is stored.
 
-A link can cover several apps: tick more than one. It then opens on the portal,
-`https://auth.<domain>/pass/<token>`, a page with one button per app; each button is that
-app's own `/.sphere/pass/<token>`, so each app still gets its own host-only cookie.
+A link can cover several apps. It then opens on the portal, `https://<authHost>/pass/<token>`, a page with one
+button per app, each going to that app's own `/.sphere/pass/<token>`.
 
-## People
+Sites see a guest with the owner's id as `sub`, `login: "guest"` and `amr: ["guest"]`. The verifiers turn guests
+away unless the site asks for them, and a site that does must keep guests out of anything only the owner should do.
 
-**People → Add person** gives someone a lasting sign-in of their own for the apps you pick
-(again only `"guests": true` ones), until you remove them or until an end date (1 week to
-1 year). You get a one-time invite link, `https://auth.<domain>/invite/<token>`, valid 7 days;
-opening it makes a passkey on their device (phone, laptop, password manager or security key).
-From then on they sign in on the normal sign-in page ("Sign in with passkey or key"). A new
-invite link (to add a passkey on another device) replaces any unused one.
+### People
 
-To the sites a person is a guest: the same assertion a guest link gives (`sub` = your id,
-`login: "guest"`), with `amr: ["guest", "member"]`, so every site that already limits guests
-limits them the same way and nothing on a site needs to change. Their session and passkeys use
-the user id `m:<id>`, which no owner check accepts: the portal shows them only a page with
-their apps and a sign-out button. An app outside their set shows "Your access doesn't include
-…" instead of sending them to sign in again. Removing someone (or their end date passing)
-stops their passkeys and sessions on the next request. Managing people needs a key-made session.
+**People > Add person** gives someone a lasting sign-in of their own for the apps you pick (again only
+`"guests": true` ones), until you remove them or until an end date (1 week to 1 year, or none). You get a
+one-time invite link, `https://<authHost>/invite/<token>`, valid 7 days; opening it makes a passkey on their
+device. After that they sign in on the normal sign-in page.
 
-## API (`api.<domain>`)
+To the sites a person is a guest with `amr: ["guest", "member"]`, so every site that already limits guests
+limits them the same way. Their sessions use the user id `m:<id>`, which no owner check accepts: the portal
+shows them only their apps and a sign-out button. Removing someone (or their end date passing) stops their
+passkeys and sessions on the next request.
 
-With `"apiHost"` in the config, the gateway answers that host itself (no extra process,
-`src/api.js`): a read-only API for stats and web tools, with a reference page at `/` (an
-interactive client, styled like the status page) and the OpenAPI 3.1 document at
-`/openapi.json` (import it into any OpenAPI tool). Those two answer without a key and name no
-site. Everything under `/v1` needs an API key: **API keys → New key** in the portal (key-made
-session), pick scopes and an end date, copy it once (only its hash is stored, plus its last
-four characters to tell keys apart). Send it as `Authorization: Bearer sph_...` or
-`X-API-Key`; a key in the URL is refused.
+Making or ending guest links, People and API keys needs a session that used a security key.
 
-| Scope | Endpoints |
-|---|---|
-| `health` | `/v1/status`, `/v1/overview`, `/v1/services`, `/v1/services/{id}`: up/down, response time, uptime (checked every minute, 24 h kept in memory) |
-| `traffic` | `/v1/traffic?since=1h&step=5m&service=`: requests, status classes, failures, p50/p95/p99, per service and over time (5-minute buckets for 24 h, fed live from the request log and read back from it after a restart); `/v1/traffic/errors` and `/v1/traffic/slow?min_ms=` (the last 500 failed and 500 slow requests: time, service, status, duration, request id; no path, query or visitor) |
-| `web` | `/v1/web/read` (title, meta, headings, readable text, links), `/v1/web/check` (status, redirects, TLS certificate, security headers), `/v1/web/dns` |
-| `health` (also) | `/v1/status/apps`, `/v1/status/history?id=`: the status page's groups, apps and 24 h of 5-minute buckets |
-| `flights` | `/v1/flights` (watch, best round trip / one way / one way home with tickets, collector and source health), `/v1/flights/deals?mode=rt\|ow\|back&limit=` |
-| `stays` | `/v1/stays/hotels?place=&checkin=&checkout=&adults=` (Google Hotels, a few seconds), `/v1/stays/cars?place=&pickup=&dropoff=&pickup_hour=&dropoff_hour=` (Kayak in Flights' headless Edge, up to a minute). 12 searches an hour per key; Flights keeps each search 20 minutes |
-| `news` | `/v1/news/events?hours=&category=&country=&min_severity=&q=&sort=recent\|severity&limit=&offset=`, `/v1/news/events/{id}` (sources and updates; from the archive once it is no longer live), `/v1/news/archive?q=&from=&to=`, `/v1/news/brief`, `/v1/news/status` (sources, triage, today's model spend against the caps) |
-| `threads` | `/v1/threads` (tracked threads, no Discord ids), `/v1/threads/find?board=&q=` (counts as a web call) |
-| `media` | `/v1/music`, `/v1/music/tracks?q=&liked=&sort=&limit=&offset=`, `/v1/music/playlists[/{id}]`, `/v1/manga/reading`, `/v1/manga/updates`, `/v1/manga/search?q=`, `/v1/anime/watching`, `/v1/anime/schedule?days=&watching=`, `/v1/anime/stats`, `/v1/west/continue`, `/v1/west/library`, `/v1/west/calendar`, `/v1/west/search?q=` (the two searches count as web calls) |
-| `vpn` | `/v1/vpn`: health, default exit, each exit's last test, processes, traffic totals |
-| `metrics` | `/v1/metrics/now`, `/v1/metrics/history?since=24h&step_minutes=&ids=` (sphere-metrics, at most 7 days per call) |
-| `games` (also) | `/v1/{game}/online`: each proxy bot's state (online, queue position and wait, TPS, health, whether the owner is playing through it), from the noo and Orbi panels. Never its name, server, account, position or links |
+## Verifying the header in a site
 
-Any key: `/v1/me` (scopes, dates, calls per endpoint template) and `/v1/summary[?only=status,flights,...]`:
-the headline of every part the key's scopes allow, asked at once; a part that fails or takes over 8 s is `null` and
-listed under `unavailable` with its error code, the rest still answer.
+The verifiers in [`clients/`](clients) are the single source; each app keeps a vendored copy.
 
-The app connectors (`src/apps.js`) call fixed GET endpoints on each app's local port with Host = its public
-name and a v2 assertion for the key's owner with `amr ["api"]` (never `hwk` or `guest`), and keep only listed
-fields (no VPN links or addresses, no upstream error text, no playback positions, no paths, no account names).
-News and anime come from NewsMap's node port as "this PC" (it is the PC's only AniList client); sphere-metrics
-and the thread tracker from loopback. Their addresses default in code and can be changed with `"apiSources"`
-in the config (`{ "metrics": { "url" }, "newsmap": { "url", "host" }, "threads": { "url" } }`).
-Party chat has no API view: its messages are encrypted by the clients, so the relay holds nothing readable.
+| Language | File | Needs |
+| --- | --- | --- |
+| Node | [`clients/sphere-auth.mjs`](clients/sphere-auth.mjs) | nothing beyond Node |
+| Python | [`clients/sphere_auth.py`](clients/sphere_auth.py) | `cryptography` |
+| Rust | [`clients/rust/sphere_auth.rs`](clients/rust/sphere_auth.rs) | `ring` 0.17, `base64` 0.22, `serde_json` 1 |
 
-**Freshness:** nothing is served after a failed read. Calls within 5 s of each other share one upstream read
-(searches: 1 minute); an app that is down is a 503, never its last answer. Health checks are reused 30 s.
+```js
+import { identity, isGuest } from './sphere-auth.mjs';
+const who = identity(req.headers['x-sphere-auth'], null, { expectHost: 'app.example.com' });
+if (who && OWNER_IDS.includes(who.sub)) { /* signed in as an owner */ }
+```
 
-**Format:** compact JSON (`?pretty=1` indents), snake_case, ISO 8601 UTC times ending in `_at` (or `time`),
-units in the name (`_seconds`, `_ms`, `_mb`, `_bytes`, `_kbps`, `_percent`), `null` for unknown, integer
-years, `total` on lists that can be cut. Every 200 has a strong `ETag` (`cache-control: private, no-cache`);
-`If-None-Match` gets an empty 304 (still counted toward the limit, still read fresh).
+```python
+from sphere_auth import identity, is_guest
+who = identity(request.headers.get("X-Sphere-Auth"), None, expect_host="app.example.com")
+```
 
-**MCP:** `POST /mcp` with a key is a stateless Model Context Protocol server (Streamable HTTP, JSON answers,
-protocol 2025-06-18 / 2025-03-26 / 2024-11-05). Tools are generated from the OpenAPI document (one per GET, named
-by operationId, read-only), `tools/list` shows only the key's scopes, and `tools/call` runs the endpoint exactly
-like a GET (scope, limits, use count). Each MCP request counts once toward the limit. For Claude Code:
-`claude mcp add --transport http sphere https://api.spherein.space/mcp --header "Authorization: Bearer sph_..."`.
+Rules every verifier enforces:
 
-The portal shows each key's three most-called endpoints and can change its name and scopes without a new key.
+- `expectHost` / `expect_host` is required (a list is allowed). Without it nobody is signed in. The request's
+  `Host` header is never used for this: the sender picks it, so an assertion for another site could be replayed
+  under a matching one.
+- v2 only, signature checked against the public key, lifetime capped at 120 s, `amr` required.
+- Guests are refused unless the site passes `guests: true` / `guests=True`; then check `isGuest` / `is_guest`
+  before anything a guest shouldn't do.
+- The public key is read from `signing.pub` in the gateway's data folder, or from `SPHERE_AUTH_PUBLIC_KEY_FILE`.
+  It is read again whenever the file's modification time changes, since the gateway may write a new one on start.
 
-`/v1/me` works with any scope. Limits: 120 requests a minute per key, 30 of them for web tools, 12 hotel and
-car searches an hour (`RateLimit-*` headers show the tightest one that applies); 20 wrong keys from one address lock it out of key checks for 10 minutes.
-Answers never contain upstream addresses or ports, file paths, visitor IPs, user ids or request
-paths; services are named by the first label of their public host name. The web tools resolve
-every hop (redirects too) and refuse private, loopback, link-local and reserved addresses and
-LAN-only names, then connect to exactly the checked address; only ports 80, 443, 8080 and 8443,
-10 s and 2 MB per fetch. DNS goes to public resolvers, never the PC's own.
+Change only the files in `clients/`, then run `npm run clients:sync`. [`clients/consumers.json`](clients/consumers.json)
+lists the copies (paths relative to the folder holding this repo, or `SPHERE_SITES_ROOT`); `npm run clients:check`
+fails when a copy drifts. The same mechanism ships the shared helpers `sphere-kit.mjs`, `sphere_kit.py` and
+`rust/sphere_kit.rs` (atomic writes, JSON, log gzip, `/healthz` and error bodies) described in
+[`docs/conventions.md`](docs/conventions.md), and `rust/sphere_pg.rs` (a queued PostgreSQL client for Rust apps).
 
-## What the gateway enforces on the way through
+## API host
 
-- A GET, HEAD or OPTIONS (or websocket upgrade) that says it has a body (`Content-Length`
-  other than 0, or `Transfer-Encoding`) gets a 400 and never reaches the site: servers that
-  don't read GET bodies would take that body for a second, unchecked request. Those methods
-  are always forwarded without a body.
-- Requests must use a plain `/path` target; for `enforce` sites without a session, `open`
-  paths match only exactly (no dot segments, encoded `.`/`/`/`\`, or `//`).
-- Visitor-sent `Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `X-Sphere-*` and any header with
-  `_` in its name are dropped; the gateway sets `X-Forwarded-Host`/`-Proto`/`-For` itself.
-- A site's `Set-Cookie` for the portal's cookies is dropped, and every site answer gets
-  HSTS, `X-Content-Type-Options: nosniff` and `Referrer-Policy: strict-origin-when-cross-origin`
-  if it has none, and `X-Frame-Options: SAMEORIGIN` if it sends neither that nor a CSP
-  `frame-ancestors`. A site's own value always wins.
-- Answers behind the wall (and anything an `sso` site sends a signed-in visitor) get
-  `CDN-Cache-Control: no-store` and lose `public`, so Cloudflare can't hand them to the next
-  visitor. Open paths and `public` sites keep the site's own caching.
-- A POST/PUT/DELETE or websocket whose `Origin` is not the site itself (a sibling subdomain
-  included) goes through without your identity, so an `enforce` site answers 401. Every site
-  shares the portal cookie, so this keeps one site's script-injection bug from acting as you
-  on the others. Requests with no `Origin` (scripts, tunnel and TV clients) are unaffected.
-- If several cookies carry the session's name (another subdomain can plant one for a
-  narrower path), each token-shaped one (up to 32) is tried, so planted ones can't sign you out.
-- Sign-in starts are rate limited per address, IPv6 per /64 (30 per 10 min; device codes 10
-  per 10 min, 3 waiting at once), and a site that hasn't started answering in 95 s gets a 504.
+With `"apiHost"` in the config, the gateway answers that host itself ([`src/api.js`](src/api.js)): a read-only
+API, with an interactive reference page at `/` and the OpenAPI 3.1 document at `/openapi.json`. Those, their
+assets and `/healthz` answer without a key and name no site. Everything under `/v1` needs an API key.
+
+Create keys in the portal (**API keys > New key**, from a key-made session): pick scopes and an end date, copy
+the key once (only its hash and last four characters are stored). Send it as `Authorization: Bearer sph_...`
+or `X-API-Key: sph_...`; a key in the URL is refused. The portal shows each key's most-called endpoints and can
+change a key's name and scopes in place.
+
+### Endpoints
+
+| Method | Path | Auth | What it does |
+| --- | --- | --- | --- |
+| GET | `/`, `/reference` | none | Interactive reference page |
+| GET | `/openapi.json` | none | OpenAPI 3.1 document |
+| GET | `/healthz` | none | Liveness: `{"ok":true}` |
+| GET | `/v1/me` | any key | The key's scopes, dates and calls per endpoint |
+| GET | `/v1/summary[?only=...]` | any key | Headline of every part the key's scopes allow; a part that fails or takes over 8 s is `null` and listed under `unavailable` |
+| GET | `/v1/status`, `/v1/overview`, `/v1/services`, `/v1/services/{id}` | `health` | Up/down, response time, uptime (checked every minute, 24 h kept in memory) |
+| GET | `/v1/traffic?since=&step=&service=` | `traffic` | Requests, status classes, failures, p50/p95/p99, per service and over time (5-minute buckets for 24 h) |
+| GET | `/v1/traffic/errors`, `/v1/traffic/slow?min_ms=` | `traffic` | Last 500 failed and 500 slow requests: time, service, status, duration, request id |
+| GET | `/v1/web/read` | `web` | Title, meta, headings, readable text and links of a public page |
+| GET | `/v1/web/check` | `web` | Status, redirects, TLS certificate, security headers |
+| GET | `/v1/web/dns` | `web` | DNS lookup (A, AAAA, CNAME, MX, TXT, NS, CAA, SOA, SRV) |
+| GET | `/v1/{game}`, `/v1/{game}/players/{player}[/seen\|stats\|names\|chats\|deaths]`, `/v1/{game}/uuid/{name}`, `/v1/{game}/search`, `/v1/{game}/leaderboard` | `games` | Player data for `minecraft` and `hytale` from game proxies' PostgreSQL views |
+| POST | `/mcp` | any key | Stateless Model Context Protocol server |
+
+<details>
+<summary>Deployment-specific app connectors</summary>
+
+[`src/apps.js`](src/apps.js) adds read-only views of the owner's own apps under further scopes: `flights`,
+`stays`, `news`, `threads`, `media`, `vpn`, `metrics`, plus `/v1/status/apps|history` under `health` and
+`/v1/{game}/online` under `games`. They call fixed GET endpoints on each app's upstream with `Host` set to its
+public name and a v2 assertion for the key's owner with `amr: ["api"]` (never `hwk` or `guest`), and keep only
+listed fields. Sources that are not sites can be pointed elsewhere with `"apiSources"` in the config. They are
+only useful with matching apps; `/openapi.json` on a running gateway lists every path with its parameters.
+
+Nothing is served after a failed read: calls within 5 s share one upstream read (searches: 1 minute), an app that
+is down is a 503, never its last answer.
+
+</details>
+
+### Format and limits
+
+- Compact JSON (`?pretty=1` indents), snake_case, ISO 8601 UTC times ending in `_at`, units in names
+  (`_seconds`, `_ms`, `_bytes`, ...), `null` for unknown, `total` on lists that can be cut.
+- Every 200 has a strong `ETag` (`cache-control: private, no-cache`); `If-None-Match` gets an empty 304.
+- 120 requests a minute per key, 30 of them for web tools, plus narrower buckets on slow routes
+  (`RateLimit-*` headers show the tightest that applies). 20 wrong keys from one address lock it out of key
+  checks for 10 minutes.
+- Answers never contain upstream addresses or ports, file paths, visitor IPs, user ids or request paths.
+  Services are named by the first label of their public hostname.
+- The web tools resolve every hop (redirects too), refuse private, loopback, link-local and reserved addresses,
+  then connect to exactly the checked address. Only ports 80, 443, 8080 and 8443; 10 s and 2 MB per fetch. DNS
+  goes to public resolvers.
+
+### MCP
+
+`POST /mcp` with a key is a stateless MCP server (Streamable HTTP, JSON answers, protocol versions 2025-06-18,
+2025-03-26 and 2024-11-05). Tools are generated from the OpenAPI document (one read-only tool per GET, named by
+`operationId`), `tools/list` shows only the key's scopes, and `tools/call` runs the endpoint exactly like a GET.
+Each MCP request counts once toward the limit. For Claude Code:
+
+```sh
+claude mcp add --transport http sphere https://api.example.com/mcp --header "Authorization: Bearer sph_..."
+```
+
+## Security model
+
+The gateway is the trust boundary. What it enforces on the way through:
+
+- **Identity.** The portal cookie never reaches a site, and a visitor-sent `X-Sphere-Auth` is dropped. Sites only
+  hold the public key, so a site that leaks everything it has still can't mint an assertion. Each assertion names
+  its host and lives 60 s.
+- **Signing key.** Made fresh on every start and kept in memory; its public half is written to `signing.pub`.
+  With several instances, one key is loaded from `SPHERE_AUTH_SIGNING_KEY_FILE`. The old v1 (one HMAC key shared by
+  every site) is gone: nothing can mint or check one, and `"assertion": "v1"` stops the gateway at start.
+- **Cross-site requests.** A POST, PUT, DELETE or websocket whose `Origin` is not the site itself (a sibling
+  subdomain included) goes through without the visitor's identity, so an `enforce` site answers 401. Requests with
+  no `Origin` (scripts, tunnel and TV clients) are unaffected. Portal POSTs from any other origin get 403.
+- **Request smuggling.** A GET, HEAD or OPTIONS (or websocket upgrade) that says it has a body gets a 400 and never
+  reaches the site. Only origin-form targets (`/path`) are accepted; open paths match exactly (no dot segments,
+  encoded separators or `//`).
+- **Header spoofing.** Visitor-sent `Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `X-Sphere-*` and any header with `_`
+  in its name are dropped. The gateway sets `X-Forwarded-Host`, `-Proto` and `-For` itself.
+- **Response headers.** A site's `Set-Cookie` for the portal's cookies is dropped. Every answer gets HSTS,
+  `X-Content-Type-Options: nosniff` and `Referrer-Policy: strict-origin-when-cross-origin` if it has none, and
+  `X-Frame-Options: SAMEORIGIN` if it sends neither that nor a CSP `frame-ancestors`. A site's own value wins.
+- **Edge caching.** Answers behind the wall, and anything an `sso` site sends a signed-in visitor, get
+  `CDN-Cache-Control: no-store` and lose `public`, so Cloudflare can't hand them to the next visitor.
+- **Planted cookies.** If several cookies carry the session's name (another subdomain can set one for a narrower
+  path), each token-shaped one (up to 32) is tried, so a planted cookie can't sign you out.
+- **Rate limits.** Sign-in starts are limited per address, IPv6 per /64 (30 per 10 minutes; device codes 10 per
+  10 minutes and 3 waiting at once). Traffic is limited per address on every host: signed out 600 requests a
+  minute and 64 open at once, guests and People 1500 and 128; owner sessions and local requests without
+  `CF-Connecting-IP` are not counted. Over the limit: 429 with `Retry-After`.
+- **Timeouts.** A site that hasn't started answering in 95 s gets a 504; a request body idle for
+  `SPHERE_AUTH_BODY_IDLE_MS` gets a 408; request headers have 30 s.
+- **Resilience.** One unexpected error is logged and survived; 20 within a minute make the process exit so its
+  supervisor starts a clean one.
 
 ## Request log and tracing
 
-Every request (and websocket, logged when it closes) becomes one JSON line in
-`requests/YYYY-MM-DD.jsonl` in the data folder, with OpenTelemetry field names: time,
-duration, trace and span id, host, method, path, status, bytes, client address and country,
-`Cf-Ray`, a short device label, the gateway's decision (`sphere.outcome`: proxy, wall,
-redirect, portal, guest_link, refused, unknown_host), who it was for (`sphere.auth`), the
-site's time to first byte, and an `error.type` (`ECONNREFUSED`, `ETIMEDOUT`, `client_abort`).
+Every request (and websocket, logged when it closes) becomes one JSON line in `requests/YYYY-MM-DD.jsonl` in the
+data folder, with OpenTelemetry field names: time, duration, trace and span id, host, method, path, status,
+bytes, client address and country, `Cf-Ray`, a short device label, the gateway's decision (`sphere.outcome`:
+proxy, wall, redirect, portal, guest_link, refused, rate_limited, unknown_host), who it was for (`sphere.auth`),
+the site's time to first byte, and an `error.type`. Finished days are gzipped.
 
-- Never written: query strings, cookies, `Authorization`, bodies, full user agents.
-  Token-shaped path segments become `:token`, guest-link tokens and a site's `openFile`
-  paths are hidden, everything after `/bridge/`, `/play/`, `/pass/` or `/invite/` becomes
-  `:token` whether or not it was a valid key, and an unknown `Host` is logged as `unknown`.
-- Every request starts a new [W3C trace](https://www.w3.org/TR/trace-context/). The
-  visitor's `traceparent`, `tracestate`, `baggage` and `X-Request-Id` are dropped (the
-  gateway is the trust boundary); the site gets a fresh `traceparent`, and the answer
-  carries its trace id as `X-Request-Id` (replacing any the site set), error pages included.
-- Kept 7 days. `"requestLog": { "days": 14 }` changes that (1-90); `"enabled": false` turns
-  the log off (trace headers stay).
+- Never written: query strings, cookies, `Authorization`, bodies, full user agents. Token-shaped path segments
+  become `:token`, and guest-link tokens and `openFile` paths are hidden. An unknown `Host` is logged as `unknown`.
+- Every request starts a new [W3C trace](https://www.w3.org/TR/trace-context/). The visitor's `traceparent`,
+  `tracestate`, `baggage` and `X-Request-Id` are dropped; the site gets a fresh `traceparent`, and the answer
+  carries the trace id as `X-Request-Id`, error pages included.
+- Kept 7 days by default (`requestLog.days`, 1 to 90); `"enabled": false` turns the log off (trace headers stay).
 
-```
-npm run requests                         # per-site summary, last hour (--since 15m|6h|2d, --host)
+```sh
+npm run requests                         # per-site summary, last hour (--since 15m|6h|2d, --host <host>)
 npm run requests -- --errors 20          # latest failing requests
 npm run requests -- --slow 20            # slowest requests
 npm run requests -- --id <X-Request-Id>  # one request
@@ -239,103 +427,162 @@ npm run requests -- --id <X-Request-Id>  # one request
 
 Add `--json` for machine-readable output.
 
-## Running it
+## Storage and running several instances
 
-| | |
-| --- | --- |
-| Service | scheduled task **SphereAuth** (`scripts/install-task.ps1`, hidden via `scripts/sphere-auth-hidden.vbs`) |
-| Config | `sphere.config.json` (not in git; start from `sphere.config.example.json`, or point `SPHERE_AUTH_CONFIG` elsewhere) |
-| Data | `%LOCALAPPDATA%\sphere-auth\` (`SPHERE_AUTH_DATA` overrides): `github.json`, `signing.pub`, `state.db` (the records: keys, sessions, guest links, people, API keys), `gateway.log`, `requests/`, `ingress-backup.json` |
-| GitHub app | OAuth app with callback `https://<authHost>/auth/github/callback`; save `{"client_id","client_secret"}` as `github.json` |
-| Allowed accounts | `allowedGithubIds` in `sphere.config.json` (numeric ids, not logins) |
+The gateway answers every lookup from memory and writes each change as one row, so a sign-in costs one small
+write however many sessions there are.
 
-```
-npm run tunnel:status     # what each hostname points at, and what it answers
-npm run tunnel:cutover    # back up the ingress, route the sites through the gateway (auto-rollback if anything gets worse)
-npm run tunnel:rollback   # put the tunnel back exactly as it was
-npm test
-```
-
-Cloudflare credentials come from `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`,
-`CLOUDFLARE_ZONE_ID` and `CLOUDFLARE_TUNNEL_ID`, or from a JSON file named by
-`CLOUDFLARE_CONFIG` (`cloudflare_key_file`, `cloudflare_account_id`, `cloudflare_zone_id`,
-`cloudflare_tunnel_id`).
-
-## What it keeps, and running more than one
-
-The gateway answers every lookup from memory and writes each change as one row, so a sign-in
-costs one small write however many sessions there are.
-
-| | One instance (this PC) | Several instances (a server) |
+| What | One instance | Several instances |
 | --- | --- | --- |
-| Records that last: security keys, sessions (hashes only), guest links, people, invites, API keys | `state.db` in the data folder (SQLite, WAL, `synchronous = FULL`) | PostgreSQL, set with `SPHERE_AUTH_DATABASE_URL`: every instance writes through and hears the others' changes (`LISTEN`/`NOTIFY`), so a sign-out on one ends the session on all within milliseconds |
-| What lasts minutes: sign-in flows, device codes, every rate-limit counter | the process's memory | Redis, set with `SPHERE_AUTH_REDIS_URL` (`SPHERE_AUTH_REDIS_PREFIX` to share one Redis between setups) |
-| The v2 signing key | made fresh on every start, never written down | `SPHERE_AUTH_SIGNING_KEY_FILE`: one Ed25519 private key (PEM) every instance loads, so the sites verify all of them with one public key |
+| Records that last: security keys, sessions (hashes only), guest links, People, invites, API keys | `state.db` in the data folder (SQLite, WAL) | PostgreSQL via `SPHERE_AUTH_DATABASE_URL`: every instance writes through and hears the others' changes (`LISTEN`/`NOTIFY`), so a sign-out on one ends the session on all |
+| Enrolment link | `enroll.json` in the data folder | a record in PostgreSQL, used once by whichever instance is asked |
+| Short-lived state: sign-in flows, device codes, rate-limit counters | process memory | Redis via `SPHERE_AUTH_REDIS_URL` |
+| The v2 signing key | made fresh on every start, never written down | `SPHERE_AUTH_SIGNING_KEY_FILE`, loaded by every instance |
 
-- Any of those three may also be given as `NAME_FILE`, a file holding the value (how containers mount secrets).
-- `SPHERE_AUTH_BIND` changes the listen address from `127.0.0.1` (a container needs its own address: the
-  server kit gives each instance a fixed one on a network only the balancer shares). Whatever can
-  reach the port is trusted to say who the visitor is (`CF-Connecting-IP`), so only the tunnel may reach it.
-  `SPHERE_AUTH_TRUSTED_PROXIES` (addresses or CIDRs, comma separated) narrows that: the header then counts
-  only from those peers, and from anyone else the peer's own address is used (rate limits, the request log).
-  Name every address the tunnel's connector can arrive from, or all visitors share one rate-limit bucket.
-- A challenge, an OAuth state and an approved device code are each taken from the store in one step, so a
-  replayed answer gets nothing on whichever instance it lands.
-- If Redis is away, sign-in answers 503 (nothing half-made) and rate limits are counted by each instance on
-  its own until it is back. If PostgreSQL is away, sessions already known keep working, a new sign-in
-  answers 503, and a sign-out is queued and applied when it returns.
-- Still per instance: the request log files and the API's traffic numbers, requests open at once per
-  address, and the site health and icon caches. (An enrolment link is shared: with a database it is a record there.)
-- `state.db` needs `node:sqlite`: Node 22.13 or newer, or 22.5 to 22.12 started with `--experimental-sqlite`
-  (`npm start`, the scheduled task and `npm test` pass it). A `state.json` from before is imported once
-  into an empty `state.db` and renamed `state.before-sqlite.json`.
-- `npm run state -- counts | export <file> | import <file> [--merge]` looks at the records and moves them
-  (PC to server: `export` here, `import` there with `SPHERE_AUTH_DATABASE_URL` set).
-- `npm test` also runs the PostgreSQL, Redis and two-instance tests when `SPHERE_TEST_DATABASE_URL` and
-  `SPHERE_TEST_REDIS_URL` name throwaway servers; without them those tests are skipped.
-- `Dockerfile` builds the gateway for a server. The compose file, secrets layout and runbook are kept
-  outside this repo (`sphere-server` next to it).
+Data folder contents: `github.json` and optional `discord.json` (OAuth app credentials, which you create),
+`signing.pub`, `state.db`, `requests/`, `ingress-backup.json` (from `tunnel:cutover`).
 
-## Adding a site
+- Any of the three settings above may be given as `NAME_FILE`, a file holding the value (how containers mount secrets).
+- A challenge, an OAuth state and an approved device code are each taken from the store in one step, so a replayed
+  answer gets nothing on whichever instance it lands.
+- If Redis is away, sign-in answers 503 (nothing half-made) and rate limits are counted per instance until it is
+  back. If PostgreSQL is away, known sessions keep working, a new sign-in answers 503, and a sign-out is queued
+  and applied when it returns. An instance that hasn't heard the others for a minute fails `/healthz`, so a
+  balancer stops sending to it.
+- Still per instance: request log files, the API's traffic numbers, requests open at once per address, and the
+  site health and icon caches.
+- A `state.json` from older versions is imported once into an empty `state.db` and renamed `state.before-sqlite.json`.
+- `npm run state -- counts | export <file> | import <file> [--merge]` looks at and moves the records (one machine to
+  another: `export` there, `import` here with the target's environment set).
 
+## Deployment
+
+### Docker
+
+The [`Dockerfile`](Dockerfile) builds a production image on `node:22-alpine` (pinned by digest), running as the
+`node` user with `SPHERE_AUTH_DATA=/data` and `SPHERE_AUTH_CONFIG=/config/sphere.config.json`.
+
+```sh
+docker build -t sphere-auth .
 ```
+
+At run time it needs the config mounted at `/config/sphere.config.json`, a writable `/data`, and for several
+instances the database, Redis and signing key as `*_FILE` variables. Set `SPHERE_AUTH_BIND` to an address on a
+network only the tunnel or balancer shares; never publish the port to the internet. The image's `HEALTHCHECK`
+asks `/healthz` with `Host: <authHost>` (the portal answers it only under its own name).
+
+### Kubernetes
+
+The gateway runs as several replicas when given PostgreSQL, Redis and a shared signing key. Points to keep:
+
+- The config is read only at start: roll the pods after editing it.
+- Set `SPHERE_AUTH_TRUSTED_PROXIES` to the addresses the tunnel connector reaches the pods from.
+- Use the portal's `/healthz` (with the auth host as `Host`) as the readiness probe.
+- Make enrolment links from inside a pod: `kubectl exec <gateway-pod> -- node scripts/enroll.mjs`.
+- The image stops cleanly on SIGTERM (finishes pending writes, up to 8 s).
+
+### Windows
+
+[`scripts/install-task.ps1`](scripts/install-task.ps1) registers a scheduled task that starts the gateway at logon
+without a window (through [`scripts/sphere-auth-hidden.vbs`](scripts/sphere-auth-hidden.vbs)) and restarts it every
+minute if it stops.
+
+### Cloudflare Tunnel
+
+```sh
+npm run tunnel:status     # what each hostname points at, and what it answers
+npm run tunnel:cutover    # back up the ingress, route the sites and auth host through the gateway (auto-rollback if anything gets worse)
+npm run tunnel:rollback   # restore the ingress from the backup
+```
+
+## Scripts
+
+### Adding a site
+
+```sh
 npm run add-site -- <name> <port> [options]            # print what each step would do
 npm run add-site -- <name> <port> [options] --apply    # do it
-npm run tunnel-add -- <host> [--dry-run]               # only the tunnel rule + DNS record
+npm run tunnel-add -- <host> [--dry-run]               # only the tunnel rule and DNS record
 ```
 
-`scripts/add-site.mjs` runs the deploy steps in order and skips each one that is already
-done, so a run that stopped halfway can simply be repeated:
+[`scripts/add-site.mjs`](scripts/add-site.mjs) runs the deploy steps in order and skips each one already done, so a
+run that stopped halfway can be repeated: it checks the port is free, inserts the site entry into
+`sphere.config.json` (every other line left as it was), restarts the gateway, publishes the hostname with
+`tunnel-add`, and with `--exe` registers a Windows scheduled task for the app. Common options: `--mode
+enforce|sso|public`, `--guests`, `--login /a,/b`, `--open /x`, `--title`, `--description`, `--icon`, `--exe <path>
+[--cwd <dir>] [--log <file>|none] [--args ...]`, `--skip-gateway-restart`, `--skip-tunnel`. The full list,
+including fields for the owner's monitoring setup, is in the script's header. Edited configs are backed up first.
+In Git Bash, set `MSYS_NO_PATHCONV=1` so `--login /login` is not rewritten into a Windows path.
 
-1. refuses a port that is listening, used by another site or monitored service, or listed as
-   taken in the port map notes (`SPHERE_MD`, default `~/.claude/SPHERE.md`); `--force-port`
-   allows one that is listening because the app is already running;
-2. adds the site to `sphere.config.json` as one inserted entry (every other line is left as it
-   was): mode `enforce` unless `--mode sso|public`, `"assertion": "v2"` for non-public sites,
-   `--guests`, `--login /a,/b`, `--open /x`, `--title`, `--description`, `--icon`;
-3. restarts the gateway with `sphere-restart.ps1` (skipped when the running gateway started
-   after the config last changed);
-4. publishes the host with `scripts/tunnel-add.mjs`;
-5. adds a `services` entry (url, `--health` path, `--project`) to Nova's `config.json`
-   (`NOVA_CONFIG`) and checks the result parses to the old file plus that one entry; Nova is
-   not restarted, the script says when that is needed;
-6. with `--exe <path> [--cwd <dir>] [--log <file>|none] [--args ...]`, registers a scheduled
-   task (`--task`, default `Sphere<Name>`) that starts the app from its folder, at logon and
-   from a 1-minute "start if not running" trigger with IgnoreNew; output goes to the log
-   through a one-shot hidden wrapper, or `--log none` starts the exe directly;
-7. prints the port-map row to record.
+[`scripts/tunnel-add.mjs`](scripts/tunnel-add.mjs) `[add|remove] <host> [--dry-run]` publishes one hostname on the
+existing tunnel. `add` does nothing when the rule and the CNAME are already there; otherwise it refuses a name whose
+DNS record or rule points elsewhere, backs up the ingress (`TUNNEL_BACKUP_DIR`), inserts one rule to the gateway
+before the catch-all, probes every other hostname before and after and restores the ingress if any got worse, then
+creates the proxied CNAME. `remove` drops the rule and only DNS records these scripts made. `--dry-run` does every
+read and no write. Credentials: the `CLOUDFLARE_*` variables, or a JSON file named by `CLOUDFLARE_CONFIG` or
+`TUNNEL_CONFIG`.
 
-Edited configs are backed up to `%LOCALAPPDATA%\sphere-auth\add-site-backups\` first. In Git
-Bash, set `MSYS_NO_PATHCONV=1` so `--login /login` is not rewritten into a Windows path.
+### All npm scripts
 
-`scripts/tunnel-add.mjs [add|remove] <host> [--dry-run]` is the one copy of the per-site
-tunnel script. `add` is a no-op when the rule and the CNAME are already there; otherwise it
-refuses a name whose DNS record or rule points elsewhere, backs up the ingress
-(`%LOCALAPPDATA%\sphere-auth\tunnel-backups\`), inserts one rule to the gateway before the
-catch-all, probes every other hostname before and after and restores the ingress if any got
-worse, then creates the proxied CNAME (restoring the ingress if that fails). `remove` drops
-the rule and only DNS records these scripts made. `--dry-run` does every read and no write.
-Credentials: the `CLOUDFLARE_*` variables, or a JSON file named by `CLOUDFLARE_CONFIG`,
-`TUNNEL_CONFIG` or `NOVA_CONFIG` (default: Nova's `config.json`).
+| Command | What it does |
+| --- | --- |
+| `npm start` | Start the gateway |
+| `npm test` | Run the test suite |
+| `npm run enroll [-- --check]` | One-time enrolment link |
+| `npm run requests -- ...` | Read the request log |
+| `npm run state -- counts\|export\|import` | Inspect and move the records |
+| `npm run tunnel:status\|tunnel:cutover\|tunnel:rollback` | Point the tunnel at the gateway, or back |
+| `npm run tunnel-add -- <host>` | Publish one hostname |
+| `npm run add-site -- <name> <port>` | Add a site end to end |
+| `npm run clients:sync` / `clients:check` | Copy the verifiers into each app / check for drift |
+| `npm run clients:test` | Test the JS, Python and Rust verifiers and kits |
 
-Then (optionally) have the site trust `X-Sphere-Auth` using one of the verifiers in `clients/`.
+## Development
+
+```sh
+npm install
+npm test             # node --test test/*.test.js
+npm run clients:test # also runs cargo test on clients/rust
+```
+
+- The verifier test for Python runs when a Python with `cryptography` is found (`SPHERE_PYTHON` names one); the drift
+  check runs only when the apps sit next to this repo.
+- PostgreSQL, Redis and two-instance tests run when `SPHERE_TEST_DATABASE_URL` and `SPHERE_TEST_REDIS_URL` name
+  throwaway servers; the game API tests need `SPHERE_TEST_GAMES_URL`. Without them those tests are skipped. The
+  npm package `embedded-postgres` in a scratch folder is enough for a local PostgreSQL.
+- `cargo test --manifest-path clients/rust-pg/Cargo.toml` tests `sphere_pg.rs` and `sphere_gamedb.rs`
+  (with `SPHERE_TEST_PG_URL` set, against a database too).
+- The portal's own static files are kept in memory and picked up within 5 s of a change, so page work needs no restart.
+
+## Project layout
+
+```
+.
+├── src/
+│   ├── server.js       gateway: portal, sign-in flows, site proxying, traffic limits
+│   ├── proxy.js        HTTP and websocket reverse proxy
+│   ├── assertion.js    X-Sphere-Auth signing (v2, Ed25519)
+│   ├── store.js        records in memory + SQLite; data folder, OAuth app files, signing key
+│   ├── store-pg.js     PostgreSQL backend for several instances
+│   ├── shared.js       short-lived state and rate-limit counters (memory or Redis)
+│   ├── pages.js        portal HTML
+│   ├── telemetry.js    request log and W3C trace context
+│   ├── api.js          API host: keys, limits, core routes, MCP
+│   ├── openapi.js      OpenAPI 3.1 document
+│   ├── apps.js         app connectors for the API host
+│   ├── games.js        game player data for the API host
+│   ├── web.js          web tools with private-address protection
+│   └── sphere-kit.js   vendored copy of clients/sphere-kit.mjs
+├── public/             portal and API reference scripts and styles
+├── assets/             logo and favicons
+├── clients/            canonical verifiers and shared kits (Node, Python, Rust) + consumers.json
+├── scripts/            enroll, state, requests, tunnel, tunnel-add, add-site, clients-sync, Windows task
+├── docs/conventions.md data and wire conventions for the apps behind the gateway
+├── test/               node:test suites
+├── Dockerfile
+└── sphere.config.example.json
+```
+
+## Contributing
+
+This is a personal project, built for one setup. Issues and suggestions are welcome.
