@@ -2,6 +2,7 @@
 // (%LOCALAPPDATA%\sphere-auth by default, SPHERE_AUTH_DATA to override).
 //
 //   github.json   { client_id, client_secret }   the GitHub OAuth app (you create it)
+//   discord.json  { client_id, client_secret }   the Discord app (NovaUtils), optional
 //   signing.pub   Ed25519 public key for v2 X-Sphere-Auth (rewritten on every start)
 //   state.db      registered security keys, sessions (hashes, never raw tokens), guest links,
 //                 people, invites, API keys: one row per record (SQLite, WAL)
@@ -63,12 +64,15 @@ export function signingKeys() {
   return { privateKey, publicKey };
 }
 
-export function github() {
+function oauthApp(name) {
   try {
-    const g = JSON.parse(fs.readFileSync(file('github.json'), 'utf8').replace(/^﻿/, ''));
+    const g = JSON.parse(fs.readFileSync(file(name), 'utf8').replace(/^﻿/, ''));
     return g.client_id && g.client_secret ? g : null;
   } catch { return null; }
 }
+export const github = () => oauthApp('github.json');
+// The NovaUtils Discord application: an owner may start a sign-in with Discord instead of GitHub.
+export const discord = () => oauthApp('discord.json');
 
 // ---------- where the records are kept ----------
 // A backend: load() -> [[kind, key, value]], put(kind, key, value), del(kind, key),
