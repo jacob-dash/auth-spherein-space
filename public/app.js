@@ -90,6 +90,24 @@
     });
   }
 
+  // A click on the backdrop closes a dialog, as Escape does. Not while it is working (waiting for a key, saving),
+  // and not while a new API key is on screen: it is shown once, so only its own buttons close it.
+  document.querySelectorAll('dialog.dialog').forEach((d) => {
+    const outside = (e) => {
+      const r = d.getBoundingClientRect();
+      return e.target === d && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom);
+    };
+    let pressedOutside = false;   // a drag that starts in a field and ends on the backdrop is not a click outside
+    d.addEventListener('pointerdown', (e) => { pressedOutside = outside(e); });
+    d.addEventListener('click', (e) => {
+      if (!pressedOutside || !outside(e)) return;
+      pressedOutside = false;
+      if (d.querySelector('.btn.busy, .btn:disabled[id$="-cancel"]')) return;
+      if (d.id === 'apikey-dialog' && !$('apikey-done').hidden) return;
+      d.close();
+    });
+  });
+
   // ---------- sign-in page ----------
   async function keyLogin() {
     const btn = $('key-login'), msg = $('msg');

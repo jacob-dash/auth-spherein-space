@@ -181,7 +181,11 @@ body.login {
    so the page mostly fits without scrolling. Phones and TVs keep the single column in the same order. */
 @media (min-width: 1100px) {
   html:not(.tv) .top-inner, html:not(.tv) .page { max-width: 1440px; padding-left: 32px; padding-right: 32px; }
-  html:not(.tv) .cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); column-gap: 28px; align-items: start; }
+  html:not(.tv) .cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); column-gap: 28px; }
+  /* Both columns end on the same line: the last shown section of each stretches its panel to fill. */
+  html:not(.tv) .col { display: flex; flex-direction: column; }
+  html:not(.tv) .col > section:not([hidden]):not(:has(~ section:not([hidden]))) { flex: 1; display: flex; flex-direction: column; }
+  html:not(.tv) .col > section:not([hidden]):not(:has(~ section:not([hidden]))) > .panel { flex: 1; }
 }
 
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
