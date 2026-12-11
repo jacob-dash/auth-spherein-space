@@ -207,6 +207,8 @@ export function portalPage() {
       <div class="apps" id="sites"><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div>
     </section>
 
+    <div class="cols">
+    <div class="col">
     <section id="passes-section" hidden>
       <div class="sec-head"><h2>Guest links</h2>
         <button class="btn sm" id="pass-add">${ICON.share}<span>New link</span></button></div>
@@ -226,6 +228,8 @@ export function portalPage() {
       <div class="panel"><ul class="rows" id="apikeys"></ul></div>
     </section>
 
+    </div>
+    <div class="col">
     <section>
       <div class="sec-head"><h2>Security keys</h2>
         <button class="btn sm" id="key-add">${ICON.plus}<span>Add key</span></button></div>
@@ -238,6 +242,8 @@ export function portalPage() {
         <button class="btn sm ghost danger" id="logout-all">Sign out everywhere</button></span></div>
       <div class="panel"><ul class="rows" id="sessions"></ul></div>
     </section>
+    </div>
+    </div>
 
   </main>
 
