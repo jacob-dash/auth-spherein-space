@@ -1,0 +1,63 @@
+# sphere-auth (auth-spherein-space)
+
+The single sign-on gateway for every `*.spherein.space` site: GitHub + security key (WebAuthn) sign-in,
+then a reverse proxy that hands each site a signed `X-Sphere-Auth` (v2, Ed25519) assertion. It also
+answers api.spherein.space itself (`src/api.js`), and runs guest links, People, API keys and the
+Anubis gate. Node 22, ES modules, no build step. Machine specifics (ports, cluster, data folders,
+secrets) are in the owner's private notes (SPHERE.md), not here.
+
+## Layout
+- `src/server.js` the gateway; `src/config.js` reads and checks `sphere.config.json`;
+  `src/store.js` / `store-pg.js` records; `src/shared.js` flows and rate limits; `src/proxy.js`;
+  `src/api.js` + `apps.js` + `games.js` the API; `src/telemetry.js` request log.
+- `clients/` the verifiers and helpers every site vendors (see below). `test/` node:test suites.
+- `sphere.config.example.json` shows the config shape.
+
+## Running and tests
+- `npm start` / `npm test`. Both pass `--experimental-sqlite`: a bare `node src/server.js` exits at
+  once on Node 22 (node:sqlite). Tests that spawn the server add the flag themselves.
+- `npm test` is safe to run anywhere: every suite uses temp folders, free ports and its own config
+  (`SPHERE_AUTH_CONFIG`, `SPHERE_AUTH_DATA`). Never point a test or script at the live config or
+  data folder.
+- Database tests skip unless given throwaway databases. Use npm `embedded-postgres` in a scratch folder
+  (nothing installed), make two databases, then
+  `SPHERE_TEST_DATABASE_URL=... SPHERE_TEST_GAMES_URL=... npm test`. Two-instance tests also want
+  `SPHERE_TEST_REDIS_URL`. Never use the live cluster's database for this.
+- `npm run clients:test` adds the Python and Rust client tests.
+
+## clients/ is vendored
+`clients/` is the only source of the verifiers (`sphere_auth.py`, `sphere-auth.mjs`,
+`rust/sphere_auth.rs`), `sphere-kit`, `tv.js` and friends. The copies in each site (and `src/sphere-kit.js`,
+`public/tv.js` here) are generated from `clients/consumers.json`. Never edit a vendored copy: change
+`clients/`, run `npm run clients:sync`, then rebuild/restart the sites. `npm run clients:check` (part of
+`npm test`) fails on drift.
+
+## Config: hot reload
+- The gateway watches its config file (fs.watch on the folder plus a stat every 2 s; settles 500 ms).
+  A change is built with the same code as at start (`buildConfig` in `src/config.js`), beside the
+  running one, and swapped in only if all of it worked. A bad file is refused: the old config stays,
+  one log line says why, and the portal's `/healthz` shows it under `config.error`.
+- `config.rev` in `/healthz` is a hash of the file the instance runs; compare it across instances.
+- Still need a restart (the old value stays in use, logged as `<field> changed: needs a restart`,
+  listed in `/healthz` `config.needs_restart`): `port`, `domain`, `authHost`, `apiHost`, `requestLog`.
+  Not in the file but also fixed at start: the store backend, Redis, the signing key, the bind address
+  and trusted proxies (environment).
+- In code: read config through the live reference `C` in `server.js` when it is used; never keep a value
+  from it in a module-level constant. Within a site request, pass the routed `sitecfg` down instead of
+  looking the host up again after an await (`test/config-swap.test.js`). Anything derived (sites, Anubis, API site views) must be rebuilt in
+  the reload path. `test/config.test.js` covers reloads.
+- api.spherein.space `/healthz` stays exactly `{"ok":true}` (public and documented that way).
+
+## Deploying
+- The live gateway runs in the k3s cluster (2 replicas). Code changes deploy with
+  `scripts/apply-gateway.sh` in the k8s kit (sphere-server/k8s); see the owner's private notes.
+- Never start the old Windows `SphereAuth` task or `npm start` against the live data folder: it would
+  replace the public signing key and every site would refuse sign-ins.
+- `.githooks/pre-push` runs `npm test` before a push (`SPHERE_CHECKS=off` skips it). Enable per clone:
+  `git config privacy-guard.localhooks .githooks`.
+- A privacy guard checks every commit and push: no machine paths, names, emails or secret locations
+  in the repo.
+
+## Bugs and regressions
+- Before fixing a bug, write a test that fails because of it, then fix it and watch the test pass. Keep the test.
+- For a production incident, reproduce it locally from the live state (a copy of the data, never the live store) before changing code, and call it fixed only when that same reproduction is clean.

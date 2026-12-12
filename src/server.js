@@ -63,36 +63,26 @@ import { openShared } from './shared.js';
 import { invitePage, linkPage, loginPage, memberPage, passLandingPage, passPage, portalPage } from './pages.js';
 import { SCOPES, createApi } from './api.js';
 import { createAnubis } from './anubis.js';
+import { buildConfig, describeDiff, diffConfig, revOf, watchConfig } from './config.js';
+import { buildInfo } from './sphere-kit.js';
 import * as telemetry from './telemetry.js';
 import { TRACE, TRACE_HEADERS } from './telemetry.js';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const CFG = JSON.parse(fs.readFileSync(process.env.SPHERE_AUTH_CONFIG || path.join(ROOT, 'sphere.config.json'), 'utf8'));
-const AUTH = CFG.authHost.toLowerCase();
-const ORIGIN = `https://${AUTH}`;
-const RP_ID = CFG.domain;
-const SITES = new Map(CFG.sites.map((s) => [s.host.toLowerCase(), s]));
-// api.<domain>: answered here, not proxied (src/api.js). Optional.
-const API = String(CFG.apiHost || '').toLowerCase();
-if (API && (SITES.has(API) || API === AUTH)) throw new Error('apiHost must not also be a site or the portal');
-// Fetched by browsers without cookies (a page saved to the home screen) or by crawlers.
-const ALWAYS_OPEN = ['/favicon.ico', '/robots.txt', '/manifest.json', '/manifest.webmanifest'];
-for (const s of SITES.values()) {
-  s.open = new Set([...ALWAYS_OPEN, ...(s.open || [])]);
-  s.login = new Set(s.login || []);
-  s.guests = s.guests === true && s.mode !== 'public';
-  // v2 (Ed25519) is the only kind: v1 (one HMAC key shared by every site) was retired on 2026-12-07.
-  s.assertion ||= 'v2';
-  if (s.assertion !== 'v2') throw new Error(`${s.host}: "assertion" must be "v2" (v1 is retired)`);
-  // "requireAmr": ["hwk"]: only a session made with one of these sign-in methods counts as
-  // signed in on this site (a device-code session does not, so a code talked out of you
-  // never reaches Nova, the VPN panel, noo or orbi). Such a site never takes guests or People.
-  s.requireAmr = Array.isArray(s.requireAmr) && s.requireAmr.length ? s.requireAmr.map(String) : null;
-  if (s.requireAmr && s.guests) {
-    s.guests = false;
-    console.log(new Date().toISOString(), `${s.host}: "requireAmr" set, so "guests" is ignored`);
-  }
-}
+const BUILD = buildInfo(ROOT);
+// The config (src/config.js). `C` is the one live reference: a reload builds a whole new one
+// beside it and swaps it in one assignment, so code must read C.x when it runs, never keep a
+// copy of a value from it. A request takes C once where it must see one config throughout.
+const CONFIG_FILE = path.resolve(process.env.SPHERE_AUTH_CONFIG || path.join(ROOT, 'sphere.config.json'));
+let C = buildConfig(fs.readFileSync(CONFIG_FILE, 'utf8'));
+for (const n of C.notes) console.log(new Date().toISOString(), n);
+const configState = { loadedAt: Date.now(), rev: C.rev, error: null };
+// Bound at start (RESTART_ONLY in src/config.js): a reload keeps these as they are.
+const AUTH = C.auth;
+const ORIGIN = C.origin;
+const RP_ID = C.domain;
+const DOMAIN = C.domain;
+const API = C.api;
 // Whether this visitor (a session, a member or a guest) may be signed in on this site.
 // Guests never are where requireAmr is set, whatever else their amr holds.
 function amrOk(site, v) {
@@ -100,10 +90,6 @@ function amrOk(site, v) {
   const amr = Array.isArray(v?.amr) ? v.amr : [];
   return !amr.includes('guest') && site.requireAmr.some((a) => amr.includes(a));
 }
-const ALLOWED = new Set(CFG.allowedGithubIds.map(String));
-// Discord user id -> the owner's GitHub id it stands for. Only an owner can be named here.
-const DISCORD_OWNERS = new Map(Object.entries(CFG.discordOwners || {})
-  .map(([d, g]) => [String(d), String(g)]).filter(([, g]) => ALLOWED.has(g)));
 const SIGNER = signingKeys();
 const assertion = (site, s) => signV2(SIGNER.privateKey, { sub: s.userId, login: s.login, host: site.host.toLowerCase(), amr: s.amr });
 // Records that last (keys, sessions, guest links, people, API keys): src/store.js.
@@ -148,9 +134,7 @@ const DEVICES_PER_IP = 3;
 // A waiting device, in the shared store: "dev:<code>" -> { poll (hash of the device's cookie), exp, rd,
 // ua, ip, from, country, approved?: {userId, login, by} }; "devpoll:<that hash>" -> its code;
 // "devfrom:<address>" -> the codes one address has waiting.
-// A device signed in with a code gets a shorter session than a key does: the code can be
-// talked out of you, the key can't.
-const DEVICE_SESSION_DAYS = Math.min(CFG.deviceSessionDays ?? 7, CFG.sessionDays);
+// A device signed in with a code gets a shorter session than a key does (C.deviceSessionDays).
 const HSTS = 'max-age=31536000; includeSubDomains';
 // Guest links. __Host-: set by the site's own host, never shared with another subdomain.
 const PASS = '__Host-sphere-pass';
@@ -288,38 +272,39 @@ function readJson(req, limit = 64 * 1024) {
 function safeReturn(rd) {
   try {
     const u = new URL(String(rd || ''));
-    if (u.protocol === 'https:' && (u.hostname === AUTH || SITES.has(u.hostname)) && !u.username && !u.port) return u.href;
+    if (u.protocol === 'https:' && (u.hostname === AUTH || C.sites.has(u.hostname)) && !u.username && !u.port) return u.href;
   } catch { /* fall through */ }
   return `${ORIGIN}/`;
 }
 
 // "Nova" for a return address on nova.spherein.space; nothing for the portal itself.
 function siteName(rd) {
-  try { return SITES.get(new URL(String(rd)).hostname)?.name || null; } catch { return null; }
+  try { return C.sites.get(new URL(String(rd)).hostname)?.name || null; } catch { return null; }
 }
 
 function sessionOf(req) {
   for (const token of cookieValues(req, SESSION)) {
     const s = state.session(token);
-    if (s && ALLOWED.has(s.userId)) return { ...s, token };
+    if (s && C.allowed.has(s.userId)) return { ...s, token };
   }
   return null;
 }
 
 // A person you added (People in the portal), signed in with their own passkey. Never an owner
-// session: their user id is "m:<id>", which ALLOWED never holds.
+// session: their user id is "m:<id>", which C.allowed never holds.
 function memberOf(req) {
   for (const token of cookieValues(req, SESSION)) {
     const s = state.session(token);
     if (!s || !s.userId.startsWith('m:')) continue;
     const m = state.member(s.userId.slice(2));
-    if (m && ALLOWED.has(m.owner)) return { ...s, token, member: m };
+    if (m && C.allowed.has(m.owner)) return { ...s, token, member: m };
   }
   return null;
 }
 // What a member is on one site: a guest (sites already limit guests), if the site is theirs.
-function memberOn(req, host) {
-  const sitecfg = SITES.get(host);
+// `sitecfg`: the entry the request was routed by (never looked up again: a reload may have
+// replaced it since, and one request must not mix two configs).
+function memberOn(req, host, sitecfg) {
   if (!sitecfg?.guests) return null;
   const ms = memberOf(req);
   if (!ms || !ms.member.hosts.includes(host)) return null;
@@ -327,7 +312,7 @@ function memberOn(req, host) {
   return { userId: ms.member.owner, login: 'guest', amr: ['guest', 'member'], member: ms.member.id };
 }
 // Sites a member may open right now (shareable, not hidden).
-const memberSites = (m) => m.hosts.map((h) => SITES.get(h)).filter((x) => x && x.guests && !x.hidden);
+const memberSites = (m) => m.hosts.map((h) => C.sites.get(h)).filter((x) => x && x.guests && !x.hidden);
 
 const FLOW_ID = /^[A-Za-z0-9_-]{32}$/;
 const flowIds = new WeakMap();   // a flow as read from the store -> its id
@@ -404,19 +389,19 @@ setInterval(() => {
 }, 60e3).unref();
 const LOOPBACK = /^(127\.|::1$|::ffff:127\.)/;
 // The tier a request is counted under, or null when it is not counted.
-function trafficTier(req, host) {
+function trafficTier(req, host, cfg) {
   if (!forwardedIp(req) && LOOPBACK.test(req.socket.remoteAddress || '')) return null;
   if (sessionOf(req)) return null;
   if (memberOf(req)) return 'guest';
-  const p = SITES.get(host)?.guests ? state.pass(cookies(req)[PASS]) : null;
-  return p && p.hosts.includes(host) && ALLOWED.has(p.userId) ? 'guest' : 'anon';
+  const p = cfg.sites.get(host)?.guests ? state.pass(cookies(req)[PASS]) : null;
+  return p && p.hosts.includes(host) && C.allowed.has(p.userId) ? 'guest' : 'anon';
 }
 // Counts one request. Returns a release function (call it when the request is over), or null
 // when the address is over its tier's limits; then nothing is counted.
 // With several instances the per-minute count is shared (src/shared.js); requests open at
 // once are counted by the instance that holds them.
-async function admit(req, host) {
-  const tier = trafficTier(req, host);
+async function admit(req, host, cfg) {
+  const tier = trafficTier(req, host, cfg);
   if (!tier) return () => {};
   const lim = TRAFFIC[tier], k = addrKey(req), minute = Math.floor(Date.now() / 60e3);
   let e = traffic.get(k);
@@ -435,9 +420,9 @@ async function admit(req, host) {
 const retryAfter = () => String(60 - Math.floor((Date.now() / 1000) % 60));
 
 async function signIn(req, res, user, amr, rd) {
-  const token = state.newSession(user.id, user.login, amr, CFG.sessionDays, req.headers['user-agent']);
+  const token = state.newSession(user.id, user.login, amr, C.sessionDays, req.headers['user-agent']);
   await saved(token);
-  setCookie(res, SESSION, token, { maxAge: CFG.sessionDays * 86400, domain: CFG.domain });
+  setCookie(res, SESSION, token, { maxAge: C.sessionDays * 86400, domain: DOMAIN });
   await endFlow(req, res);
   log(`signed in ${user.login} (${amr.join('+')}) from ${clientIp(req)}`);
   return safeReturn(rd);
@@ -446,10 +431,10 @@ async function signIn(req, res, user, amr, rd) {
 // A member's session never outlives their end date. Back to the site they came from if it is
 // one of theirs, else their own page on the portal.
 async function memberSignIn(req, res, m, rd) {
-  const days = m.expiresAt ? Math.min(CFG.sessionDays, Math.max(0, (m.expiresAt - Date.now()) / 86400e3)) : CFG.sessionDays;
+  const days = m.expiresAt ? Math.min(C.sessionDays, Math.max(0, (m.expiresAt - Date.now()) / 86400e3)) : C.sessionDays;
   const token = state.newSession(`m:${m.id}`, m.name, ['passkey', 'member'], days, req.headers['user-agent']);
   await saved(token);
-  setCookie(res, SESSION, token, { maxAge: Math.round(days * 86400), domain: CFG.domain });
+  setCookie(res, SESSION, token, { maxAge: Math.round(days * 86400), domain: DOMAIN });
   await endFlow(req, res);
   state.touchMember(m);
   log(`member ${m.id} signed in from ${clientIp(req)}`);
@@ -458,7 +443,7 @@ async function memberSignIn(req, res, m, rd) {
 }
 
 function log(msg) { console.log(new Date().toISOString(), msg); }
-telemetry.setup({ dataDir: DATA_DIR, days: CFG.requestLog?.days, enabled: CFG.requestLog?.enabled !== false, logger: log });
+telemetry.setup({ dataDir: DATA_DIR, days: C.raw.requestLog?.days, enabled: C.raw.requestLog?.enabled !== false, logger: log });
 
 // ---------- GitHub ----------
 async function githubStart(req, res, url) {
@@ -501,7 +486,7 @@ async function githubCallback(req, res, url) {
         accept: 'application/vnd.github+json', 'user-agent': 'sphere-auth' }, body: JSON.stringify({ access_token: t.access_token }),
     }).catch(() => {});
     const id = String(u.id || '');
-    if (!ALLOWED.has(id)) {
+    if (!C.allowed.has(id)) {
       await failed(req);
       log(`refused GitHub account ${u.login} (${id}) from ${clientIp(req)}`);
       return send(res, 403, loginPage({ error: `GitHub account ${u.login || '?'} is not allowed here.` }));
@@ -527,7 +512,7 @@ async function githubCallback(req, res, url) {
 // only names the account, and the security key always finishes it (no Discord-only bootstrap).
 // The session is the owner's GitHub id, so sites see no difference.
 const DISCORD_CALLBACK = `${ORIGIN}/auth/discord/callback`;
-const discordReady = () => !!discord() && DISCORD_OWNERS.size > 0;
+const discordReady = () => !!discord() && C.discordOwners.size > 0;
 
 async function discordStart(req, res, url) {
   const dc = discord();
@@ -570,7 +555,7 @@ async function discordCallback(req, res, url) {
       method: 'POST', headers: { authorization: basic, 'content-type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({ token: t.access_token, token_type_hint: 'access_token' }),
     }).catch(() => {});
-    const did = String(u.id || ''), owner = DISCORD_OWNERS.get(did);
+    const did = String(u.id || ''), owner = C.discordOwners.get(did);
     if (!owner) {
       await failed(req);
       log(`refused Discord account ${u.username} (${did}) from ${clientIp(req)}`);
@@ -616,8 +601,8 @@ async function loginVerify(req, res) {
   const cred = body && state.credential(body.id);
   // A member's passkey: only on its own (never as GitHub's second half), only while they may sign in.
   const member = cred?.userId.startsWith('m:') ? state.member(cred.userId.slice(2)) : null;
-  const ownerKey = cred && ALLOWED.has(cred.userId);
-  if (!cred || (!ownerKey && !(member && ALLOWED.has(member.owner) && !flow.pending))
+  const ownerKey = cred && C.allowed.has(cred.userId);
+  if (!cred || (!ownerKey && !(member && C.allowed.has(member.owner) && !flow.pending))
       || (flow.pending && flow.pending.id !== cred.userId)) {
     await failed(req);
     return json(res, 400, { error: 'That security key is not registered here.' });
@@ -729,7 +714,7 @@ async function enroll(req, res, url) {
       e = { userId: j.userId, login: j.login };
     }
   }
-  if (!e || !ALLOWED.has(String(e.userId))) {
+  if (!e || !C.allowed.has(String(e.userId))) {
     await failed(req);
     return send(res, 400, loginPage({ error: 'That enrolment link is used up or expired. Run npm run enroll again.' }));
   }
@@ -737,7 +722,7 @@ async function enroll(req, res, url) {
   state.user(String(e.userId), e.login);
   const token = state.newSession(String(e.userId), e.login, ['enroll'], 1 / 24, req.headers['user-agent']);
   await saved(token);
-  setCookie(res, SESSION, token, { maxAge: 3600, domain: CFG.domain });
+  setCookie(res, SESSION, token, { maxAge: 3600, domain: DOMAIN });
   log(`enrolment link used from ${clientIp(req)}`);
   redirect(res, `${ORIGIN}/`);
 }
@@ -790,12 +775,12 @@ async function devicePoll(req, res) {
   if (!d.approved) return json(res, 200, { waiting: true });
   // Collected once, by the device that holds the cookie, on whichever instance it asks.
   const won = await kv.take(`dev:${code}`);
-  if (!won?.approved || won.poll !== hash || !ALLOWED.has(String(won.approved.userId))) return json(res, 410, { error: 'That code expired. Get a new one.' });
+  if (!won?.approved || won.poll !== hash || !C.allowed.has(String(won.approved.userId))) return json(res, 410, { error: 'That code expired. Get a new one.' });
   await kv.del(`devpoll:${hash}`);
-  const token = state.newSession(won.approved.userId, won.approved.login, ['device'], DEVICE_SESSION_DAYS, req.headers['user-agent']);
+  const token = state.newSession(won.approved.userId, won.approved.login, ['device'], C.deviceSessionDays, req.headers['user-agent']);
   await saved(token);
   setCookie(res, DEVICE, '', { maxAge: 0 });
-  setCookie(res, SESSION, token, { maxAge: Math.round(DEVICE_SESSION_DAYS * 86400), domain: CFG.domain });
+  setCookie(res, SESSION, token, { maxAge: Math.round(C.deviceSessionDays * 86400), domain: DOMAIN });
   log(`signed in ${won.approved.login} (device, approved from ${won.approved.by}) from ${clientIp(req)}`);
   json(res, 200, { ok: true, next: safeReturn(won.rd) });
 }
@@ -903,7 +888,7 @@ function device(ua = '') {
 async function me(s) {
   const u = state.user(s.userId);
   const current = state.hashOf(s.token);
-  const visible = CFG.sites.filter((x) => !x.hidden);
+  const visible = C.siteList.filter((x) => !x.hidden);
   const status = await Promise.all(visible.map(probe));
   return {
     login: u.login, id: s.userId, amr: s.amr, avatar: `https://avatars.githubusercontent.com/u/${s.userId}?s=96`,
@@ -923,13 +908,13 @@ async function me(s) {
 
 // ---------- guest links ----------
 function publicPass({ id, hosts, label, createdAt, expiresAt, uses, seenAt }) {
-  return { id, hosts, site: hosts.map((h) => SITES.get(h)?.name || h).join(', '), label, createdAt, expiresAt, uses: uses || 0, seenAt };
+  return { id, hosts, site: hosts.map((h) => C.sites.get(h)?.name || h).join(', '), label, createdAt, expiresAt, uses: uses || 0, seenAt };
 }
 // The apps a request names (hosts: [...], or the older host: "..."), each shareable, no repeats. Null: not usable.
 function shareableHosts(body) {
   const list = Array.isArray(body.hosts) ? body.hosts : body.host ? [body.host] : [];
   const out = [...new Set(list.slice(0, 50).map((h) => String(h || '').toLowerCase()))];
-  return out.length && out.every((h) => SITES.get(h)?.guests && !SITES.get(h).hidden) ? out : null;
+  return out.length && out.every((h) => C.sites.get(h)?.guests && !C.sites.get(h).hidden) ? out : null;
 }
 
 async function passCreate(req, res, s) {
@@ -949,14 +934,14 @@ async function passCreate(req, res, s) {
 }
 
 // Opening a guest link on the site it names: leave the cookie and go to the front page.
-async function passRedeem(req, res, host) {
+async function passRedeem(req, res, host, sitecfg) {
   const token = req.url.slice(PASS_PATH.length).split('?')[0];
   const page = (status, error) => send(res, status, passPage({ error, origin: ORIGIN }), 'text/html; charset=utf-8', {
     'content-security-policy': `default-src 'none'; style-src ${ORIGIN}; img-src ${ORIGIN}; base-uri 'none'; frame-ancestors 'none'`,
   });
   if (await limited(req)) return page(429, 'Too many tries from here. Wait a few minutes and open the link again.');
   const p = /^[A-Za-z0-9_-]{40,60}$/.test(token) ? state.pass(token) : null;
-  if (!p || !p.hosts.includes(host) || !ALLOWED.has(p.userId) || !SITES.get(host).guests) {
+  if (!p || !p.hosts.includes(host) || !C.allowed.has(p.userId) || !sitecfg.guests) {
     await failed(req);
     return page(410, 'This link has expired or was turned off. Ask for a new one.');
   }
@@ -967,10 +952,10 @@ async function passRedeem(req, res, host) {
 }
 
 // The guest on this site, if the browser holds a live link for it (and nothing better).
-function guestOf(req, host) {
-  if (!SITES.get(host)?.guests) return null;
+function guestOf(req, host, sitecfg) {
+  if (!sitecfg?.guests) return null;
   const p = state.pass(cookies(req)[PASS]);
-  if (!p || !p.hosts.includes(host) || !ALLOWED.has(p.userId)) return null;
+  if (!p || !p.hosts.includes(host) || !C.allowed.has(p.userId)) return null;
   state.touchPass(p, false);
   return { userId: p.userId, login: 'guest', amr: ['guest'], guest: p.id };
 }
@@ -980,7 +965,7 @@ function guestOf(req, host) {
 async function passLanding(req, res, token) {
   if (await limited(req)) return send(res, 429, passLandingPage({ error: 'Too many tries from here. Wait a few minutes and open the link again.' }));
   const p = /^[A-Za-z0-9_-]{40,60}$/.test(token) ? state.pass(token) : null;
-  const apps = p && ALLOWED.has(p.userId) ? p.hosts.map((h) => SITES.get(h)).filter((x) => x?.guests && !x.hidden) : [];
+  const apps = p && C.allowed.has(p.userId) ? p.hosts.map((h) => C.sites.get(h)).filter((x) => x?.guests && !x.hidden) : [];
   if (!apps.length) { await failed(req); return send(res, 410, passLandingPage({ error: 'This link has expired or was turned off. Ask for a new one.' })); }
   send(res, 200, passLandingPage({ expiresAt: p.expiresAt,
     apps: apps.map((x) => ({ name: x.name, description: x.description, url: `https://${x.host.toLowerCase()}${PASS_PATH}${token}` })) }));
@@ -1150,7 +1135,12 @@ async function portal(req, res, url) {
   }
   // An instance that has not heard the others' changes for a minute says so, and the balancer
   // stops sending to it: it could still honour a session that was ended elsewhere.
-  if (p === '/healthz') return state.staleMs() > 60e3 ? json(res, 503, { ok: false }) : json(res, 200, { ok: true });
+  // Also which config and build this instance runs: two instances with different revs, or a
+  // config error, show here.
+  if (p === '/healthz') {
+    const body = { config: configHealth(), build: BUILD };
+    return state.staleMs() > 60e3 ? json(res, 503, { ok: false, ...body }) : json(res, 200, { ok: true, ...body });
+  }
   if (req.method === 'POST' && req.headers.origin !== ORIGIN) return json(res, 403, { error: 'forbidden' });
 
   const s = sessionOf(req);
@@ -1174,7 +1164,7 @@ async function portal(req, res, url) {
     const rd = url.searchParams.get('rd');
     // A session that site would not take (a device-code one on a requireAmr site) signs in
     // again here: sending it back would only loop between the two.
-    const back = safeReturn(rd), backSite = SITES.get(new URL(back).hostname);
+    const back = safeReturn(rd), backSite = C.sites.get(new URL(back).hostname);
     const weak = s && backSite && !amrOk(backSite, s);
     if (s && !weak && url.searchParams.get('step') !== 'key') return redirect(res, back);
     // A member is already in: back to the site if it is theirs, else their page (it says what they can open).
@@ -1206,12 +1196,12 @@ async function portal(req, res, url) {
     if (s) { state.endSession(s.token); log(`signed out ${s.login}`); }
     if (ms) { state.endSession(ms.token); log(`member ${ms.member.id} signed out`); }
     await settled('sign-out');
-    setCookie(res, SESSION, '', { maxAge: 0, domain: CFG.domain });
+    setCookie(res, SESSION, '', { maxAge: 0, domain: DOMAIN });
     return json(res, 200, { ok: true });
   }
   // A member's page shows the icons of their own apps, fetched as a guest.
   if (ms && p.startsWith('/site-icon/') && req.method === 'GET') {
-    const host = p.slice('/site-icon/'.length), sitecfg = SITES.get(host);
+    const host = p.slice('/site-icon/'.length), sitecfg = C.sites.get(host);
     if (!sitecfg || !memberSites(ms.member).includes(sitecfg)) return send(res, 404, '', 'text/plain');
     const ic = await siteIcon(sitecfg, { userId: ms.member.owner, login: 'guest', amr: ['guest', 'member'] });
     if (!ic?.body) return send(res, 404, '', 'text/plain');
@@ -1221,7 +1211,7 @@ async function portal(req, res, url) {
   if (!s) return json(res, 401, { error: 'Not signed in.' });
   if (p === '/api/me' && req.method === 'GET') return json(res, 200, await me(s));
   if (p.startsWith('/site-icon/') && req.method === 'GET') {
-    const sitecfg = SITES.get(p.slice('/site-icon/'.length));
+    const sitecfg = C.sites.get(p.slice('/site-icon/'.length));
     const ic = sitecfg && await siteIcon(sitecfg, s);
     if (!ic?.body) return send(res, 404, '', 'text/plain');
     return send(res, 200, ic.body, ic.type, { 'cache-control': 'private, max-age=3600', 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'" });
@@ -1274,7 +1264,7 @@ async function portal(req, res, url) {
     if (!canApprove(s)) return json(res, 403, { error: WEAK });
     state.endAllSessions(s.userId);
     await settled('signing out everywhere');
-    setCookie(res, SESSION, '', { maxAge: 0, domain: CFG.domain });
+    setCookie(res, SESSION, '', { maxAge: 0, domain: DOMAIN });
     log(`signed out everywhere: ${s.login}`);
     return json(res, 200, { ok: true });
   }
@@ -1369,7 +1359,7 @@ function crossSite(req, host, upgrade = false) {
 // A session the site's requireAmr does not accept counts as no session at all there.
 function visitorOf(req, sitecfg, host, upgrade = false) {
   if (crossSite(req, host, upgrade)) return null;
-  const v = sessionOf(req) || (sitecfg.mode !== 'public' ? memberOn(req, host) || guestOf(req, host) : null);
+  const v = sessionOf(req) || (sitecfg.mode !== 'public' ? memberOn(req, host, sitecfg) || guestOf(req, host, sitecfg) : null);
   if (v && !amrOk(sitecfg, v)) {
     if (req[TRACE]) req[TRACE].auth = `${v.amr.join('+')}:refused`;
     return null;
@@ -1410,7 +1400,9 @@ async function refreshOpen(sitecfg) {
   } catch { c.m = null; c.set = null; }
   c.busy = false;
 }
-for (const sitecfg of SITES.values()) {
+// At start: read at once (nothing is served yet). One timer looks at whatever sites the live
+// config has, so a reload needs no timers of its own.
+for (const sitecfg of C.sites.values()) {
   if (!sitecfg.openFile) continue;
   sitecfg.openCache = { m: null, set: null, busy: false };
   try {
@@ -1418,7 +1410,17 @@ for (const sitecfg of SITES.values()) {
     sitecfg.openCache.m = fs.statSync(f).mtimeMs;
     sitecfg.openCache.set = openList(fs.readFileSync(f, 'utf8'));
   } catch { sitecfg.openCache.m = null; sitecfg.openCache.set = null; }
-  setInterval(() => refreshOpen(sitecfg), OPEN_FILE_RECHECK_MS).unref();
+}
+setInterval(() => { for (const s of C.sites.values()) if (s.openCache) refreshOpen(s); }, OPEN_FILE_RECHECK_MS).unref();
+// On a reload: a site that keeps the same openFile keeps what was read (no gap); a new or
+// changed one is read before the swap, in the background.
+async function prepareOpenFiles(next) {
+  await Promise.all(next.siteList.filter((s) => s.openFile).map(async (s) => {
+    const old = C.sites.get(s.host.toLowerCase());
+    if (old?.openCache && old.openFile === s.openFile) { s.openCache = old.openCache; return; }
+    s.openCache = { m: null, set: null, busy: false };
+    await refreshOpen(s);
+  }));
 }
 const openFromFile = (sitecfg) => sitecfg.openCache?.set || null;
 const isOpen = (sitecfg, req) => {
@@ -1428,24 +1430,24 @@ const isOpen = (sitecfg, req) => {
 
 // Where to come back to after the portal sign-in: the page the site's own sign-in
 // was asked to return to (?next= or ?rd=, same site only), else the site's front page.
-function siteReturn(host, url) {
+function siteReturn(host, url, sitecfg) {
   const next = url.searchParams.get('next') || url.searchParams.get('rd');
   if (next) {
     try {
       const u = new URL(next, `https://${host}/`);
       if (u.protocol === 'https:' && u.hostname === host && !u.port && !u.username
-          && !SITES.get(host).login.has(u.pathname)) return u.href;
+          && !sitecfg.login.has(u.pathname)) return u.href;
     } catch { /* fall through */ }
   }
   return `https://${host}/`;
 }
 
-function site(req, res, url, host) {
-  const sitecfg = SITES.get(host);
+// `sitecfg`: the entry the request was routed by (a reload in the meantime does not change it).
+function site(req, res, url, host, sitecfg) {
   const t = req[TRACE];
   // A GET/HEAD/OPTIONS with a body is how a second request gets smuggled past the wall.
   if (smuggledBody(req)) return (t.outcome = 'refused'), send(res, 400, 'Bad request', 'text/plain', { connection: 'close' });
-  if (url.pathname.startsWith(PASS_PATH) && (req.method === 'GET' || req.method === 'HEAD')) return (t.outcome = 'guest_link'), passRedeem(req, res, host);
+  if (url.pathname.startsWith(PASS_PATH) && (req.method === 'GET' || req.method === 'HEAD')) return (t.outcome = 'guest_link'), passRedeem(req, res, host, sitecfg);
   const s = visitorOf(req, sitecfg, host);
   if (s) t.auth = s.amr.join('+');
   t.outcome = 'redirect';
@@ -1453,7 +1455,7 @@ function site(req, res, url, host) {
   if (url.pathname === '/.sphere/login') return redirect(res, `${ORIGIN}/login?rd=${encodeURIComponent(`https://${host}/`)}`);
   if (url.pathname === '/.sphere/portal') return redirect(res, `${ORIGIN}/`);
   if (!s && sitecfg.login.has(url.pathname) && (req.method === 'GET' || req.method === 'HEAD')) {
-    return redirect(res, `${ORIGIN}/login?rd=${encodeURIComponent(siteReturn(host, url))}`);
+    return redirect(res, `${ORIGIN}/login?rd=${encodeURIComponent(siteReturn(host, url, sitecfg))}`);
   }
   if (sitecfg.mode === 'enforce' && !s && !isOpen(sitecfg, req)) {
     t.outcome = 'wall';
@@ -1485,37 +1487,103 @@ function site(req, res, url, host) {
 const originForm = (req) => String(req.url || '').startsWith('/');
 
 // What the request log needs to know about a request once it is over.
+// The site entry a request was routed by, so the log masks that entry's secret paths even if a
+// reload removed it while the request ran.
+const routedBy = new WeakMap();
 function logged(req, host, extra) {
-  const sitecfg = SITES.get(host);
+  const sitecfg = routedBy.get(req) || C.sites.get(host);
   telemetry.finish(req, { host: host === AUTH || (API && host === API) || sitecfg ? host : 'unknown',
     secret: sitecfg ? (p) => (p.startsWith(PASS_PATH) ? `${PASS_PATH}:token` : !!openFromFile(sitecfg)?.has(p)) : null,
     device: req.headers['user-agent'] ? device(String(req.headers['user-agent'])) : undefined, ...extra });
 }
 
-const api = API ? createApi({ host: API, authOrigin: ORIGIN, sites: CFG.sites, state, limits, addrKey, allowed: ALLOWED, probe, dataDir: DATA_DIR,
-  onEvent: telemetry.onEvent, root: ROOT, log, games: CFG.games, sources: CFG.apiSources,
+// Its sites, game databases and sources follow config reloads (api.prepareConfig); the owner
+// list is read through C on every call.
+const api = API ? createApi({ host: API, authOrigin: ORIGIN, sites: C.siteList, state, limits, addrKey, allowed: { has: (id) => C.allowed.has(id) },
+  probe, dataDir: DATA_DIR, onEvent: telemetry.onEvent, root: ROOT, log, games: C.raw.games, sources: C.raw.apiSources,
   // App connectors (src/apps.js) call a site as the key's owner, marked amr ["api"]: never "hwk" or "guest".
   assertFor: (site, k) => assertion(site, { userId: k.owner, login: state.user(k.owner).login, amr: ['api'] }) }) : null;
 
 // Anubis for visitors who are not signed in, on the hosts its config section lists (src/anubis.js).
-const anubis = createAnubis(CFG.anubis, log);
-if (anubis) for (const h of anubis.hosts) if (h !== AUTH && !SITES.has(h)) throw new Error(`anubis.hosts: ${h} is not a site or the portal`);
+// Part of the config bundle (C.anubis), so a reload swaps it with the sites it names.
+C.anubis = createAnubis(C.raw.anubis, log);
 // Paths that must answer without a browser: health checks, the portal's own files (a site's
 // wall page uses its stylesheet), a site's open paths (icons, manifest, secret openFile paths)
 // and guest links.
-function anubisOpen(host, req, p) {
+function anubisOpen(host, req, p, cfg) {
   if (p === '/healthz') return true;
   if (host === AUTH) return !!STATIC[p];
-  const sitecfg = SITES.get(host);
+  const sitecfg = cfg.sites.get(host);
   return !sitecfg || isOpen(sitecfg, req) || p.startsWith(PASS_PATH);
 }
-function anubisGate(req, res, url, host, t) {
+function anubisGate(req, res, url, host, t, cfg) {
   const local = !forwardedIp(req) && LOOPBACK.test(req.socket.remoteAddress || '');
-  return anubis.gate(req, res, { host, path: url.pathname, ip: clientIp(req), t,
+  return cfg.anubis.gate(req, res, { host, path: url.pathname, ip: clientIp(req), t,
     skip: local || !!sessionOf(req) || !!memberOf(req),
-    open: anubisOpen(host, req, url.pathname),
+    open: anubisOpen(host, req, url.pathname, cfg),
     fix: (h) => siteResponse(h, false, t.traceId) });
 }
+
+// ---------- config reload ----------
+// The file is watched (src/config.js). A change is read and built by the same code as at start,
+// beside the running config, with every derived part made ready (Anubis, openFile lists, the
+// API's site views). Only when all of that worked is it swapped in, in one synchronous step,
+// so a request sees all of the old config or all of the new. Anything wrong: the old config
+// stays, the error is logged once and shown in /healthz until a good file arrives.
+let configSeen = C.rev;   // the content last acted on, kept or refused: the same bytes again do nothing
+let reloading = null, reloadAgain = false;
+function configHealth() {
+  const c = { loaded_at: new Date(configState.loadedAt).toISOString(), rev: configState.rev, error: configState.error };
+  if (configState.needsRestart?.length) c.needs_restart = configState.needsRestart;
+  return c;
+}
+function reloadConfig() {
+  // One at a time: a change while one is being built is looked at once it is done.
+  if (reloading) { reloadAgain = true; return reloading; }
+  reloading = (async () => {
+    try {
+      do { reloadAgain = false; await reloadOnce(); } while (reloadAgain);
+    } catch (e) { log(`config: reload failed: ${e.stack || e}`); } finally { reloading = null; }
+  })();
+  return reloading;
+}
+async function reloadOnce() {
+  let text;
+  try { text = await fs.promises.readFile(CONFIG_FILE, 'utf8'); } catch (e) {
+    const err = `cannot read the config file (${e.code || e.message})`;
+    if (configState.error !== err) log(`config: ${err}; keeping rev ${configState.rev}`);
+    configState.error = err;
+    configSeen = null;
+    return;
+  }
+  const rev = revOf(text);
+  if (rev === configSeen) return;
+  configSeen = rev;
+  const old = C;
+  let next, commitApi;
+  try {
+    next = buildConfig(text, { pinned: old.raw });
+    next.anubis = JSON.stringify(next.raw.anubis) === JSON.stringify(old.raw.anubis) ? old.anubis : createAnubis(next.raw.anubis, log);
+    await prepareOpenFiles(next);
+    commitApi = api?.prepareConfig({ sites: next.siteList, games: next.raw.games, sources: next.raw.apiSources });
+  } catch (e) {
+    configState.error = e.message;
+    log(`config: rev ${rev} refused, still on rev ${configState.rev}: ${e.message}`);
+    return;
+  }
+  const d = diffConfig(old, next);
+  // The swap: nothing awaited from here to the end.
+  C = next;
+  commitApi?.();
+  for (const h of [...d.changed, ...d.removed]) { health.delete(h); icons.delete(h); }
+  Object.assign(configState, { loadedAt: Date.now(), rev, error: null, needsRestart: next.needsRestart });
+  for (const n of next.notes) log(n);
+  for (const f of next.needsRestart) log(`config: ${f} changed: needs a restart (the old value stays in use)`);
+  log(`config: rev ${rev} loaded (${describeDiff(d)})`);
+}
+const configWatch = watchConfig(CONFIG_FILE, reloadConfig, {
+  pollMs: Number(process.env.SPHERE_AUTH_CONFIG_POLL_MS) || 2000,
+  debounceMs: Number(process.env.SPHERE_AUTH_CONFIG_DEBOUNCE_MS) || 500, log });
 
 const server = http.createServer(async (req, res) => {
   const host = String(req.headers.host || '').toLowerCase().replace(/:\d+$/, '');
@@ -1524,7 +1592,9 @@ const server = http.createServer(async (req, res) => {
   if (!originForm(req)) return (t.outcome = 'refused'), send(res, 400, 'Bad request', 'text/plain');
   let url;
   try { url = new URL(req.url, `https://${host || AUTH}`); } catch { return (t.outcome = 'refused'), send(res, 400, 'Bad request', 'text/plain'); }
-  const release = await admit(req, host);
+  const cfg = C;   // one config for the whole request, whatever a reload does meanwhile
+  if (cfg.sites.has(host)) routedBy.set(req, cfg.sites.get(host));
+  const release = await admit(req, host, cfg);
   // Gone while the count was being asked for: nothing would ever give the slot back.
   if (req.socket.destroyed) { release?.(); return; }
   if (!release) {
@@ -1534,10 +1604,11 @@ const server = http.createServer(async (req, res) => {
   }
   res.once('close', release);
   try {
-    if (anubis?.hosts.has(host) && await anubisGate(req, res, url, host, t)) return;
+    if (cfg.anubis?.hosts.has(host) && await anubisGate(req, res, url, host, t, cfg)) return;
     if (host === AUTH) { t.outcome = 'portal'; return await portal(req, res, url); }
     if (api && host === API) { t.outcome = 'api'; return await api.handle(req, res, url, t); }
-    if (SITES.has(host)) return await site(req, res, url, host);
+    const sitecfg = cfg.sites.get(host);
+    if (sitecfg) return await site(req, res, url, host, sitecfg);
     t.outcome = 'unknown_host';
     send(res, 404, `Nothing is published at ${host}.`, 'text/plain');
   } catch (e) {
@@ -1566,14 +1637,15 @@ server.on('upgrade', async (req, socket, head) => {
   const written = socket.bytesWritten;
   socket.once('close', () => logged(req, host, { websocket: true, status: t.status ?? 0, bytes: socket.bytesWritten - written }));
   try {
-    const sitecfg = SITES.get(host);
+    const sitecfg = C.sites.get(host);
+    if (sitecfg) routedBy.set(req, sitecfg);
     if (!sitecfg || !originForm(req)) { t.outcome = sitecfg ? 'refused' : 'unknown_host'; return socket.destroy(); }
     if (smuggledBody(req, true)) {
       t.outcome = 'refused'; t.status = 400;
       socket.end('HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\n\r\n');
       return;
     }
-    const release = await admit(req, host);
+    const release = await admit(req, host, { sites: new Map([[host, sitecfg]]) });
     if (socket.destroyed) { release?.(); return; }
     if (!release) {
       t.outcome = 'rate_limited'; t.status = 429;
@@ -1633,7 +1705,8 @@ for (const sig of ['SIGTERM', 'SIGINT']) {
     server.closeIdleConnections?.();
     const bye = () => process.exit(0);
     setTimeout(bye, 8000).unref();
+    configWatch.close();
     Promise.allSettled([state.close(), shared.close()]).then(bye);
   });
 }
-server.listen(CFG.port, BIND, () => log(`sphere-auth on ${BIND}:${CFG.port} (data: ${DATA_DIR}, store: ${state.backend.name}, shared: ${shared.remote ? 'redis' : 'memory'}, GitHub ${github() ? 'ready' : 'NOT set up'}, Discord ${discordReady() ? 'ready' : 'off'})`));
+server.listen(C.port, BIND, () => log(`sphere-auth on ${BIND}:${C.port} (data: ${DATA_DIR}, store: ${state.backend.name}, shared: ${shared.remote ? 'redis' : 'memory'}, GitHub ${github() ? 'ready' : 'NOT set up'}, Discord ${discordReady() ? 'ready' : 'off'})`));

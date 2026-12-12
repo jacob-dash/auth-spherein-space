@@ -475,7 +475,10 @@ asks `/healthz` with `Host: <authHost>` (the portal answers it only under its ow
 
 The gateway runs as several replicas when given PostgreSQL, Redis and a shared signing key. Points to keep:
 
-- The config is read only at start: roll the pods after editing it.
+- The config file is watched and reloaded within a few seconds of a change (checked with the same code as at
+  start; a bad file is refused and the running config kept). `port`, `domain`, `authHost`, `apiHost` and
+  `requestLog` still need a restart. The portal's `/healthz` shows `config.rev`, `config.error` and
+  `config.needs_restart`, so two pods on different configs show there.
 - Set `SPHERE_AUTH_TRUSTED_PROXIES` to the addresses the tunnel connector reaches the pods from.
 - Use the portal's `/healthz` (with the auth host as `Host`) as the readiness probe.
 - Make enrolment links from inside a pod: `kubectl exec <gateway-pod> -- node scripts/enroll.mjs`.

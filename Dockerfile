@@ -37,3 +37,7 @@ HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
   CMD node -e "const c=JSON.parse(require('fs').readFileSync(process.env.SPHERE_AUTH_CONFIG));require('http').get({host:(process.env.SPHERE_AUTH_BIND||'0.0.0.0')==='0.0.0.0'?'127.0.0.1':process.env.SPHERE_AUTH_BIND,port:c.port,path:'/healthz',headers:{host:c.authHost},timeout:2500},r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"
 # --experimental-sqlite is a no-op where node:sqlite needs no flag; it keeps one command for every Node 22.
 CMD ["node", "--experimental-sqlite", "--disable-warning=ExperimentalWarning", "src/server.js"]
+# Build identity for /healthz (scripts/build.sh in sphere-server/k8s passes it). It changes with every build, so it
+# comes last and busts no cached layer.
+ARG SPHERE_BUILD
+ENV SPHERE_BUILD=$SPHERE_BUILD

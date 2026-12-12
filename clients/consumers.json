@@ -43,6 +43,14 @@
     { "file": "rust/sphere_kit.rs", "dest": "vpn-spherein-space/rust/src/sphere_kit.rs" },
     { "file": "rust/sphere_kit.rs", "dest": "Zenith/panel/src/sphere_kit.rs" },
     { "file": "rust/sphere_kit.rs", "dest": "Zenith/partychat/src/sphere_kit.rs" },
+    { "file": "rust/sphere_build.rs", "dest": "Flights/rust/app/src/sphere_build.rs" },
+    { "file": "rust/sphere_build.rs", "dest": "Hytale-V/meridian/orbi/src/sphere_build.rs" },
+    { "file": "rust/sphere_build.rs", "dest": "Hytale-V/meridian/proxy/rust/src/sphere_build.rs" },
+    { "file": "rust/sphere_build.rs", "dest": "music-spherein-space/src/sphere_build.rs" },
+    { "file": "rust/sphere_build.rs", "dest": "relays-spherein-space/src/sphere_build.rs" },
+    { "file": "rust/sphere_build.rs", "dest": "vpn-spherein-space/rust/src/sphere_build.rs" },
+    { "file": "rust/sphere_build.rs", "dest": "Zenith/panel/src/sphere_build.rs" },
+    { "file": "rust/sphere_build.rs", "dest": "Zenith/partychat/src/sphere_build.rs" },
     { "file": "rust/sphere_pg.rs", "dest": "Zenith/upstream/rust/app/src/sphere_pg.rs" },
     { "file": "rust/sphere_gamedb.rs", "dest": "Zenith/upstream/rust/app/src/sphere_gamedb.rs" },
     { "file": "rust/sphere_pg.rs", "dest": "Zenith/panel/src/sphere_pg.rs" },
@@ -50,6 +58,10 @@
     { "file": "rust/sphere_pg.rs", "dest": "Hytale-V/meridian/orbi/src/sphere_pg.rs" },
     { "file": "rust/sphere_gamedb.rs", "dest": "Hytale-V/meridian/orbi/src/sphere_gamedb.rs" },
     { "file": "rust/sphere_pg.rs", "dest": "Hytale-V/meridian/proxy/rust/src/sphere_pg.rs" },
-    { "file": "rust/sphere_gamedb.rs", "dest": "Hytale-V/meridian/proxy/rust/src/sphere_gamedb.rs" }
+    { "file": "rust/sphere_gamedb.rs", "dest": "Hytale-V/meridian/proxy/rust/src/sphere_gamedb.rs" },
+    { "file": "rust/sphere_build.rs", "dest": "spherein-space/server/src/sphere_build.rs" },
+    { "file": "rust/sphere_build.rs", "dest": "sphere-metrics/src/sphere_build.rs" },
+    { "file": "rust/sphere_build.rs", "dest": "sphere-run/src/sphere_build.rs" },
+    { "file": "sphere_kit.py", "dest": "doujinvault/server/sphere_kit.py" }
   ]
 }
