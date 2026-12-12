@@ -46,33 +46,50 @@ const iso = (t) => (t ? new Date(t).toISOString() : null);
 const round = (n, d = 1) => (Number.isFinite(n) ? Math.round(n * 10 ** d) / 10 ** d : null);
 
 export function createApi({ host, authOrigin, sites, state, limits, addrKey, allowed, probe, dataDir, onEvent, root, log, games: gamesCfg, assertFor, sources }) {
-  // ---------- games: player data read from the proxies' stats files (src/games.js) ----------
-  const games = createGames(gamesCfg, { log });
-  // ---------- apps: flights, music, manga, west, vpn, status page, metrics (src/apps.js) ----------
-  const apps = createApps({ sites, assertFor, sources, log });
-
-  // ---------- services ----------
-  // The sites the portal shows, plus the portal itself. id = first label of the host
-  // ("home" for the bare domain).
-  const services = sites.filter((s) => !s.hidden).map((s) => {
-    const h = s.host.toLowerCase(), label = h.split('.')[0];
-    return { id: h.split('.').length <= 2 ? 'home' : label, name: s.name, description: s.description || null, host: h, site: s,
-      access: s.mode === 'public' ? 'public' : s.mode === 'sso' ? 'open' : 'private' };
-  });
-  const byId = new Map(services.map((s) => [s.id, s]));
-  const idOfHost = new Map(services.map((s) => [s.host, s.id]));
+  // Everything below that comes from the config (the sites, the game databases, the app
+  // sources) is made by derive() and can be replaced on a config reload: prepareConfig() builds
+  // a new set (and throws if it can't), and the function it returns swaps it in at once.
+  // Traffic, uptime rings of services that stay, and the recent error/slow rows are kept.
   const authHost = new URL(authOrigin).hostname;
-  idOfHost.set(authHost, 'auth');
-  idOfHost.set(host, 'api');
-
-  // ---------- uptime: one sample per service per minute, kept 24 h in fixed rings ----------
   const MIN = 60e3, RING = 1440;
-  const rings = new Map(services.map((s) => [s.id, { at: new Float64Array(RING), ms: new Int32Array(RING) }]));   // ms: -1 down
+  function derive(sites, gamesCfg, sources, old = null) {
+    // ---------- games: player data read from the proxies' stats files (src/games.js) ----------
+    // The same section again keeps its database pools.
+    const gamesKey = JSON.stringify(gamesCfg ?? null);
+    const games = old && old.gamesKey === gamesKey ? old.games : createGames(gamesCfg, { log });
+    // ---------- apps: flights, music, manga, west, vpn, status page, metrics (src/apps.js) ----------
+    const apps = createApps({ sites, assertFor, sources, log });
+    // ---------- services ----------
+    // The sites the portal shows, plus the portal itself. id = first label of the host
+    // ("home" for the bare domain).
+    const services = sites.filter((s) => !s.hidden).map((s) => {
+      const h = s.host.toLowerCase(), label = h.split('.')[0];
+      return { id: h.split('.').length <= 2 ? 'home' : label, name: s.name, description: s.description || null, host: h, site: s,
+        access: s.mode === 'public' ? 'public' : s.mode === 'sso' ? 'open' : 'private' };
+    });
+    const byId = new Map(services.map((s) => [s.id, s]));
+    const idOfHost = new Map(services.map((s) => [s.host, s.id]));
+    idOfHost.set(authHost, 'auth');
+    idOfHost.set(host, 'api');
+    // uptime: one sample per service per minute, kept 24 h in fixed rings
+    const rings = new Map(services.map((s) => [s.id, old?.rings.get(s.id) || { at: new Float64Array(RING), ms: new Int32Array(RING) }]));   // ms: -1 down
+    return { games, gamesKey, apps, services, byId, idOfHost, rings };
+  }
+  let { games, gamesKey, apps, services, byId, idOfHost, rings } = derive(sites, gamesCfg, sources);
+  let SECTIONS;
+  const sectionsOf = (a) => ({ status: SECTIONS_STATUS, ...a.sections });
+  function prepareConfig({ sites: s2, games: g2, sources: src2 }) {
+    const d = derive(s2, g2, src2, { games, gamesKey, rings });
+    const sections = sectionsOf(d.apps);
+    return () => { ({ games, gamesKey, apps, services, byId, idOfHost, rings } = d); SECTIONS = sections; };
+  }
+
+  // ---------- uptime ----------
   const started = Date.now();
   async function sample() {
-    const now = Date.now(), slot = Math.floor(now / MIN);
+    const now = Date.now(), slot = Math.floor(now / MIN), rs = rings;   // the rings of these services, even if a reload swaps them meanwhile
     await Promise.all(services.map(async (s) => {
-      const r = await probe(s.site), ring = rings.get(s.id), i = slot % RING;
+      const r = await probe(s.site), ring = rs.get(s.id), i = slot % RING;
       ring.at[i] = slot; ring.ms[i] = r.up ? Math.min(r.ms, 2 ** 30) : -1;
     }));
   }
@@ -83,6 +100,7 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
   function uptime(id, since) {
     const ring = rings.get(id), from = Math.floor(since / MIN);
     let up = 0, n = 0, ms = 0;
+    if (!ring) return { n: 0, pct: null, avg: null };   // a service a reload just removed
     for (let i = 0; i < RING; i++) {
       if (!ring.at[i] || ring.at[i] < from) continue;
       n++;
@@ -92,6 +110,7 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
   }
   function uptimeSeries(id, stepMs) {
     const ring = rings.get(id), now = Date.now(), out = new Map();
+    if (!ring) return [];
     for (let i = 0; i < RING; i++) {
       const at = ring.at[i] * MIN;
       if (!ring.at[i] || at < now - DAY) continue;
@@ -395,13 +414,11 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
   // same time and has SECTION_MS to answer; a part that fails or is late is listed under
   // `unavailable` with its error instead of failing the whole answer (and never shows old data).
   const SECTION_MS = 8000;
-  const SECTIONS = {
-    status: { scope: 'health', run: async () => {
-      await refresh();
-      return { ...overall(), down_now: services.filter((s) => live.get(s.id)?.status === 'down').map((s) => s.id) };
-    } },
-    ...apps.sections,
-  };
+  const SECTIONS_STATUS = { scope: 'health', run: async () => {
+    await refresh();
+    return { ...overall(), down_now: services.filter((s) => live.get(s.id)?.status === 'down').map((s) => s.id) };
+  } };
+  SECTIONS = sectionsOf(apps);
   async function summary(k, u) {
     const want = u.searchParams.get('only');
     const names = want ? want.split(',').map((s) => s.trim()).filter(Boolean) : Object.keys(SECTIONS);
@@ -615,5 +632,5 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
     return a;
   }
 
-  return { handle };
+  return { handle, prepareConfig };
 }

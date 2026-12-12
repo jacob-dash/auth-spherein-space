@@ -1,0 +1,21 @@
+#!/bin/sh
+# Pre-push check: the whole test suite before anything leaves this machine.
+# npm test already includes the clients/ drift check (test/clients.test.js runs clients:check).
+# Enable once per clone: git config privacy-guard.localhooks .githooks
+# (the global privacy-guard hook runs first, then chains here). Skip: SPHERE_CHECKS=off git push
+# The ref list on stdin is not needed.
+if [ "${SPHERE_CHECKS:-on}" = "off" ]; then
+  echo "pre-push: checks skipped (SPHERE_CHECKS=off)" >&2
+  exit 0
+fi
+cd "$(git rev-parse --show-toplevel)" || exit 1
+log=$(mktemp) || exit 1
+start=$(date +%s)
+if ! npm test >"$log" 2>&1; then
+  tail -n 40 "$log" >&2
+  echo "pre-push: npm test failed (full output: $log); push stopped" >&2
+  exit 1
+fi
+rm -f "$log"
+echo "pre-push: npm test passed in $(( $(date +%s) - start )) s" >&2
+exit 0
