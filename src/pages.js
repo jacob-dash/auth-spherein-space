@@ -242,6 +242,13 @@ export function portalPage() {
         <button class="btn sm ghost danger" id="logout-all">Sign out everywhere</button></span></div>
       <div class="panel"><ul class="rows" id="sessions"></ul></div>
     </section>
+
+    <section id="signins-section" hidden>
+      <div class="sec-head"><h2>Sign-in activity</h2>
+        <span class="sec-actions"><span class="muted" id="signins-sub"></span>
+        <button class="btn sm ghost" id="signins-more" hidden>Show all</button></span></div>
+      <div class="panel"><ul class="rows" id="signins"></ul></div>
+    </section>
     </div>
     </div>
 

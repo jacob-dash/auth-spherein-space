@@ -17,6 +17,9 @@
     plus: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
     person: '<svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>',
     code: '<svg viewBox="0 0 24 24"><path d="m8 7-5 5 5 5M16 7l5 5-5 5"/></svg>',
+    cross: '<svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg>',
+    clock: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>',
+    lock: '<svg viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="10" rx="2"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5"/></svg>',
     link: '<svg viewBox="0 0 24 24"><path d="M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1 1"/><path d="M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1"/></svg>',
   };
 
@@ -571,6 +574,35 @@
     $('logout-all').hidden = me.sessions.length < 2 || !me.manage;
   }
 
+  // ---------- sign-in activity ----------
+  // Every sign-in attempt the gateway logged for this account (and those that named none):
+  // the newest few, or all the portal was given.
+  let signinsAll = false;
+  function renderSignins() {
+    $('signins-section').hidden = !me.manage;
+    if (!me.manage) return;
+    const list = me.signins || [], ul = $('signins'), short = 5;
+    const failed = me.signinsFailed || 0;
+    $('signins-sub').textContent = failed ? `${failed} failed in the last 24 h` : '';
+    $('signins-sub').classList.toggle('bad', failed > 0);
+    $('signins-more').hidden = list.length <= short;
+    $('signins-more').textContent = signinsAll ? 'Show fewer' : 'Show all';
+    ul.classList.toggle('scroll', signinsAll);
+    if (!list.length) { ul.innerHTML = '<li class="empty">No sign-ins logged yet. Every attempt from now on shows here, failed ones too.</li>'; return; }
+    const names = Object.fromEntries(me.sites.map((s) => [s.host, s.name]));
+    const flags = { new_address: 'New address', locked_address: 'Address locked out', locked_account: 'Account locked out', cross_site: 'Loaded by another site' };
+    ul.innerHTML = (signinsAll ? list : list.slice(0, short)).map((e) => {
+      const bad = e.outcome === 'failure' || e.outcome === 'blocked';
+      const icon = e.outcome === 'success' ? I.check : e.outcome === 'pending' ? I.clock : e.outcome === 'blocked' ? I.lock : I.cross;
+      const chips = (e.flags || []).map((f) => `<span class="chip${f === 'new_address' ? ' accent' : f === 'cross_site' ? '' : ' bad'}">${esc(flags[f] || f)}</span>`).join(' ');
+      const where = [e.ip, e.country].filter(Boolean).join(' ');
+      const detail = [e.method, e.user, e.device, where, e.site && 'for ' + (names[e.site] || e.site), ago(e.at)].filter(Boolean);
+      return `<li><span class="row-icon${bad ? ' bad' : ''}">${icon}</span>
+        <span class="row-text"><b>${esc(e.what)}${bad && e.reason ? ': ' + esc(e.reason) : ''} ${chips}</b>
+          <span>${detail.map(esc).join(' · ')}</span></span></li>`;
+    }).join('');
+  }
+
   async function load() {
     const r = await fetch('/api/me');
     if (r.status === 401) return location.replace('/login');
@@ -578,7 +610,7 @@
     $('who').textContent = me.login;
     $('avatar').src = me.avatar;
     $('me').hidden = false;
-    renderSetup(); renderSites(); renderPasses(); renderPeople(); renderApiKeys(); renderKeys(); renderSessions();
+    renderSetup(); renderSites(); renderPasses(); renderPeople(); renderApiKeys(); renderKeys(); renderSessions(); renderSignins();
     document.querySelector('main').removeAttribute('aria-busy');
     if (!loaded) { loaded = true; tvFocus(); }
   }
@@ -589,6 +621,7 @@
     $('pass-add').onclick = () => passDialog();
     $('person-add').onclick = () => personDialog();
     $('apikey-add').onclick = () => apikeyDialog();
+    $('signins-more').onclick = () => { signinsAll = !signinsAll; renderSignins(); };
     $('logout').onclick = () => post('/logout').then(() => location.replace('/login'));
     $('logout-all').onclick = () => ask({
       title: 'Sign out everywhere?', ok: 'Sign out all', danger: true,

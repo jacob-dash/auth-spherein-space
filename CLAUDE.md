@@ -48,6 +48,23 @@ secrets) are in the owner's private notes (SPHERE.md), not here.
   the reload path. `test/config.test.js` covers reloads.
 - api.spherein.space `/healthz` stays exactly `{"ok":true}` (public and documented that way).
 
+## Sign-in log, lockout and alerts
+- `src/security.js` is the one place that records sign-in attempts (store kind `signins`), counts failures per
+  address and per account, slows and locks, and raises alerts. A new sign-in path must call `security.check`
+  before its work and `failed(...)` / `security.success(...)` after it; never count failures anywhere else.
+- Thresholds are `"security"` in the config (`SECURITY_DEFAULTS` in `src/config.js`, hot-reloaded).
+- Read the log with `npm run signins -- [--failed] [--since 7d] [--user x] [--ip a] [--json]` (read-only).
+- Alerts go to the log as `ALERT ...` and, when `SPHERE_AUTH_ALERT_OUTBOX` names a folder, as a `msg-*.json`
+  file there. An account lock must stay impossible for a stranger to cause (it needs a passed first step or a
+  known key id), it holds back only sign-ins that start with GitHub or Discord (`ACCOUNT_HELD`; the key alone
+  is never held by it), and the enrolment link must stay usable while anything is locked. A failure a browser
+  sent on behalf of another site's page (`crossSiteFetch`: Sec-Fetch-Dest other than a document) is logged with
+  the flag `cross_site` and never counted, so no page can lock its visitors' addresses out; keep that true for
+  new paths. An address has three counts (`classOf`): sign-in attempts lock; wrong links (guest links, invites,
+  OAuth callbacks nothing started) and wrong enrolment links only slow down and alert, each in its own count, so
+  a neighbour on a shared public address can lock nobody out of signing in or recovery. Give a new failure path
+  a `method` (and `check(req, { method })` before it) so it lands in the right count.
+
 ## Deploying
 - The live gateway runs in the k3s cluster (2 replicas). Code changes deploy with
   `scripts/apply-gateway.sh` in the k8s kit (sphere-server/k8s); see the owner's private notes.

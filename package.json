@@ -10,6 +10,7 @@
     "test": "node --experimental-sqlite --disable-warning=ExperimentalWarning --test test/*.test.js",
     "enroll": "node scripts/enroll.mjs",
     "requests": "node scripts/requests.mjs",
+    "signins": "node --experimental-sqlite --disable-warning=ExperimentalWarning scripts/signins.mjs",
     "tunnel:status": "node scripts/tunnel.mjs status",
     "tunnel:cutover": "node scripts/tunnel.mjs cutover",
     "tunnel:rollback": "node scripts/tunnel.mjs rollback",

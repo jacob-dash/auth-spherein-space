@@ -139,8 +139,9 @@ function projectOf(exe) {
   return /^(dist|bin|deploy|release|debug|build)$/i.test(path.basename(dir)) ? path.dirname(dir) : dir;
 }
 
-// Ports listed in SPHERE.md: the first column of the port map table ("3000/3001", "5520-5539 (UDP)")
-// and the "Taken, don't reuse:" line.
+// Ports listed in the notes: the first column of the port table ("3000/3001", "5520-5539 (UDP)")
+// and the "Taken, don't reuse:" line. The table sits under a "Port map" or "Ports" heading, in
+// SPHERE.md or (since the notes were split into topic files) in sphere/ports.md: `noteFiles`.
 export function takenPorts(md) {
   const out = new Set();
   const addSpec = (s) => {
@@ -150,7 +151,7 @@ export function takenPorts(md) {
     }
   };
   const lines = md.split(/\r?\n/);
-  const start = lines.findIndex((l) => /^#+\s*Port map/i.test(l));
+  const start = lines.findIndex((l) => /^#+\s*(Port map|Ports)\b/i.test(l));
   if (start >= 0) {
     for (let i = start + 1; i < lines.length && !/^#+\s/.test(lines[i]); i++) {
       const l = lines[i];
@@ -161,6 +162,11 @@ export function takenPorts(md) {
     }
   }
   return out;
+}
+
+// The notes files that may hold the port table: SPHERE.md and its ports topic file.
+export function noteFiles(sphereMd) {
+  return [sphereMd, path.join(path.dirname(sphereMd), 'sphere', 'ports.md')].filter((x) => fs.existsSync(x));
 }
 
 export function listeningPorts(netstat) {
@@ -395,7 +401,7 @@ async function main(argv) {
   const existing = services.find((s) => s.id === o.id);
   if (existing?.project && !o.projectGiven && !o.exe) o.project = existing.project;
   const netstat = execFileSync('netstat', ['-ano', '-p', 'TCP'], { encoding: 'utf8' });
-  const problems = portProblems(o.port, { listening: listeningPorts(netstat), taken: takenPorts(fs.existsSync(SPHERE_MD) ? readText(SPHERE_MD) : ''),
+  const problems = portProblems(o.port, { listening: listeningPorts(netstat), taken: takenPorts(noteFiles(SPHERE_MD).map(readText).join('\n')),
     sites, services, host, id: o.id, forcePort: o.forcePort });
   if (problems.length) { say(1, `port ${o.port} refused: ${problems.join('; ')}`); process.exitCode = 1; return; }
   say(1, `port ${o.port} is free`);

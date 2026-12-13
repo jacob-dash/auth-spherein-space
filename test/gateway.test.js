@@ -12,7 +12,7 @@ import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const AUTH = 'auth.test.local', ENF = 'enf.test.local', SSO = 'sso.test.local', PANEL = 'panel.test.local', DOWN = 'down.test.local';
+const AUTH = 'auth.test.local', ENF = 'enf.test.local', SSO = 'sso.test.local', PANEL = 'panel.test.local', DOWN = 'down.test.local', PASS = 'pass.test.local';
 const HWK = 'hwk.test.local';   // requireAmr ["hwk"]
 const BRIDGE = '/bridge/' + 'K'.repeat(30);   // a secret open path in its openFile
 const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
@@ -69,12 +69,19 @@ before(async () => {
   fs.writeFileSync(path.join(dir, 'hwk-open.json'), JSON.stringify({ open: [BRIDGE] }));
   fs.writeFileSync(path.join(dir, 'discord.json'), JSON.stringify({ client_id: 'dc-client', client_secret: 'dc-secret' }));
   fs.writeFileSync(cfg, JSON.stringify({ domain: 'test.local', authHost: AUTH, apiHost: API, apiSources: { metrics: { url: up }, newsmap: { url: up, host: 'newsmap.test.local' }, threads: { url: up } }, port: gwPort, sessionDays: 14, allowedGithubIds: [1], discordOwners: { 999: '1', 888: '2' },
+    // Every test here shares this one gateway and mostly one address, and many end in a refusal:
+    // the lockout is tested on its own (test/security.test.js, test/scale.test.js), not tripped over here.
+    security: { lockAfter: 200, slowMs: 0 },
     sites: [{ host: ENF, name: 'Enf', upstream: up, mode: 'enforce', open: ['/pub/icon.png', '/static/open.js'], guests: true },
       { host: SSO, name: 'Sso', upstream: up, mode: 'sso', guests: true },
       { host: PANEL, name: 'Panel', upstream: up, mode: 'enforce', assertion: 'v2' },
       { host: HWK, name: 'Hwk', upstream: up, mode: 'enforce', assertion: 'v2', requireAmr: ['hwk'], guests: true,
         login: ['/login'], open: ['/pub/icon.png'], openFile: path.join(dir, 'hwk-open.json') },
-      { host: DOWN, name: 'Down', upstream: `http://127.0.0.1:${await freePort()}`, mode: 'public' }] }));
+      { host: DOWN, name: 'Down', upstream: `http://127.0.0.1:${await freePort()}`, mode: 'public' },
+      // The Sphere hub's shape: open to its game clients and keyed callers, owner-only dashboard, its own
+      // X-Sphere-* credentials let through.
+      { host: PASS, name: 'Pass', upstream: up, mode: 'sso', requireAmr: ['hwk'], login: ['/login'],
+        passHeaders: ['X-Sphere-Key', 'X-Sphere-Fleet', 'X-Sphere-Client'] }] }));
   const now = Date.now(), session = (amr) => ({ userId: '1', login: 't', amr, createdAt: now, seenAt: now, expiresAt: now + 86400e3, ua: '' });
   fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({
     users: { 1: { login: 't', webauthnId: 'AAAAAAAAAAAAAAAAAAAAAA' } },
@@ -169,10 +176,79 @@ test('spoofed forwarding and identity headers never reach a site', async () => {
   for (const h of ['forwarded', 'x_sphere_user', 'x-sphere-user', 'x-sphere-auth']) assert.equal(seen[h], undefined, h);
 });
 
+test('passHeaders lets a site keep its own X-Sphere-* credentials, never the gateway\'s', async () => {
+  const sent = { 'x-sphere-key': 'k1', 'X-Sphere-Fleet': 'f1', 'x-sphere-client': 'c1', 'x-sphere-other': 'no',
+    x_sphere_key: 'no', 'x-sphere-auth': 'forged', 'x-sphere-user': 'admin' };
+  // Signed out (a game client, the manager with its key): the three listed headers arrive, nothing else of x-sphere-*.
+  const seen = JSON.parse((await request(PASS, '/echo', { headers: sent })).body);
+  assert.equal(seen['x-sphere-key'], 'k1');
+  assert.equal(seen['x-sphere-fleet'], 'f1');
+  assert.equal(seen['x-sphere-client'], 'c1');
+  for (const h of ['x-sphere-other', 'x_sphere_key', 'x-sphere-auth', 'x-sphere-user']) assert.equal(seen[h], undefined, h);
+  // Signed in with a key: the gateway's assertion rides along with the site's own header, the forged one is gone.
+  const own = JSON.parse((await request(PASS, '/echo', { headers: { ...sent, cookie: `__Secure-sphere=${TOKENS.key}` } })).body);
+  assert.match(own['x-sphere-auth'], /^v2\./);
+  assert.equal(own['x-sphere-user'], 't');
+  assert.equal(own['x-sphere-key'], 'k1');
+  // A device-code session does not count on a requireAmr site: signed out, no assertion, key still through.
+  const dev = JSON.parse((await request(PASS, '/echo', { headers: { ...sent, cookie: `__Secure-sphere=${TOKENS.device}` } })).body);
+  assert.equal(dev['x-sphere-auth'], undefined);
+  assert.equal(dev['x-sphere-key'], 'k1');
+  // Without the option the same headers vanish (the test above covers x-sphere-user/auth).
+  assert.equal(JSON.parse((await request(SSO, '/echo', { headers: { 'x-sphere-key': 'k1' } })).body)['x-sphere-key'], undefined);
+  // Its own sign-in path goes to the portal while signed out; the API-shaped paths pass through.
+  const login = await request(PASS, '/login?next=%2Fv2', { headers: { accept: 'text/html' } });
+  assert.equal(login.status, 303);
+  assert.match(login.headers.location, new RegExp(`^https://${AUTH}/login\\?rd=`));
+  assert.equal((await request(PASS, '/api/policy')).status, 200);
+});
+
 test('a site cannot set the portal cookie, and gets HSTS', async () => {
   const r = await request(SSO, '/cookie');
   assert.deepEqual(r.headers['set-cookie'], ['keep=1; Path=/']);
   assert.match(r.headers['strict-transport-security'], /includeSubDomains/);
+});
+
+test('every cookie the portal sets is Secure, HttpOnly and SameSite, under a __Host- or __Secure- name', async () => {
+  const set = [
+    ...(await request(AUTH, '/device/start', { headers: { 'cf-connecting-ip': '198.51.100.40' } })).headers['set-cookie'],
+    ...(await request(AUTH, '/webauthn/login/options', { method: 'POST', body: '{}', headers: { origin: `https://${AUTH}`, 'content-type': 'application/json' } })).headers['set-cookie'],
+    ...(await post('/logout', {}, TOKENS.ended)).headers['set-cookie'],
+  ];
+  assert.deepEqual(set.map((c) => c.split('=')[0]).sort(), ['__Host-sphere-device', '__Host-sphere-flow', '__Secure-sphere']);
+  for (const c of set) {
+    const attrs = c.split(';').slice(1).map((a) => a.trim().toLowerCase());
+    for (const need of ['secure', 'httponly', 'samesite=lax', 'path=/']) assert.ok(attrs.includes(need), `${need} missing: ${c}`);
+    // __Host- cookies stay on the portal's own host; only the session is shared with the sites
+    assert.equal(attrs.some((a) => a.startsWith('domain=')), c.startsWith('__Secure-sphere='), c);
+  }
+});
+
+test('the portal\'s pages carry the security headers, on errors and refusals too', async () => {
+  const answers = [await request(AUTH, '/login'), await request(AUTH, '/api/me'), await request(AUTH, '/nothing-here'),
+    await request(AUTH, '/logout', { method: 'POST', headers: { origin: 'https://evil.example' } })];
+  assert.deepEqual(answers.map((r) => r.status), [200, 401, 401, 403]);
+  for (const r of answers) {
+    const h = r.headers;
+    assert.match(h['strict-transport-security'], /max-age=31536000; includeSubDomains/);
+    assert.equal(h['x-content-type-options'], 'nosniff');
+    assert.equal(h['x-frame-options'], 'DENY');
+    assert.equal(h['referrer-policy'], 'same-origin');
+    assert.equal(h['cross-origin-opener-policy'], 'same-origin');
+    assert.equal(h['cross-origin-resource-policy'], 'same-site');
+    assert.equal(h['cache-control'], 'no-store');
+    for (const part of ["default-src 'self'", "object-src 'none'", "frame-ancestors 'none'", "base-uri 'none'", "form-action 'self' https://github.com"]) {
+      assert.ok(h['content-security-policy'].includes(part), `${part} missing from the CSP`);
+    }
+    assert.doesNotMatch(h['content-security-policy'], /unsafe-inline|unsafe-eval/);
+    // security keys and passkeys stay usable on the portal itself; nothing else is
+    assert.match(h['permissions-policy'], /publickey-credentials-get=\(self\), publickey-credentials-create=\(self\)/);
+    assert.match(h['permissions-policy'], /camera=\(\), microphone=\(\), geolocation=\(\)/);
+  }
+  // a site's own Permissions-Policy and CORP are its business: the gateway adds none there
+  const site = await request(SSO, '/x');
+  assert.equal(site.headers['permissions-policy'], undefined);
+  assert.equal(site.headers['cross-origin-resource-policy'], undefined);
 });
 
 test('one address cannot fill the device-code table', async () => {
@@ -750,7 +826,7 @@ test('health and traffic answers carry no upstream addresses, ports or paths', a
   const svc = await api('/v1/services', bearer(k));
   assert.equal(svc.status, 200);
   const list = JSON.parse(svc.body).services;
-  assert.deepEqual(list.map((s) => s.id).sort(), ['down', 'enf', 'hwk', 'panel', 'sso']);
+  assert.deepEqual(list.map((s) => s.id).sort(), ['down', 'enf', 'hwk', 'panel', 'pass', 'sso']);
   assert.equal(list.find((s) => s.id === 'down').status, 'down');
   assert.equal(list.find((s) => s.id === 'enf').access, 'private');
   assert.ok(!svc.body.includes('127.0.0.1') && !svc.body.includes('upstream'));

@@ -27,6 +27,32 @@ export const RESTART_ONLY = ['port', 'domain', 'authHost', 'apiHost', 'requestLo
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 export const revOf = (text) => crypto.createHash('sha256').update(text).digest('hex').slice(0, 12);
 
+// "security": failed sign-ins, per address and per account (src/security.js). All optional:
+//   windowMinutes  how long a failure counts (15)
+//   slowAfter      failures after which every further try waits: slowMs, doubling, 8 s at most (2, 1000)
+//   lockAfter      failures that lock the address or the account out (5)
+//   lockMinutes    how long, for the first, second and later lockouts within a day ([15, 60, 240])
+//   alertAfter     failures that raise an alert (3)
+//   alertNewAddress  an alert when an owner or a member signs in from an address new to them (true)
+export const SECURITY_DEFAULTS = { windowMinutes: 15, slowAfter: 2, slowMs: 1000, lockAfter: 5, lockMinutes: [15, 60, 240],
+  alertAfter: 3, alertNewAddress: true };
+function securitySettings(given) {
+  if (given === undefined || given === null) return { ...SECURITY_DEFAULTS };
+  if (typeof given !== 'object' || Array.isArray(given)) throw new Error('"security" must be an object');
+  const s = { ...SECURITY_DEFAULTS, ...given };
+  for (const k of Object.keys(given)) if (!(k in SECURITY_DEFAULTS)) throw new Error(`security.${k} is not a setting`);
+  for (const k of ['windowMinutes', 'lockAfter', 'alertAfter', 'slowAfter']) {
+    if (!Number.isInteger(s[k]) || s[k] < 1 || s[k] > 10000) throw new Error(`security.${k} must be a whole number of 1 or more`);
+  }
+  if (!Number.isInteger(s.slowMs) || s.slowMs < 0 || s.slowMs > 8000) throw new Error('security.slowMs must be 0 to 8000');
+  if (!Array.isArray(s.lockMinutes) || !s.lockMinutes.length || s.lockMinutes.length > 10
+      || !s.lockMinutes.every((m) => Number.isFinite(m) && m > 0 && m <= 7 * 1440)) {
+    throw new Error('security.lockMinutes must be a list of minutes, e.g. [15, 60, 240]');
+  }
+  if (typeof s.alertNewAddress !== 'boolean') throw new Error('security.alertNewAddress must be true or false');
+  return s;
+}
+
 // The parsed, checked config and everything derived from it. Throws with a plain message on
 // anything the gateway cannot run with. `pinned`: the running raw config, whose RESTART_ONLY
 // fields win over the file's (see above). `notes` collects harmless remarks for the log.
@@ -90,6 +116,17 @@ export function buildConfig(text, { pinned = null } = {}) {
       notes.push(`${s.host}: "requireAmr" set, so "guests" is ignored`);
     }
     if (s.openFile !== undefined && (typeof s.openFile !== 'string' || !s.openFile)) throw new Error(`${host}: "openFile" must be a file name`);
+    // "passHeaders": X-Sphere-* request headers this site's own clients send it and the gateway must let
+    // through (the Sphere hub's X-Sphere-Key, X-Sphere-Fleet and X-Sphere-Client credentials). Every other
+    // x-sphere-* header a visitor sends is still deleted, and the two the gateway itself sets
+    // (X-Sphere-Auth, X-Sphere-User) can never be listed: a visitor could pose as the gateway with them.
+    if (s.passHeaders !== undefined && !Array.isArray(s.passHeaders)) throw new Error(`${host}: "passHeaders" must be a list`);
+    s.passHeaders = new Set((s.passHeaders || []).map((h) => {
+      const n = String(h).trim().toLowerCase();
+      if (!/^x-sphere-[a-z0-9-]+$/.test(n)) throw new Error(`${host}: passHeaders: "${h}" is not an X-Sphere-* header name`);
+      if (n === 'x-sphere-auth' || n === 'x-sphere-user') throw new Error(`${host}: passHeaders may not list ${h}: the gateway sets that header itself`);
+      return n;
+    }));
     sites.set(host, s);
   }
   // api.<domain>: answered here, not proxied (src/api.js). Optional.
@@ -110,6 +147,7 @@ export function buildConfig(text, { pinned = null } = {}) {
       if (lh !== auth && !sites.has(lh)) throw new Error(`anubis.hosts: ${h} is not a site or the portal`);
     }
   }
+  const security = securitySettings(raw.security);
   const allowed = new Set(raw.allowedGithubIds.map(String));
   // Discord user id -> the owner's GitHub id it stands for. Only an owner can be named here.
   const discordOwners = new Map(Object.entries(raw.discordOwners || {})
@@ -118,7 +156,7 @@ export function buildConfig(text, { pinned = null } = {}) {
   return {
     raw, rev: revOf(String(text)), needsRestart, notes,
     auth, origin: `https://${auth}`, domain, api, port: raw.port,
-    sites, siteList: [...sites.values()], allowed, discordOwners, sessionDays,
+    sites, siteList: [...sites.values()], allowed, discordOwners, sessionDays, security,
     // A device signed in with a code gets a shorter session than a key does: the code can be
     // talked out of you, the key can't.
     deviceSessionDays: Math.min(Number(raw.deviceSessionDays ?? 7), sessionDays),

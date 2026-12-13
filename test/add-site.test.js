@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   addServiceText, addSiteText, appendToArray, listeningPorts, parseArgs, portMapRow, portProblems,
-  renderSite, serviceEntry, siteEntry, takenPorts, taskScript, wrapperVbs,
+  renderSite, serviceEntry, siteEntry, takenPorts, noteFiles, taskScript, wrapperVbs,
 } from '../scripts/add-site.mjs';
 import { normalizeHost, planAdd, withRule, parseArgs as tunnelArgs } from '../scripts/tunnel-add.mjs';
 
@@ -94,8 +94,8 @@ test('takenPorts reads the port map table and the taken line only', () => {
   for (const p of [7777, 5540, 1234, 9999]) assert.ok(!t.has(p), `not ${p}`);
 });
 
-test('takenPorts on the real SPHERE.md includes known ports', { skip: !fs.existsSync(path.join(os.homedir(), '.claude', 'SPHERE.md')) }, () => {
-  const t = takenPorts(fs.readFileSync(path.join(os.homedir(), '.claude', 'SPHERE.md'), 'utf8'));
+test('takenPorts on the real notes includes known ports', { skip: !fs.existsSync(path.join(os.homedir(), '.claude', 'SPHERE.md')) }, () => {
+  const t = takenPorts(noteFiles(path.join(os.homedir(), '.claude', 'SPHERE.md')).map((f) => fs.readFileSync(f, 'utf8')).join('\n'));
   for (const p of [3000, 8700, 8860, 8881, 8998, 59713, 5531]) assert.ok(t.has(p), `has ${p}`);
 });
 
