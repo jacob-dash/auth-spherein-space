@@ -197,7 +197,7 @@ test('a valid edit applies: a new site is routed', async () => {
 
 test('invalid JSON keeps the old config, shows the error once', async () => {
   const good = (await healthz()).config.rev;
-  const before = count(/refused/g);
+  const before = count(/config: rev \w+ refused/g);
   writeConfig('{"domain": "test.local",');
   await until('the error in healthz', async () => (await healthz()).config.error !== null);
   const h = await healthz();
@@ -206,7 +206,8 @@ test('invalid JSON keeps the old config, shows the error once', async () => {
   assert.equal((await request(TWO, '/')).body, 'two');   // still routed by the old config
   writeConfig('{"domain": "test.local",');   // the same bytes again
   await sleep(600);
-  assert.equal(count(/refused/g), before + 1, 'logged once');
+  assert.equal(count(/config: rev \w+ refused/g), before + 1, 'logged once');
+  assert.equal(count(/ALERT Config refused: rev \w+ was not loaded \(not valid JSON/g), 1, 'and alerted once');
 });
 
 test('an invalid entry keeps the old config', async () => {
@@ -224,6 +225,7 @@ test('a restart-only field is logged and keeps its value', async () => {
   const h = await healthz();
   assert.deepEqual(h.config.needs_restart, ['port']);
   assert.match(output, /config: port changed: needs a restart/);
+  assert.match(output, /ALERT Config needs a restart: port changed in rev \w+/);
   assert.match(output, /fields sessionDays/);
   assert.equal((await request(ONE, '/')).body, 'one');   // still on the old port
 });

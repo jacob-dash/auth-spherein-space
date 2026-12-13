@@ -54,7 +54,9 @@ export function smuggledBody(req, upgrade = false) {
   return (cl !== undefined && String(cl).trim() !== '0') || req.headers['transfer-encoding'] !== undefined;
 }
 
-export function proxyHttp(req, res, upstream, extra, fix, obs = {}) {
+// `errorPage(status, code)` (optional) may return { type, body, headers? } for the answer sent
+// when the site cannot be reached; without it, or when it returns null, a line of plain text.
+export function proxyHttp(req, res, upstream, extra, fix, obs = {}, errorPage = null) {
   const { lib, opts } = target(upstream, req);
   const t0 = performance.now();
   const bodiless = BODILESS.has(req.method);
@@ -75,7 +77,15 @@ export function proxyHttp(req, res, upstream, extra, fix, obs = {}) {
   up.on('error', (e) => {
     obs.error ||= e.code || 'upstream_error';
     if (!res.headersSent) {
-      res.writeHead(e.code === 'ETIMEDOUT' ? 504 : 502, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+      const status = e.code === 'ETIMEDOUT' ? 504 : 502;
+      let page = null;
+      try { page = errorPage?.(status, e.code || 'upstream_error') || null; } catch { page = null; }
+      if (page) {
+        res.writeHead(status, { ...page.headers, 'content-type': page.type, 'cache-control': 'no-store' });
+        res.end(req.method === 'HEAD' ? undefined : page.body);
+        return;
+      }
+      res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
       res.end(`The site behind ${req.headers.host} is not answering (${e.code || e.message}).`);
     } else res.destroy();
   });

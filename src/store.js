@@ -49,6 +49,15 @@ export function secret(name) {
 // Several instances must sign with one key (a site verifies with one public key), so
 // SPHERE_AUTH_SIGNING_KEY_FILE may name an Ed25519 private key (PEM, PKCS#8) they all load.
 // Keep that file readable by the gateway only; without it nothing changes.
+//
+// Replacing that key (scripts/rotate-key.mjs): SPHERE_AUTH_ACCEPT_PUBLIC_KEYS_FILE may name PEM
+// public keys the sites must go on accepting besides the one the gateway signs with (the old key
+// while the change settles). They are written after it in signing.pub; the verifiers in clients/
+// accept a signature by any key listed there.
+//
+// `kid`: a short fingerprint of the signing key (the first 16 hex of the SHA-256 of its SPKI DER),
+// shown in /healthz so two instances can be seen to sign with the same key.
+export const keyId = (publicKey) => crypto.createHash('sha256').update(publicKey.export({ type: 'spki', format: 'der' })).digest('hex').slice(0, 16);
 export function signingKeys() {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   const keyFile = process.env.SPHERE_AUTH_SIGNING_KEY_FILE;
@@ -60,8 +69,21 @@ export function signingKeys() {
   } else {
     ({ privateKey, publicKey } = crypto.generateKeyPairSync('ed25519'));
   }
-  writeAtomic('signing.pub', publicKey.export({ type: 'spki', format: 'pem' }));
-  return { privateKey, publicKey };
+  const kid = keyId(publicKey);
+  const accepted = [];
+  const acceptFile = process.env.SPHERE_AUTH_ACCEPT_PUBLIC_KEYS_FILE;
+  if (acceptFile) {
+    const text = fs.readFileSync(acceptFile, 'utf8');
+    for (const block of text.match(/-----BEGIN PUBLIC KEY-----[\s\S]*?-----END PUBLIC KEY-----/g) || []) {
+      const k = crypto.createPublicKey(block);
+      if (k.asymmetricKeyType !== 'ed25519') throw new Error('SPHERE_AUTH_ACCEPT_PUBLIC_KEYS_FILE may hold only Ed25519 public keys');
+      if (keyId(k) !== kid && !accepted.some((a) => keyId(a) === keyId(k))) accepted.push(k);
+    }
+    // The verifiers read at most 8 keys, the signing key first.
+    if (accepted.length > 7) throw new Error('SPHERE_AUTH_ACCEPT_PUBLIC_KEYS_FILE lists more than 7 keys');
+  }
+  writeAtomic('signing.pub', [publicKey, ...accepted].map((k) => k.export({ type: 'spki', format: 'pem' })).join(''));
+  return { privateKey, publicKey, kid, accepted: accepted.map(keyId) };
 }
 
 function oauthApp(name) {
@@ -188,7 +210,8 @@ export class State {
     this.unconfirmed = new Map();   // "kind key" -> { kind, key, value|null }: written here, not yet confirmed by the database
     this.d = Object.fromEntries(KINDS.map((k) => [k, new Map()]));
     // credentials: id -> { id, publicKey, counter, transports, userId, login, name, createdAt, lastUsedAt }
-    // sessions:    sha256(token) -> { userId, login, amr, createdAt, expiresAt, seenAt, ua }
+    // sessions:    sha256(token) -> { userId, login, amr, createdAt, expiresAt, seenAt, ua, authAt? }
+    //              (authAt: when a security key was last presented in this session; see keyCheckedAt)
     // users:       github id -> { login, webauthnId }
     // passes:      sha256(token) -> { id, hosts, label, userId, createdAt, expiresAt, uses, seenAt }
     // members:     id -> { id, name, hosts, owner, webauthnId, createdAt, expiresAt|null, seenAt }
@@ -317,8 +340,15 @@ export class State {
     const now = Date.now();
     this.prune();
     this.#put('sessions', sha(token), { userId: String(userId), login, amr, createdAt: now, seenAt: now,
-      expiresAt: now + days * 86400e3, ua: String(ua || '').slice(0, 160) });
+      expiresAt: now + days * 86400e3, ua: String(ua || '').slice(0, 160), ...(amr.includes('hwk') ? { authAt: now } : {}) });
     return token;
+  }
+  // A security key was just presented in this session again (the portal's key check before a
+  // sensitive change, or a bootstrap session registering its first key).
+  keyChecked(token) {
+    const s = this.session(token);
+    if (s) { s.authAt = Date.now(); this.#save('sessions', s); }
+    return !!s;
   }
   session(token) {
     if (!token || typeof token !== 'string') return null;
@@ -563,4 +593,12 @@ export class State {
     for (const [k, a] of this.d.apikeys) if (a.id === id && a.owner === uid) return this.#del('apikeys', k);
     return false;
   }
+}
+
+// When a session last showed a security key: its own record, or for sessions made before that
+// was recorded, the sign-in itself when it was made with a key. 0: never.
+export function keyCheckedAt(s) {
+  if (!s) return 0;
+  if (Number(s.authAt) > 0) return Number(s.authAt);
+  return Array.isArray(s.amr) && s.amr.includes('hwk') ? Number(s.createdAt) || 0 : 0;
 }

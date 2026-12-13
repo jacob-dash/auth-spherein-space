@@ -52,6 +52,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -60,13 +61,14 @@ import {
 } from '@simplewebauthn/server';
 import { HEADER, signV2 } from './assertion.js';
 import { proxyHttp, proxyUpgrade, smuggledBody } from './proxy.js';
-import { DATA_DIR, State, discord, github, signingKeys } from './store.js';
+import { DATA_DIR, State, discord, github, keyCheckedAt, signingKeys } from './store.js';
 import { openShared } from './shared.js';
-import { invitePage, linkPage, loginPage, memberPage, passLandingPage, passPage, portalPage } from './pages.js';
+import { downPage, invitePage, linkPage, loginPage, memberPage, passLandingPage, passPage, portalPage } from './pages.js';
 import { SCOPES, createApi } from './api.js';
 import { createAnubis } from './anubis.js';
-import { createSecurity, crossSiteFetch } from './security.js';
+import { createSecurity, crossSiteFetch, plain } from './security.js';
 import { buildConfig, describeDiff, diffConfig, revOf, watchConfig } from './config.js';
+import { createPeerCheck } from './peers.js';
 import { buildInfo } from './sphere-kit.js';
 import * as telemetry from './telemetry.js';
 import { TRACE, TRACE_HEADERS } from './telemetry.js';
@@ -94,6 +96,7 @@ function amrOk(site, v) {
   return !amr.includes('guest') && site.requireAmr.some((a) => amr.includes(a));
 }
 const SIGNER = signingKeys();
+console.log(new Date().toISOString(), `signing with key ${SIGNER.kid}${SIGNER.accepted.length ? `; also accepted: ${SIGNER.accepted.join(', ')}` : ''}`);
 const assertion = (site, s) => signV2(SIGNER.privateKey, { sub: s.userId, login: s.login, host: site.host.toLowerCase(), amr: s.amr });
 // Records that last (keys, sessions, guest links, people, API keys): src/store.js.
 const state = await State.open({ log });
@@ -700,6 +703,7 @@ async function registerOptions(req, res, s) {
   }
   // A session another device approved never registers keys, whatever the account holds.
   if (!['hwk', 'enroll', 'github'].some((a) => s.amr.includes(a))) return json(res, 403, { error: WEAK });
+  if (needKey(res, s)) return;
   const opts = await generateRegistrationOptions({
     rpName: 'spherein.space', rpID: RP_ID, userName: s.login, userDisplayName: s.login,
     userID: Buffer.from(u.webauthnId, 'base64url'), attestationType: 'none',
@@ -739,7 +743,7 @@ async function registerVerify(req, res, s) {
     return json(res, 409, { error: 'That key is already registered.' });
   }
   // A bootstrap (GitHub-only) session is upgraded: from now on GitHub alone is not enough.
-  if (!s.amr.includes('hwk')) state.addAmr(s.token, 'hwk');
+  if (!s.amr.includes('hwk')) { state.addAmr(s.token, 'hwk'); state.keyChecked(s.token); }
   await saved();
   log(`registered security key "${name}" for ${s.login}`);
   json(res, 200, { ok: true });
@@ -863,6 +867,65 @@ function canApprove(s) {
 }
 const WEAK = 'Do this from a browser signed in with your security key.';
 
+// A sensitive change in the portal (API keys, security keys, People, guest links, approving a
+// device) also needs the security key shown in this session within "security.keyCheckMinutes":
+// a session cookie taken from a browser must not be enough to hand out lasting access. An
+// enrolment session (one hour, made on the PC) and an account with no key yet have no key to
+// show, and pass. The portal's script answers the 403 with a key check (/webauthn/check/*) and
+// tries again.
+function keyFresh(s) {
+  const mins = C.security.keyCheckMinutes;
+  if (!mins || s.amr.includes('enroll') || !state.credentialsOf(s.userId).length) return true;
+  return Date.now() - keyCheckedAt(s) <= mins * 60e3;
+}
+// True (and the 403 sent) when the key must be shown first.
+function needKey(res, s) {
+  if (keyFresh(s)) return false;
+  json(res, 403, { error: 'Show your security key again to do this.', keyCheck: true });
+  return true;
+}
+
+async function keyCheckOptions(req, res, s) {
+  if (!canApprove(s)) return json(res, 403, { error: WEAK });
+  if (await tooMany(req, 'flow', 30)) return json(res, 429, { error: TOO_MANY });
+  const opts = await generateAuthenticationOptions({ rpID: RP_ID, userVerification: 'preferred',
+    allowCredentials: state.credentialsOf(s.userId).map((c) => ({ id: c.id, transports: c.transports })) });
+  await startFlow(res, { challenge: opts.challenge, keyCheck: state.hashOf(s.token) });
+  json(res, 200, opts);
+}
+
+// Goes through the sign-in log and lockout like a sign-in (method key_check): a stolen cookie
+// cannot try keys without limit.
+async function keyCheckVerify(req, res, s) {
+  const tried = { method: 'key_check', user: s.login, userId: s.userId, account: s.userId };
+  if (await limited(req, tried)) return json(res, 429, { error: tooManyFails(req) });
+  const flow = await flowOf(req);
+  if (!flow?.challenge || flow.keyCheck !== state.hashOf(s.token)) return json(res, 400, { error: 'This check expired. Try again.' });
+  const body = await readJson(req).catch(() => null);
+  if (!await claimFlow(flow, 'challenge')) return json(res, 400, { error: 'This check expired. Try again.' });
+  await endFlow(req, res);
+  const cred = body && state.credential(body.id);
+  if (!cred || cred.userId !== s.userId) {
+    await failed(req, { ...tried, reason: 'unknown_key' });
+    return json(res, 400, { error: 'That security key is not one of yours.' });
+  }
+  let v;
+  try {
+    v = await verifyAuthenticationResponse({ response: body, expectedChallenge: flow.challenge, expectedOrigin: ORIGIN, expectedRPID: RP_ID,
+      requireUserVerification: false,
+      credential: { id: cred.id, publicKey: Buffer.from(cred.publicKey, 'base64url'), counter: cred.counter, transports: cred.transports } });
+  } catch (e) { v = { verified: false, err: e.message }; }
+  if (!v.verified) {
+    await failed(req, { ...tried, reason: 'key_check_failed' });
+    return json(res, 400, { error: 'The security key check did not pass.' });
+  }
+  state.usedCredential(cred, v.authenticationInfo.newCounter);
+  state.keyChecked(s.token);
+  await saved();
+  await security.success(req, { method: 'key_check', user: s.login, userId: s.userId, kind: 'users', id: s.userId });
+  json(res, 200, { ok: true });
+}
+
 async function deviceFind(req, s) {
   const { code } = await readJson(req).catch(() => ({}));
   const c = cleanCode(code), d = /^[A-Z0-9]{8}$/.test(c) ? await kv.get(`dev:${c}`) : null;
@@ -882,6 +945,7 @@ async function deviceCheck(req, res, s) {
 
 async function deviceApprove(req, res, s) {
   if (!canApprove(s)) return json(res, 403, { error: 'Approve devices from a browser signed in with your security key.' });
+  if (needKey(res, s)) return;
   if (await limited(req, { method: 'device_code' })) return json(res, 429, { error: tooManyFails(req, 'wrong codes') });
   const hit = await deviceFind(req, s);
   if (!hit) return json(res, 404, { error: 'That code expired or was already used. Get a new one on the device.' });
@@ -992,6 +1056,7 @@ function shareableHosts(body) {
 
 async function passCreate(req, res, s) {
   if (!canApprove(s)) return json(res, 403, { error: WEAK });
+  if (needKey(res, s)) return;
   const body = await readJson(req).catch(() => ({}));
   const { label, hours } = body;
   const hosts = shareableHosts(body);
@@ -1060,6 +1125,7 @@ async function memberApi(req, res, s, action) {
   // Handed out only once the store has it: another instance must know the invite too.
   const inviteUrl = async (id) => { const link = `${ORIGIN}/invite/${state.newInvite(id, INVITE_TTL)}`; await saved(); return link; };
   if (action === 'create') {
+    if (needKey(res, s)) return;
     const name = cleanName(body.name), hosts = shareableHosts(body), days = Number(body.days ?? 0);
     if (!name) return json(res, 400, { error: 'Give them a name.' });
     if (!hosts) return json(res, 400, { error: 'Pick at least one app.' });
@@ -1072,6 +1138,7 @@ async function memberApi(req, res, s, action) {
   }
   const m = state.membersOf(s.userId).find((x) => x.id === String(body.id || ''));
   if (!m) return json(res, 404, { error: 'No such person.' });
+  if (action !== 'remove' && needKey(res, s)) return;
   if (action === 'update') {
     const change = {};
     if (body.name !== undefined) { change.name = cleanName(body.name); if (!change.name) return json(res, 400, { error: 'Give them a name.' }); }
@@ -1163,13 +1230,40 @@ async function inviteVerify(req, res) {
 }
 
 // ---------- API keys ----------
-function publicApiKey({ id, name, scopes, hint, createdAt, expiresAt, lastUsedAt, uses, usage }) {
-  return { id, name, scopes, hint, createdAt, expiresAt, lastUsedAt, uses: uses || 0, usage: { ...(usage || {}) } };
+function publicApiKey(k) {
+  const { id, name, scopes, hint, createdAt, expiresAt, lastUsedAt, uses, usage } = k;
+  return { id, name, scopes, hint, createdAt, expiresAt, lastUsedAt, uses: uses || 0, usage: { ...(usage || {}) }, ...apiKeyNotes(k) };
 }
+
+// Keys nobody uses and keys about to end: marked in the portal, and an alert about each (the
+// first once a week while it lasts, the second once a month), so a forgotten key gets revoked and
+// a key still in use gets replaced before it stops working.
+const APIKEY_IDLE_DAYS = 30, APIKEY_ENDING_DAYS = 7;
+function apiKeyNotes(k, now = Date.now()) {
+  return { idle: now - (k.lastUsedAt || k.createdAt) > APIKEY_IDLE_DAYS * 86400e3,
+    ending: !!k.expiresAt && k.expiresAt - now < APIKEY_ENDING_DAYS * 86400e3 };
+}
+async function apiKeySweep() {
+  for (const owner of C.allowed) {
+    for (const k of state.apiKeysOf(owner)) {
+      const n = apiKeyNotes(k);
+      if (n.ending) {
+        await security.alert(`apikey:ending:${k.id}`, APIKEY_ENDING_DAYS * 86400e3, `**API key ending**: ${plain(k.name)} (ending ${plain(k.hint)}) stops working on ${new Date(k.expiresAt).toISOString().slice(0, 10)}. Make a new one in the portal if something still uses it.`);
+      }
+      if (n.idle) {
+        await security.alert(`apikey:idle:${k.id}`, APIKEY_IDLE_DAYS * 86400e3, `**API key unused**: ${plain(k.name)} (ending ${plain(k.hint)}) has not been used for ${APIKEY_IDLE_DAYS} days. Revoke it in the portal if nothing needs it.`);
+      }
+    }
+  }
+}
+const sweepKeys = () => apiKeySweep().catch((e) => log(`api keys: check failed (${e.message})`));
+setInterval(sweepKeys, 3600e3).unref();
+setTimeout(sweepKeys, Number(process.env.SPHERE_AUTH_KEY_SWEEP_DELAY_MS) || 120e3).unref();
 async function apiKeyApi(req, res, s, action) {
   if (!canApprove(s)) return json(res, 403, { error: WEAK });
   const body = await readJson(req).catch(() => ({}));
   if (action === 'create') {
+    if (needKey(res, s)) return;
     const name = cleanName(body.name), days = Number(body.days ?? 0);
     const scopes = [...new Set(Array.isArray(body.scopes) ? body.scopes.map(String) : [])];
     if (!name) return json(res, 400, { error: 'Name the key, e.g. after what will use it.' });
@@ -1182,6 +1276,7 @@ async function apiKeyApi(req, res, s, action) {
     return json(res, 200, { ok: true, key });
   }
   if (action === 'edit') {
+    if (needKey(res, s)) return;
     const name = body.name === undefined ? undefined : cleanName(body.name);
     const scopes = body.scopes === undefined ? undefined : [...new Set(Array.isArray(body.scopes) ? body.scopes.map(String) : [])];
     if (name !== undefined && !name) return json(res, 400, { error: 'Name the key.' });
@@ -1213,7 +1308,7 @@ async function portal(req, res, url) {
   // Also which config and build this instance runs: two instances with different revs, or a
   // config error, show here.
   if (p === '/healthz') {
-    const body = { config: configHealth(), build: BUILD };
+    const body = { config: configHealth(), build: BUILD, signing_key: { kid: SIGNER.kid, accepted: SIGNER.accepted } };
     return state.staleMs() > 60e3 ? json(res, 503, { ok: false, ...body }) : json(res, 200, { ok: true, ...body });
   }
   if (req.method === 'POST' && req.headers.origin !== ORIGIN) return json(res, 403, { error: 'forbidden' });
@@ -1321,10 +1416,13 @@ async function portal(req, res, url) {
   if (p === '/api/device/check' && req.method === 'POST') return deviceCheck(req, res, s);
   if (p === '/api/device/approve' && req.method === 'POST') return deviceApprove(req, res, s);
   if (p === '/webauthn/register/options' && req.method === 'POST') return registerOptions(req, res, s);
+  if (p === '/webauthn/check/options' && req.method === 'POST') return keyCheckOptions(req, res, s);
+  if (p === '/webauthn/check/verify' && req.method === 'POST') return keyCheckVerify(req, res, s);
   if (p === '/webauthn/register/verify' && req.method === 'POST') return registerVerify(req, res, s);
   if (p === '/api/keys/delete' && req.method === 'POST') {
     const { id } = await readJson(req).catch(() => ({}));
     if (!s.amr.includes('hwk')) return json(res, 403, { error: 'Sign in with a security key to remove keys.' });
+    if (needKey(res, s)) return;
     const mine = state.credentialsOf(s.userId);
     if (!mine.some((c) => c.id === id)) return json(res, 404, { error: 'No such key.' });
     // Once a key protects the account it stays protected: removing the last one would quietly
@@ -1556,7 +1654,18 @@ function site(req, res, url, host, sitecfg) {
   const wp = wallPath(req);
   const edgeCache = sitecfg.mode === 'public' || (!s && (sitecfg.mode === 'sso' || (wp !== null && sitecfg.open.has(wp))));
   t.outcome = 'proxy';
-  proxyHttp(req, res, sitecfg.upstream, siteHeaders(req, sitecfg, s), (h) => siteResponse(h, edgeCache, t.traceId), t);
+  proxyHttp(req, res, sitecfg.upstream, siteHeaders(req, sitecfg, s), (h) => siteResponse(h, edgeCache, t.traceId), t,
+    (status) => siteDownPage(req, sitecfg, status, t.traceId));
+}
+
+// What a browser gets when the site cannot be reached: a page saying so, with a way to try again.
+// Scripts, fetches and API clients (anything not loading a page) keep the one line of text.
+function siteDownPage(req, sitecfg, status, rid) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return null;
+  if (!/\btext\/html\b/.test(String(req.headers.accept || ''))) return null;
+  return { type: 'text/html; charset=utf-8', body: downPage({ site: sitecfg.name || sitecfg.host, origin: ORIGIN, status, rid }),
+    headers: { 'content-security-policy': `default-src 'none'; style-src ${ORIGIN}; img-src ${ORIGIN}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+      'x-content-type-options': 'nosniff', 'referrer-policy': 'same-origin' } };
 }
 
 // Only origin-form targets ("/path?query"). An absolute one ("GET http://vault.../ HTTP/1.1")
@@ -1630,6 +1739,7 @@ async function reloadOnce() {
     const err = `cannot read the config file (${e.code || e.message})`;
     if (configState.error !== err) log(`config: ${err}; keeping rev ${configState.rev}`);
     configState.error = err;
+    configAlert(`read:${e.code || 'error'}`, `**Config not read**: ${err}. Still running rev ${configState.rev}.`);
     configSeen = null;
     return;
   }
@@ -1646,6 +1756,7 @@ async function reloadOnce() {
   } catch (e) {
     configState.error = e.message;
     log(`config: rev ${rev} refused, still on rev ${configState.rev}: ${e.message}`);
+    configAlert(`refused:${rev}`, `**Config refused**: rev ${rev} was not loaded (${e.message}). Still running rev ${configState.rev}.`);
     return;
   }
   const d = diffConfig(old, next);
@@ -1656,8 +1767,21 @@ async function reloadOnce() {
   Object.assign(configState, { loadedAt: Date.now(), rev, error: null, needsRestart: next.needsRestart });
   for (const n of next.notes) log(n);
   for (const f of next.needsRestart) log(`config: ${f} changed: needs a restart (the old value stays in use)`);
+  if (next.needsRestart.length) {
+    configAlert(`restart:${next.needsRestart.join(',')}`, `**Config needs a restart**: ${next.needsRestart.join(', ')} changed in rev ${rev}; the old value stays in use until the gateway restarts.`);
+  }
   log(`config: rev ${rev} loaded (${describeDiff(d)})`);
 }
+// A config problem goes out like a sign-in alert (log, and the owner's DM when an outbox is set),
+// once an hour for the same problem, across instances.
+function configAlert(key, text) {
+  security.alert(`config:${key}`, 3600e3, text).catch((e) => log(`config: alert not sent (${e.message})`));
+}
+// With several instances: do they all run the same rev (src/peers.js)?
+const peers = shared.remote ? createPeerCheck({ shared, instance: `${os.hostname()}-${process.pid}`,
+  current: () => ({ rev: configState.rev, error: configState.error }), alert: security.alert, log,
+  everyMs: Number(process.env.SPHERE_AUTH_PEER_CHECK_MS) || 60e3 }) : null;
+peers?.start();
 const configWatch = watchConfig(CONFIG_FILE, reloadConfig, {
   pollMs: Number(process.env.SPHERE_AUTH_CONFIG_POLL_MS) || 2000,
   debounceMs: Number(process.env.SPHERE_AUTH_CONFIG_DEBOUNCE_MS) || 500, log });
@@ -1783,6 +1907,7 @@ for (const sig of ['SIGTERM', 'SIGINT']) {
     const bye = () => process.exit(0);
     setTimeout(bye, 8000).unref();
     configWatch.close();
+    peers?.stop();
     Promise.allSettled([state.close(), shared.close()]).then(bye);
   });
 }

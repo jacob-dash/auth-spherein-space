@@ -40,6 +40,35 @@ export function passPage({ error, origin, title = 'Link not working', back = nul
 </div></body></html>`;
 }
 
+// Shown on a site's own host when the gateway cannot reach the site (down, restarting, too
+// slow). No scripts: "Try again" is a plain link to the same address, and styles come from the
+// portal (the CSP sent with it allows exactly that). `rid` is the request id, for the logs.
+export function downPage({ site, origin, status, rid }) {
+  const slow = status === 504;
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="color-scheme" content="dark light">
+<title>${esc(site)} is not answering · spherein.space</title>
+<link rel="icon" href="${esc(origin)}/static/favicon-32.png" type="image/png">
+<link rel="stylesheet" href="${esc(origin)}/static/style.css"></head>
+<body class="login"><div class="login-wrap">
+  <main class="login-card">
+    <header class="login-head">
+      <span class="login-mark"><img class="mark" src="${esc(origin)}/static/logo-192.png" alt="" width="192" height="192"></span>
+      <h1>${esc(site)} is not answering</h1>
+    </header>
+    <p class="lede">${slow ? 'It took too long to answer.' : 'It may be restarting.'} Try again in a moment.</p>
+    <div class="stack">
+      <a class="btn primary wide" href="">Try again</a>
+      <a class="btn ghost wide" href="${esc(origin)}/">Your apps</a>
+    </div>
+    ${rid ? `<p class="muted small mono">Request ${esc(rid)}</p>` : ''}
+  </main>
+</div></body></html>`;
+}
+
 const shell = (title, body, cls = '') => `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">

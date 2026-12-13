@@ -3,8 +3,25 @@
   const $ = (id) => document.getElementById(id);
   const rd = new URLSearchParams(location.search).get('rd') || '';
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  const post = (url, body) => fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) })
+  const send = (url, body) => fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) })
     .then(async (r) => ({ ok: r.ok, status: r.status, data: await r.json().catch(() => ({})) }));
+  // A sensitive change may need the security key shown again first (the gateway answers 403 with
+  // keyCheck): ask for it once, then try the change again.
+  async function keyCheck() {
+    const opts = await send('/webauthn/check/options');
+    if (!opts.ok) return opts;
+    let response;
+    try { response = await startAuthentication({ optionsJSON: opts.data }); } catch {
+      return { ok: false, status: 400, data: { error: 'The security key check was cancelled.' } };
+    }
+    return send('/webauthn/check/verify', response);
+  }
+  const post = async (url, body) => {
+    const r = await send(url, body);
+    if (r.status !== 403 || !r.data.keyCheck) return r;
+    const k = await keyCheck();
+    return k.ok ? send(url, body) : k;
+  };
 
   const I = {
     key: '<svg viewBox="0 0 24 24"><path d="M2.6 17.4A2 2 0 0 0 2 18.8V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.2a2 2 0 0 0 1.4-.6l.8-.8a6.5 6.5 0 1 0-4-4Z"/><circle cx="16.5" cy="7.5" r="1.2" class="dotfill"/></svg>',
@@ -465,7 +482,7 @@
     }
     ul.innerHTML = me.apikeys.map((k) => `<li>
       <span class="row-icon">${I.code}</span>
-      <span class="row-text"><b>${esc(k.name)} <span class="chip mono">…${esc(k.hint)}</span></b>
+      <span class="row-text"><b>${esc(k.name)} <span class="chip mono">…${esc(k.hint)}</span>${k.ending ? ' <span class="chip accent" title="Make a new key if something still uses this one">ends soon</span>' : ''}${k.idle ? ' <span class="chip accent" title="Not used for 30 days: revoke it if nothing needs it">unused 30 days</span>' : ''}</b>
         <span>${k.scopes.map(esc).join(', ')} · ${k.expiresAt ? 'until ' + esc(until(k.expiresAt)) : 'no end date'} · ${k.lastUsedAt ? `used ${esc(ago(k.lastUsedAt))}, ${k.uses} call${k.uses === 1 ? '' : 's'}` : 'never used'}</span>
         ${topUsage(k.usage)}</span>
       <span class="row-actions">
