@@ -169,6 +169,8 @@ phone passkey) so losing one doesn't lock you out. From then on GitHub alone is 
 | `SPHERE_AUTH_REDIS_URL` | unset (memory) | Redis URL for sign-in flows, device codes and rate-limit counters. Also `_FILE`. |
 | `SPHERE_AUTH_REDIS_PREFIX` | `sphere:` | Key prefix, to share one Redis between setups. |
 | `SPHERE_AUTH_SIGNING_KEY_FILE` | unset (fresh key per start) | Ed25519 private key (PEM, PKCS#8) that every instance loads. |
+| `SPHERE_AUTH_ACCEPT_PUBLIC_KEYS_FILE` | unset | PEM public keys (up to 7) the sites must keep accepting besides the signing key, written after it in `signing.pub`. Used while the signing key is replaced (see [Replacing the signing key](#replacing-the-signing-key)). |
+| `SPHERE_AUTH_ALERT_OUTBOX` | unset | A folder that alerts (sign-in, config, API keys) are also written to, one JSON file each. |
 | `SPHERE_AUTH_BODY_IDLE_MS` | `120000` | How long a proxied request body may go without a byte before the request gets a 408. |
 | `SPHERE_AUTH_LOG_FLUSH_MS` | `1000` | How often the request log is flushed to disk. |
 | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_ZONE_ID`, `CLOUDFLARE_TUNNEL_ID` | unset | Credentials for the tunnel scripts. |
@@ -225,6 +227,14 @@ monitoring tools (the `add-site` script writes `health`, `id`, `task`, `public` 
 
 Adding or removing keys needs a session that used a key. The last key can't be removed (that would quietly let
 GitHub alone sign in again): add the replacement first.
+
+**Showing the key again.** Changes that hand out or keep access (making or editing API keys, adding or removing
+security keys, adding or changing People and their invites, guest links, approving a device) also need the key
+shown in this session within `security.keyCheckMinutes` (default 10; 0 turns it off). Otherwise the portal asks
+for one touch of the key first (`/webauthn/check/options` and `/verify`) and then makes the change. A session
+cookie copied out of a browser is not enough on its own. Taking access away (revoking, signing out, removing
+someone) never asks. An enrolment session and an account without any key yet have nothing to show and are not
+asked. Failed checks count like failed sign-ins (method `key_check`).
 
 **Enrolment without GitHub.** `npm run enroll` prints a one-time link (15 minutes) that signs you in for an
 hour, long enough to register a key. Run it with the gateway's own environment so the link lands where the
@@ -294,6 +304,19 @@ Rules every verifier enforces:
   before anything a guest shouldn't do.
 - The public key is read from `signing.pub` in the gateway's data folder, or from `SPHERE_AUTH_PUBLIC_KEY_FILE`.
   It is read again whenever the file's modification time changes, since the gateway may write a new one on start.
+  The file may list up to 8 keys: a signature by any of them counts.
+
+### Replacing the signing key
+
+`npm run rotate-key` makes and inspects key files (`new <folder>`, `show <file>...`, `bundle <file>...`); it
+changes nothing that is running. The order, each step live before the next:
+
+1. Every site runs a verifier that reads several keys (an older Rust copy refuses a file with two keys).
+2. `rotate-key new <folder>` makes the key; keep the `.pem` readable by the gateway only.
+3. Where the sites read `signing.pub`, write `rotate-key bundle <old.pub> <new.pub>`: they now accept both.
+4. Point `SPHERE_AUTH_SIGNING_KEY_FILE` at the new `.pem` and `SPHERE_AUTH_ACCEPT_PUBLIC_KEYS_FILE` at the old
+   `.pub`, and restart the gateway. `/healthz` shows `signing_key.kid` (the new id) and `accepted` (the old).
+5. A few minutes later (assertions live 60 s), unset the accept file, restart, and leave only the new `.pub`.
 
 Change only the files in `clients/`, then run `npm run clients:sync`. [`clients/consumers.json`](clients/consumers.json)
 lists the copies (paths relative to the folder holding this repo, or `SPHERE_SITES_ROOT`); `npm run clients:check`
@@ -328,6 +351,7 @@ change a key's name and scopes in place.
 | GET | `/v1/web/check` | `web` | Status, redirects, TLS certificate, security headers |
 | GET | `/v1/web/dns` | `web` | DNS lookup (A, AAAA, CNAME, MX, TXT, NS, CAA, SOA, SRV) |
 | GET | `/v1/{game}`, `/v1/{game}/players/{player}[/seen\|stats\|names\|chats\|deaths]`, `/v1/{game}/uuid/{name}`, `/v1/{game}/search`, `/v1/{game}/leaderboard` | `games` | Player data for `minecraft` and `hytale` from game proxies' PostgreSQL views |
+| GET | `/v1/security/signins?since=&outcome=&limit=` | `security` | Sign-in attempts (yours, your People's, and those that named no account): outcome, method, reason, country, device, service. Never an address, name or id |
 | POST | `/mcp` | any key | Stateless Model Context Protocol server |
 
 <details>
@@ -455,6 +479,25 @@ Data folder contents: `github.json` and optional `discord.json` (OAuth app crede
 - A `state.json` from older versions is imported once into an empty `state.db` and renamed `state.before-sqlite.json`.
 - `npm run state -- counts | export <file> | import <file> [--merge]` looks at and moves the records (one machine to
   another: `export` there, `import` here with the target's environment set).
+
+## Checks before and after a change
+
+```
+npm run config:check -- [file] [--against <running copy>] [--json]   # would the gateway load this config?
+npm run canary -- [--root <checkout>] [--json]                       # a whole sign-in against a throwaway gateway
+```
+
+`config:check` runs the gateway's own config code offline: exit 1 and the reason when the gateway would refuse
+the file, and with `--against` what the change does and which fields would wait for a restart.
+
+`canary` starts `src/server.js` from a checkout (default this one; give a worktree of the deployed commit to
+check that code) on a free loopback port with its own temp config and data, drops every `SPHERE_AUTH_*` setting
+of the shell, and signs in with a software security key: health check, the wall, the key sign-in, the assertion
+a site receives (checked with the verifier in `clients/`), the portal, the key check and the "not answering" page.
+
+Running gateways also watch themselves: a config they refuse, a change that needs a restart, and instances that
+run different config revs for two checks in a row (with Redis) each raise an alert, as do API keys unused for
+30 days and keys ending within 7 days (the portal marks those too).
 
 ## Deployment
 

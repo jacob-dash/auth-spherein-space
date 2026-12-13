@@ -48,7 +48,7 @@ const LOG_PER_ADDRESS = 30, LOG_IN_ALL = 600, LOG_WINDOW = 600e3;
 
 export const METHODS = { github: 'GitHub', discord: 'Discord', key: 'Security key', github_key: 'GitHub + security key',
   discord_key: 'Discord + security key', passkey: 'Passkey', device: 'Another device', device_code: 'Device code',
-  enroll: 'Enrolment link', guest_link: 'Guest link', invite: 'Invite' };
+  enroll: 'Enrolment link', guest_link: 'Guest link', invite: 'Invite', key_check: 'Security key check' };
 export const REASONS = {
   bad_state: 'the sign-in expired or was not started here', not_allowed: 'that account is not allowed here',
   no_key: 'no security key is registered yet', provider_error: 'the provider did not complete it',

@@ -34,8 +34,11 @@ export const revOf = (text) => crypto.createHash('sha256').update(text).digest('
 //   lockMinutes    how long, for the first, second and later lockouts within a day ([15, 60, 240])
 //   alertAfter     failures that raise an alert (3)
 //   alertNewAddress  an alert when an owner or a member signs in from an address new to them (true)
+//   keyCheckMinutes  how recently the security key must have been shown before a sensitive change in
+//                  the portal (API keys, security keys, People, guest links, approving a device);
+//                  older, and the portal asks for the key again first. 0: never asks (10)
 export const SECURITY_DEFAULTS = { windowMinutes: 15, slowAfter: 2, slowMs: 1000, lockAfter: 5, lockMinutes: [15, 60, 240],
-  alertAfter: 3, alertNewAddress: true };
+  alertAfter: 3, alertNewAddress: true, keyCheckMinutes: 10 };
 function securitySettings(given) {
   if (given === undefined || given === null) return { ...SECURITY_DEFAULTS };
   if (typeof given !== 'object' || Array.isArray(given)) throw new Error('"security" must be an object');
@@ -45,6 +48,9 @@ function securitySettings(given) {
     if (!Number.isInteger(s[k]) || s[k] < 1 || s[k] > 10000) throw new Error(`security.${k} must be a whole number of 1 or more`);
   }
   if (!Number.isInteger(s.slowMs) || s.slowMs < 0 || s.slowMs > 8000) throw new Error('security.slowMs must be 0 to 8000');
+  if (!Number.isInteger(s.keyCheckMinutes) || s.keyCheckMinutes < 0 || s.keyCheckMinutes > 1440) {
+    throw new Error('security.keyCheckMinutes must be a whole number of minutes from 0 (off) to 1440');
+  }
   if (!Array.isArray(s.lockMinutes) || !s.lockMinutes.length || s.lockMinutes.length > 10
       || !s.lockMinutes.every((m) => Number.isFinite(m) && m > 0 && m <= 7 * 1440)) {
     throw new Error('security.lockMinutes must be a list of minutes, e.g. [15, 60, 240]');

@@ -19,7 +19,10 @@
     "clients:check": "node scripts/clients-sync.mjs --check",
     "clients:sync": "node scripts/clients-sync.mjs --write",
     "clients:test": "node --test test/clients.test.js test/kit.test.js && cargo test --manifest-path clients/rust/Cargo.toml",
-    "state": "node --experimental-sqlite --disable-warning=ExperimentalWarning scripts/state.mjs"
+    "state": "node --experimental-sqlite --disable-warning=ExperimentalWarning scripts/state.mjs",
+    "config:check": "node scripts/config-check.mjs",
+    "rotate-key": "node scripts/rotate-key.mjs",
+    "canary": "node --experimental-sqlite --disable-warning=ExperimentalWarning scripts/canary.mjs"
   },
   "engines": {
     "node": ">=22.5"

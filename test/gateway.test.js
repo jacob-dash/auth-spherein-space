@@ -609,6 +609,26 @@ test('a site that is down is logged with the upstream error, and the error page 
   assert.equal(e['sphere.outcome'], 'proxy');
 });
 
+test('a browser loading a page of a site that is down gets a page saying so; scripts keep the line of text', async () => {
+  const r = await request(DOWN, '/', { headers: { accept: 'text/html,application/xhtml+xml' } });
+  assert.equal(r.status, 502);
+  assert.match(r.headers['content-type'], /^text\/html/);
+  assert.match(r.body, /Down is not answering/);
+  assert.match(r.body, /href="">Try again</);
+  assert.ok(r.body.includes(`Request ${r.headers['x-request-id']}`), 'the request id is on the page');
+  assert.match(r.headers['content-security-policy'], /default-src 'none'/);
+  assert.ok(!/<script/i.test(r.body));
+  assert.equal(r.headers['cache-control'], 'no-store');
+  const head = await request(DOWN, '/', { method: 'HEAD', headers: { accept: 'text/html' } });
+  assert.equal(head.status, 502);
+  assert.equal(head.body, '');
+  for (const [method, accept] of [['GET', 'application/json'], ['POST', 'text/html']]) {
+    const plain = await request(DOWN, '/', { method, headers: { accept } });
+    assert.equal(plain.status, 502);
+    assert.match(plain.headers['content-type'], /^text\/plain/, `${method} ${accept}`);
+  }
+});
+
 test('websocket upgrades are logged when they end', async () => {
   await raw(`GET /ws HTTP/1.1\r\nHost: ${ENF}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`);
   await new Promise((r) => setTimeout(r, 300));

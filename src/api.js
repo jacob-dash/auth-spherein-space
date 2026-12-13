@@ -24,6 +24,7 @@ export const SCOPES = {
   traffic: 'Request counts, error rates and latency seen by the gateway',
   web: 'Read public web pages, check URLs and TLS, look up DNS',
   games: 'Minecraft and Hytale player data: seen, join date, stats, names, chat, deaths, leaderboards',
+  security: 'Sign-in activity: recent attempts and how many failed (no addresses, names or ids)',
   ...APP_SCOPES,
 };
 // Requests per key: `all` counts every call; a route may also count in one narrower bucket
@@ -77,7 +78,7 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
   }
   let { games, gamesKey, apps, services, byId, idOfHost, rings } = derive(sites, gamesCfg, sources);
   let SECTIONS;
-  const sectionsOf = (a) => ({ status: SECTIONS_STATUS, ...a.sections });
+  const sectionsOf = (a) => ({ status: SECTIONS_STATUS, ...a.sections, security: SECTIONS_SECURITY });
   function prepareConfig({ sites: s2, games: g2, sources: src2 }) {
     const d = derive(s2, g2, src2, { games, gamesKey, rings });
     const sections = sectionsOf(d.apps);
@@ -344,6 +345,40 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
       total: rows.length, requests: rows.slice(0, n).map(({ at, ...r }) => ({ time: iso(at), ...r })) };
   }
 
+  // ---------- sign-in activity (the gateway's sign-in log, src/security.js) ----------
+  // The key owner's own attempts, their People's, and those that named no account, newest first.
+  // Never an address, an account name or an id: `account` says only whose it was.
+  const SIGNIN_OUTCOMES = ['success', 'failure', 'blocked', 'pending'];
+  const LONG = /^(\d{1,4})(m|h|d)$/;
+  function signinsOf(owner) {
+    const id = String(owner), mine = new Set(state.membersOf(id).map((m) => `m:${m.id}`));
+    return state.signins().filter((e) => !e.userId || e.userId === id || mine.has(e.userId));
+  }
+  const signinView = (e, owner) => ({ time: iso(e.at), outcome: e.outcome, method: e.method || null, reason: e.reason || null,
+    account: !e.userId ? null : e.userId === String(owner) ? 'owner' : 'member', country: e.country || null, device: e.device || null,
+    service: e.site ? idOfHost.get(String(e.site).toLowerCase()) || null : null, flags: e.flags || [] });
+  function signinRows(owner, u) {
+    const m = LONG.exec(String(u.searchParams.get('since') ?? '24h'));
+    const ms = m ? Number(m[1]) * { m: 60e3, h: 3600e3, d: DAY }[m[2]] : 0;
+    if (!(ms >= SLOT && ms <= 90 * DAY)) throw new WebError('bad_since', 'since is a duration from 5m to 90d, such as 1h, 24h or 7d.', 400);
+    const n = Number(u.searchParams.get('limit') ?? 50);
+    if (!Number.isInteger(n) || n < 1 || n > 200) throw new WebError('bad_param', 'limit is a whole number from 1 to 200.', 400);
+    const want = u.searchParams.get('outcome');
+    if (want && !SIGNIN_OUTCOMES.includes(want)) throw new WebError('bad_param', `outcome is one of ${SIGNIN_OUTCOMES.join(', ')}.`, 400);
+    const from = Date.now() - ms, all = signinsOf(owner).filter((e) => e.at >= from);
+    const rows = want ? all.filter((e) => e.outcome === want) : all;
+    const count = (o) => all.filter((e) => e.outcome === o).length;
+    return { since: iso(from), until: iso(Date.now()), total: rows.length, succeeded: count('success'), failed: count('failure'), blocked: count('blocked'),
+      signins: rows.slice(0, n).map((e) => signinView(e, owner)) };
+  }
+  const SECTIONS_SECURITY = { scope: 'security', run: (k) => {
+    const from = Date.now() - DAY, all = signinsOf(k.owner);
+    const day = all.filter((e) => e.at >= from), last = all.find((e) => e.outcome === 'success' && e.method !== 'key_check' && e.userId === String(k.owner));
+    return { failed_24h: day.filter((e) => e.outcome === 'failure').length, blocked_24h: day.filter((e) => e.outcome === 'blocked').length,
+      new_addresses_24h: day.filter((e) => e.outcome === 'success' && (e.flags || []).includes('new_address')).length,
+      last_sign_in_at: iso(last?.at), last_failure_at: iso(all.find((e) => e.outcome === 'failure')?.at) };
+  } };
+
   // ---------- routes ----------
   const routes = {
     '/v1/me': { scope: null, run: (k, _u, lim) => ({
@@ -407,6 +442,7 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
         cache_control: h['cache-control'] || null };
     } },
     '/v1/web/dns': { scope: 'web', web: true, run: (_k, u) => lookup(u.searchParams.get('name'), u.searchParams.get('type')) },
+    '/v1/security/signins': { scope: 'security', run: (k, u) => signinRows(k.owner, u) },
   };
 
   // ---------- /v1/summary ----------

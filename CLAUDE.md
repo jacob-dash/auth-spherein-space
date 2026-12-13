@@ -24,6 +24,10 @@ secrets) are in the owner's private notes (SPHERE.md), not here.
   `SPHERE_TEST_DATABASE_URL=... SPHERE_TEST_GAMES_URL=... npm test`. Two-instance tests also want
   `SPHERE_TEST_REDIS_URL`. Never use the live cluster's database for this.
 - `npm run clients:test` adds the Python and Rust client tests.
+- `npm run canary` signs in end to end against a throwaway gateway (temp config and data, a software security
+  key, every `SPHERE_AUTH_*` variable of the shell dropped). `--root <worktree>` checks another commit. It is
+  also part of `npm test` (`test/ops.test.js`). `npm run config:check -- [file] [--against <copy>]` says whether
+  the gateway would load a config before it is saved where the gateway reads it.
 
 ## clients/ is vendored
 `clients/` is the only source of the verifiers (`sphere_auth.py`, `sphere-auth.mjs`,
@@ -64,6 +68,20 @@ secrets) are in the owner's private notes (SPHERE.md), not here.
   OAuth callbacks nothing started) and wrong enrolment links only slow down and alert, each in its own count, so
   a neighbour on a shared public address can lock nobody out of signing in or recovery. Give a new failure path
   a `method` (and `check(req, { method })` before it) so it lands in the right count.
+
+## Key check before sensitive changes
+- Portal changes that hand out or keep access (API keys made or edited, security keys added or removed,
+  People made, changed or re-invited, guest links, device approval) call `needKey(res, s)` after their
+  `canApprove` check: the key must have been shown in this session within `security.keyCheckMinutes`
+  (session field `authAt`, `keyCheckedAt()` in `src/store.js`). A new change of that kind must call it too.
+  Taking access away never does. The portal's `post()` answers the 403 (`keyCheck: true`) with a key touch
+  at `/webauthn/check/*` and retries.
+
+## Signing key
+- `signing.pub` may list several keys and the verifiers accept any of them (at most 8). Replace the key with
+  `npm run rotate-key` in the order its header gives; never put two keys in a site's `signing.pub` before
+  every Rust site runs the multi-key verifier (an older copy refuses the file). `/healthz` `signing_key.kid`
+  shows which key each instance signs with.
 
 ## Deploying
 - The live gateway runs in the k3s cluster (2 replicas). Code changes deploy with

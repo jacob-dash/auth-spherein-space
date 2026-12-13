@@ -115,6 +115,40 @@ print(json.dumps(out))`;
   for (const [name, c] of Object.entries(cases)) assert.equal(got[name], c[4], name);
 });
 
+// Replacing the gateway's key: signing.pub may list several keys, and a signature by any counts.
+const second = crypto.generateKeyPairSync('ed25519');
+const bundleFile = path.join(dir, 'bundle.pub');
+const pemOf = (k) => k.export({ type: 'spki', format: 'pem' });
+fs.writeFileSync(bundleFile, `${pemOf(pair.publicKey)}\n${pemOf(crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }).publicKey)}${pemOf(second.publicKey)}`);
+
+test('js: a key file may list several keys; any of them signs, nobody else does', async () => {
+  const { keysFromPem } = await import('../clients/sphere-auth.mjs');
+  assert.equal(keysFromPem(fs.readFileSync(bundleFile, 'utf8')).length, 2, 'the P-256 key is skipped');
+  assert.equal(keysFromPem(Array.from({ length: 10 }, () => pemOf(crypto.generateKeyPairSync('ed25519').publicKey)).join('')).length, 8);
+  process.env.SPHERE_AUTH_PUBLIC_KEY_FILE = bundleFile;
+  try {
+    assert.equal(identity(signV2(pair.privateKey, owner, NOW), null, at(NOW))?.sub, '42');
+    assert.equal(identity(signV2(second.privateKey, owner, NOW), null, at(NOW))?.sub, '42');
+    assert.equal(identity(signV2(crypto.generateKeyPairSync('ed25519').privateKey, owner, NOW), null, at(NOW)), null);
+  } finally { process.env.SPHERE_AUTH_PUBLIC_KEY_FILE = pubFile; }
+});
+
+test('python: a key file may list several keys', { skip: !python && 'no python with cryptography' }, () => {
+  const cases = { first: [signV2(pair.privateKey, owner, NOW), true], second: [signV2(second.privateKey, owner, NOW), true],
+    stranger: [signV2(crypto.generateKeyPairSync('ed25519').privateKey, owner, NOW), false] };
+  const clients = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'clients');
+  const script = `
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from sphere_auth import identity
+print(json.dumps({n: bool(identity(t, None, now=${NOW}, expect_host="${HOST}")) for n, (t, _) in json.loads(sys.stdin.read()).items()}))`;
+  const r = spawnSync(python, ['-I', '-c', script, clients], { input: JSON.stringify(cases), encoding: 'utf8',
+    env: { ...process.env, SPHERE_AUTH_PUBLIC_KEY_FILE: bundleFile } });
+  assert.equal(r.status, 0, r.stderr);
+  const got = JSON.parse(r.stdout);
+  for (const [name, c] of Object.entries(cases)) assert.equal(got[name], c[1], name);
+});
+
 test('every vendored copy matches clients/ (skipped when the sites are not next to this repo)', () => {
   const repo = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
   if (!fs.existsSync(path.join(repo, '..', 'NewsMap'))) return;

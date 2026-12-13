@@ -155,13 +155,14 @@ export function spec({ host, scopes, limits, dnsTypes, games = {}, boards = [] }
       { name: 'Media', description: 'The music library, manga and anime lists, and the film and TV watch list. Read only: nothing here plays, downloads or marks anything.' },
       { name: 'VPN', description: 'Health and totals only. Nothing here changes an exit or reveals how to connect.' },
       { name: 'Metrics', description: 'CPU and memory per app, sampled every 15 seconds.' },
+      { name: 'Security', description: 'Sign-in activity at the gateway: your own attempts, those of the people you added, and those that named no account. No addresses, account names or ids.' },
     ],
     paths: {
       ...gamePaths(),
       ...appPaths(),
       '/v1/me': { get: op('Account', 'Current key', 'The key\'s name, scopes, dates, call counts per endpoint and remaining rate limit.', null, 'Me', { id: 'getMe' }) },
       '/v1/summary': { get: op('Account', 'Summary', 'The headline of every part this key may read, asked at once: status, best fares, music, unread manga, anime behind and next airing, West, news, VPN, resources, game bots and tracked threads. A part that fails or takes over 8 seconds is `null` and listed under `unavailable`; the rest still answer.', null, 'Summary', {
-        id: 'getSummary', parameters: [q('only', 'Comma list of parts (status, flights, music, manga, anime, west, news, vpn, metrics, games, threads).', { type: 'string' }, false, 'status,flights')],
+        id: 'getSummary', parameters: [q('only', 'Comma list of parts (status, flights, music, manga, anime, west, news, vpn, metrics, games, threads, security).', { type: 'string' }, false, 'status,flights')],
         responses: { 400: err('only names an unknown part.') } }) },
       '/v1/status': { get: op('Health', 'Overall status', '`up` when every service answers, `degraded` when some do, `down` when none do.', 'health', 'Status', { id: 'getStatus' }) },
       '/v1/overview': { get: op('Health', 'Overview', 'Status, average uptime and, when the key also has `traffic`, the last 24 hours of traffic in one call.', 'health', 'Overview', { id: 'getOverview' }) },
@@ -191,6 +192,10 @@ export function spec({ host, scopes, limits, dnsTypes, games = {}, boards = [] }
       '/v1/web/check': { get: op('Web', 'Check a URL', 'Status, time to answer, redirect chain, TLS certificate and which security headers are set. A site that cannot be reached is `ok: false` with the reason, not an error.', 'web', 'WebCheck', {
         id: 'checkUrl', parameters: [q('url', 'Full http(s) URL.', { type: 'string', format: 'uri' }, true, 'https://example.com/')],
         responses: { 400: err('Not a usable URL.') } }) },
+      '/v1/security/signins': { get: op('Security', 'Sign-in activity', 'Sign-in attempts at the gateway, newest first, with counts for the whole window. `account` is `owner`, `member` or null (no known account was named).', 'security', 'SignIns', {
+        id: 'getSignIns', parameters: [q('since', 'How far back, 5m to 90d.', { type: 'string', pattern: '^\\d{1,4}(m|h|d)$', default: '24h' }, false, '7d'),
+          q('outcome', 'Only these.', { type: 'string', enum: ['success', 'failure', 'blocked', 'pending'] }),
+          q('limit', 'How many (1 to 200).', { type: 'integer', default: 50, minimum: 1, maximum: 200 })], responses: { 400: err('A parameter is not valid.') } }) },
       '/v1/web/dns': { get: op('Web', 'DNS lookup', 'Asks public resolvers (never the local network).', 'web', 'Dns', {
         id: 'dnsLookup', parameters: [q('name', 'Domain name.', { type: 'string' }, true, 'example.com'),
           q('type', 'Record type.', { type: 'string', enum: dnsTypes, default: 'A' })],
@@ -297,6 +302,7 @@ export function spec({ host, scopes, limits, dnsTypes, games = {}, boards = [] }
           status: { type: ['object', 'null'] }, flights: { type: ['object', 'null'] }, music: { type: ['object', 'null'] }, manga: { type: ['object', 'null'] }, anime: { type: ['object', 'null'] },
           west: { type: ['object', 'null'] }, news: { type: ['object', 'null'] }, vpn: { type: ['object', 'null'] }, metrics: { type: ['object', 'null'] },
           games: { type: ['object', 'null'] }, threads: { type: ['object', 'null'] },
+          security: { type: ['object', 'null'], description: 'failed_24h, blocked_24h, new_addresses_24h, last_sign_in_at, last_failure_at' },
           unavailable: { type: 'object', additionalProperties: { type: 'object', properties: { code: str(''), message: str('') } }, description: 'Parts that could not answer, with why' } } },
         MangaReading: { type: 'object', properties: { connected: { type: 'boolean', description: 'The AniList account is linked' }, unread_total: num(''),
           entries: { type: 'array', items: { allOf: [ref('Manga'), { type: 'object', properties: { progress: num('Chapters read'), list_status: { type: ['string', 'null'] },
@@ -368,6 +374,12 @@ export function spec({ host, scopes, limits, dnsTypes, games = {}, boards = [] }
         RecentRequests: { type: 'object', properties: { since: time(''), until: time(''), complete: { type: 'boolean' }, min_ms: num('Slow only'), total: num('Matching requests kept (the last 500 of each kind)'),
           requests: { type: 'array', items: { type: 'object', properties: { time: time(''), service: str(''), method: { type: ['string', 'null'] }, status: num(''), error: { type: ['string', 'null'] },
             duration_ms: num(''), outcome: { type: ['string', 'null'] }, auth: { type: ['string', 'null'] }, websocket: { type: 'boolean' }, request_id: { type: ['string', 'null'], description: "Same as the answer's X-Request-Id" } } } } } },
+        SignIns: { type: 'object', properties: { since: time(''), until: time(''), total: num('Matching attempts'), succeeded: num('In the window'), failed: num('In the window'), blocked: num('Refused while locked out, in the window'),
+          signins: { type: 'array', items: { type: 'object', properties: { time: time(''), outcome: str('success, failure, blocked or pending (a first step passed, the key not yet shown)'),
+            method: { type: ['string', 'null'], description: 'key, github_key, discord_key, passkey, device, device_code, enroll, guest_link, invite, key_check, github, discord' },
+            reason: { type: ['string', 'null'], description: 'Why it failed' }, account: { type: ['string', 'null'], enum: ['owner', 'member', null] },
+            country: { type: ['string', 'null'] }, device: { type: ['string', 'null'], description: 'Browser and system, e.g. Chrome on Windows' },
+            service: { type: ['string', 'null'], description: 'The service the sign-in was on its way to' }, flags: { type: 'array', items: { type: 'string' }, description: 'new_address, cross_site, locked_address, locked_account' } } } } } },
         Dns: { type: 'object', properties: { name: str(''), type: str(''), answers: { type: 'array', items: {} }, ms: num(''), note: str('Why there are no answers') } },
       },
     },
