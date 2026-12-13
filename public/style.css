@@ -260,6 +260,9 @@ body.login {
 .row-text b { display: flex; align-items: center; gap: 8px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row-text span { color: var(--muted); font-size: 13px; }
 .row-actions { display: flex; gap: 2px; flex: none; }
+.row-icon.bad { background: color-mix(in srgb, var(--bad) 13%, transparent); color: var(--bad); }
+.rows.scroll { max-height: 440px; overflow-y: auto; }
+.sec-head .muted.bad { color: var(--bad); }
 .rows .empty { color: var(--muted); justify-content: center; padding: 22px 14px; text-align: center; font-size: 14px; }
 
 .foot { margin-top: 36px; text-align: center; color: var(--faint); font-size: 13px; }

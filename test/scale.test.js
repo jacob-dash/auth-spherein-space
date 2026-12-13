@@ -59,10 +59,12 @@ function seed(key) {
   return { users: { 1: { login: 't', webauthnId: 'AAAAAAAAAAAAAAAAAAAAAA' } },
     credentials: [{ id: key.id, publicKey: key.publicKey, counter: 0, transports: [], userId: '1', login: 't', name: 'Key', createdAt: now }] };
 }
-async function gateway(dir, env = {}) {
+// `more`: extra top-level config (a test's own "security" settings). The waits after failed
+// sign-ins are short here unless a test asks for them.
+async function gateway(dir, env = {}, more = {}) {
   const port = await freePort();
   fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ domain: 'test.local', authHost: AUTH, port, sessionDays: 14, allowedGithubIds: [1],
-    sites: [{ host: ENF, name: 'Enf', upstream: up, mode: 'enforce', assertion: 'v2' }] }));
+    security: { slowMs: 10 }, sites: [{ host: ENF, name: 'Enf', upstream: up, mode: 'enforce', assertion: 'v2', guests: true }], ...more }));
   const g = { port, dir, output: '' };
   g.proc = spawn(process.execPath, [...SQLITE_FLAG, 'src/server.js'], { cwd: ROOT,
     env: { ...process.env, SPHERE_AUTH_CONFIG: path.join(dir, 'config.json'), SPHERE_AUTH_DATA: dir, SPHERE_AUTH_LOG_FLUSH_MS: '50', ...env } });
@@ -182,14 +184,142 @@ test('a device code signs a TV in once, after a key session approves it', async 
   await stop(g);
 });
 
-test('ten wrong tries from one address and it has to wait', async () => {
+test('five wrong keys from one address and it is locked out for a quarter of an hour; wrong links never lock it', async () => {
+  const dir = tmp();
+  fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify(seed(securityKey())));
+  const g = await gateway(dir, {}, { security: { slowMs: 0 } });
+  const bad = async (ip) => { const c = await challenge(g, ip); return answer(g, c.flow, securityKey().assert(c.challenge), ip); };
+  for (let i = 0; i < 5; i++) assert.equal((await bad('203.0.113.50')).status, 400);
+  const held = await bad('203.0.113.50');
+  assert.equal(held.status, 429);
+  const wait = Number(held.headers['retry-after']);
+  assert.ok(wait > 14 * 60 && wait <= 15 * 60, `Retry-After ${held.headers['retry-after']}`);
+  assert.match(held.body, /about 15 minutes/);
+  assert.equal((await bad('203.0.113.51')).status, 400, 'another address is not held back');
+  // A guest link someone made for that address still opens while it is locked out of signing in.
+  const link = (ip) => request(g, AUTH, `/pass/${b64(crypto.randomBytes(32))}`, { ip });
+  assert.equal((await link('203.0.113.50')).status, 410, 'a dead link answers as itself, not 429');
+  // Dead links from an address, however many (a neighbour behind the same public address, an old
+  // bookmark), never lock it out of anything: not links, not signing in, not the enrolment link.
+  for (let i = 0; i < 8; i++) assert.equal((await link('203.0.113.52')).status, 410);
+  const cb = await request(g, AUTH, '/auth/github/callback?state=x&code=y', { ip: '203.0.113.52' });
+  assert.equal(cb.status, 400, `signing in is not held: ${cb.status}`);
+  assert.equal((await request(g, AUTH, `/enroll?t=${b64(crypto.randomBytes(32))}`, { ip: '203.0.113.52' })).status, 400, 'the enrolment link is not held');
+  assert.equal((await bad('203.0.113.52')).status, 400);
+  await stop(g);
+});
+
+test('a page on another site cannot lock the address of whoever visits it out of signing in, or use up its device codes', async () => {
   const dir = tmp();
   fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify(seed(securityKey())));
   const g = await gateway(dir);
-  const bad = () => request(g, AUTH, `/pass/${b64(crypto.randomBytes(32))}`, { ip: '203.0.113.50' });
-  for (let i = 0; i < 10; i++) assert.equal((await bad()).status, 410);
-  assert.equal((await bad()).status, 429);
-  assert.equal((await request(g, AUTH, `/pass/${b64(crypto.randomBytes(32))}`, { ip: '203.0.113.51' })).status, 410, 'another address is not held back');
+  // Five junk guest links, loaded the way an <img> on another site would make the visitor's browser load them.
+  const asImage = { 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'no-cors', 'sec-fetch-dest': 'image' };
+  for (let i = 0; i < 5; i++) assert.equal((await request(g, AUTH, `/pass/${b64(crypto.randomBytes(32))}`, { ip: '203.0.113.60', headers: asImage })).status, 410);
+  // The visitor then signs in from that address: not held back.
+  const cb = await request(g, AUTH, '/auth/github/callback?state=x&code=y', { ip: '203.0.113.60', headers: { 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' } });
+  assert.equal(cb.status, 400, `not 429: ${cb.status} ${cb.headers['retry-after'] || ''}`);
+  // And another site's page cannot ask for device codes in the visitor's name.
+  const dc = await request(g, AUTH, '/device/start', { ip: '203.0.113.60', headers: asImage });
+  assert.equal(dc.status, 403);
+  assert.equal(dc.headers['set-cookie'], undefined);
+  assert.equal((await request(g, AUTH, '/device/start', { ip: '203.0.113.60', headers: { 'sec-fetch-site': 'same-origin', 'sec-fetch-mode': 'cors', 'sec-fetch-dest': 'empty' } })).status, 200, 'the sign-in page itself may');
+  assert.equal((await request(g, AUTH, '/device/start', { ip: '203.0.113.61' })).status, 200, 'a TV browser without fetch metadata may');
+  await stop(g);
+});
+
+// The whole path a real sign-in takes: logged with who, where from and where to; a failed key
+// check counts against the account; the owner's portal lists both.
+test('sign-ins are logged, good and bad, and the portal shows them to the owner', async () => {
+  const key = securityKey(), dir = tmp(), outbox = tmp();
+  fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify(seed(key)));
+  let g = await gateway(dir, { SPHERE_AUTH_ALERT_OUTBOX: outbox });
+  const ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/140.0 Safari/537.36';
+  const from = (ip) => ({ ip, headers: { origin: ORIGIN, 'content-type': 'application/json', 'user-agent': ua, 'cf-ipcountry': 'NL' } });
+  const tryKey = async (ip, make) => {
+    const o = await request(g, AUTH, '/webauthn/login/options', { method: 'POST', body: JSON.stringify({ rd: `https://${ENF}/page` }), ...from(ip) });
+    const flow = cookieOf(o, FLOW), f = from(ip);
+    f.headers.cookie = `${FLOW}=${flow}`;
+    return request(g, AUTH, '/webauthn/login/verify', { method: 'POST', body: JSON.stringify(make(JSON.parse(o.body).challenge)), ...f });
+  };
+  // the first sign-in ever: its address is learned, nothing to compare it with
+  const first = await tryKey('203.0.113.80', (c) => key.assert(c));
+  assert.equal(first.status, 200, first.body);
+  const token = cookieOf(first, SESSION);
+  // a key check that does not pass (signed for another origin), from somewhere else
+  assert.equal((await tryKey('203.0.113.81', (c) => key.assert(c, { origin: 'https://evil.test.local' }))).status, 400);
+  // and a sign-in from a third address: new for this account
+  assert.equal((await tryKey('203.0.113.82', (c) => key.assert(c))).status, 200);
+
+  const me = JSON.parse((await request(g, AUTH, '/api/me', asOwner(token))).body);
+  assert.equal(me.signinsFailed, 1);
+  const [newest, failed, oldest] = me.signins;
+  assert.deepEqual({ outcome: oldest.outcome, user: oldest.user, ip: oldest.ip, country: oldest.country, device: oldest.device, site: oldest.site, flags: oldest.flags },
+    { outcome: 'success', user: 't', ip: '203.0.113.80', country: 'NL', device: 'Chrome on Windows', site: ENF, flags: [] });
+  assert.equal(oldest.method, 'Security key');
+  assert.deepEqual({ outcome: failed.outcome, user: failed.user, ip: failed.ip, reason: failed.reason },
+    { outcome: 'failure', user: 't', ip: '203.0.113.81', reason: 'the key check did not pass' });
+  assert.deepEqual(newest.flags, ['new_address']);
+  assert.ok(Math.abs(newest.at - Date.now()) < 60e3, 'a timestamp');
+  // nothing secret in what the portal is given
+  assert.doesNotMatch(JSON.stringify(me.signins), new RegExp(`${key.id}|${token}`));
+
+  // the new address reached the outbox as one message in Nova's format
+  const files = fs.readdirSync(outbox).filter((f) => /^msg-\d+\.json$/.test(f));
+  assert.equal(files.length, 1, fs.readdirSync(outbox).join(', '));
+  const msg = JSON.parse(fs.readFileSync(path.join(outbox, files[0]), 'utf8'));
+  assert.match(msg.text, /^\*\*New address\*\*: t signed in from 203\.0\.113\.82 \(NL\)/);
+  assert.equal(msg.kind, 'security');
+
+  // the log is in the store: still there after a restart, and readable from the command line
+  await stop(g);
+  g = await gateway(dir);
+  assert.equal(JSON.parse((await request(g, AUTH, '/api/me', asOwner(token))).body).signins.length, 3);
+  await stop(g);
+  const cli = spawnSync(process.execPath, [...SQLITE_FLAG, 'scripts/signins.mjs', '--failed', '--json'],
+    { cwd: ROOT, env: { ...process.env, SPHERE_AUTH_DATA: dir }, encoding: 'utf8' });
+  assert.equal(cli.status, 0, cli.stderr);
+  const line = JSON.parse(cli.stdout.trim());
+  assert.deepEqual({ outcome: line.outcome, user: line.user, ip: line.ip, ua: line.ua, site: line.site, reason: line.reason },
+    { outcome: 'failure', user: 't', ip: '203.0.113.81', ua, site: ENF, reason: 'key_check_failed' });
+});
+
+test('failed key checks lock the account, whatever address they come from; the key itself still signs in', async () => {
+  const key = securityKey(), dir = tmp(), outbox = tmp();
+  fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify(seed(key)));
+  const g = await gateway(dir, { SPHERE_AUTH_ALERT_OUTBOX: outbox }, { security: { slowMs: 0, lockAfter: 4, alertAfter: 2, lockMinutes: [0.02] } });
+  const attempt = async (ip, good) => {
+    const c = await challenge(g, ip);
+    return answer(g, c.flow, key.assert(c.challenge, good ? {} : { origin: 'https://evil.test.local' }), ip);
+  };
+  // four failures, each from a different address: no address is anywhere near its own limit
+  for (let i = 0; i < 4; i++) assert.equal((await attempt(`203.0.113.${100 + i}`, false)).status, 400);
+  const texts = () => fs.readdirSync(outbox).filter((f) => f.endsWith('.json')).sort().map((f) => JSON.parse(fs.readFileSync(path.join(outbox, f), 'utf8')).text);
+  assert.equal(texts().length, 2, texts().join('\n'));
+  assert.match(texts()[0], /^\*\*Failed sign-ins\*\*: 2 in 15 minutes against the account t/);
+  assert.match(texts()[1], /^\*\*Sign-in locked\*\*: the account t is locked out of signing in with GitHub or Discord for/);
+  // The lock holds back sign-ins that start with GitHub or Discord (the path of someone with the
+  // password and not the key; test/security.test.js). The key alone needs the key, and is not held.
+  assert.equal((await attempt('203.0.113.120', true)).status, 200, 'the right key from a clean address signs in while the account is locked');
+  await stop(g);
+});
+
+test('a key nobody registered counts against the address only, and tries slow down before the lockout', async () => {
+  const key = securityKey(), dir = tmp();
+  fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify(seed(key)));
+  const g = await gateway(dir, {}, { security: { slowMs: 150, slowAfter: 2, lockAfter: 5 } });
+  const stranger = async (ip) => { const c = await challenge(g, ip); return answer(g, c.flow, securityKey().assert(c.challenge), ip); };
+  const timed = async (fn) => { const t0 = Date.now(); const r = await fn(); return [r.status, Date.now() - t0]; };
+  const [, quick] = await timed(() => stranger('203.0.113.130'));
+  await stranger('203.0.113.130');
+  const [status, slow] = await timed(() => stranger('203.0.113.130'));   // third: waits 150 ms first
+  assert.equal(status, 400);
+  assert.ok(slow >= 140 && slow > quick + 100, `third try took ${slow} ms, the first ${quick} ms`);
+  // the owner, from their own address, is not slowed or locked by a stranger's failures
+  const c = await challenge(g, '203.0.113.131');
+  const [ok, took] = await timed(() => answer(g, c.flow, key.assert(c.challenge), '203.0.113.131'));
+  assert.equal(ok, 200);
+  assert.ok(took < 140, `the owner waited ${took} ms`);
   await stop(g);
 });
 
@@ -266,9 +396,9 @@ test('two instances: a device code started on one is approved and collected on t
 
 test('two instances: limits are counted once, not per instance', two, async () => {
   await pair();
-  // wrong guesses: 10 in all, whichever instance takes them
+  // wrong guesses: 5 in all, whichever instance takes them
   const bad = (g) => request(g, AUTH, `/pass/${b64(crypto.randomBytes(32))}`, { ip: '203.0.113.70' });
-  for (let i = 0; i < 5; i++) { assert.equal((await bad(A)).status, 410); assert.equal((await bad(B)).status, 410); }
+  for (const g of [A, B, A, B, A]) assert.equal((await bad(g)).status, 410);
   assert.equal((await bad(A)).status, 429);
   assert.equal((await bad(B)).status, 429);
   // device codes: three waiting per address

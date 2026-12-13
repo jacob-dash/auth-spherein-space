@@ -31,7 +31,7 @@ test('every change is one row, and survives a restart', async () => {
   await st.close();
 
   st = await State.open({ dataDir: dir });
-  assert.deepEqual(st.counts(), { credentials: 1, sessions: 1, users: 1, passes: 1, members: 1, invites: 1, apikeys: 1, enrolls: 0 });
+  assert.deepEqual(st.counts(), { credentials: 1, sessions: 1, users: 1, passes: 1, members: 1, invites: 1, apikeys: 1, enrolls: 0, signins: 0 });
   assert.equal(st.session(keep).login, 'owner');
   assert.equal(st.session(gone), null);
   assert.equal(st.credential('cred-1').counter, 7);
@@ -47,7 +47,7 @@ test('every change is one row, and survives a restart', async () => {
   assert.equal(st.session(ms), null);
   assert.equal(st.credential('cred-m'), undefined);
   assert.equal(st.invite(invite), null);
-  assert.deepEqual(st.counts(), { credentials: 1, sessions: 1, users: 1, passes: 1, members: 0, invites: 0, apikeys: 1, enrolls: 0 });
+  assert.deepEqual(st.counts(), { credentials: 1, sessions: 1, users: 1, passes: 1, members: 0, invites: 0, apikeys: 1, enrolls: 0, signins: 0 });
   await st.close();
 });
 

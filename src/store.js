@@ -86,7 +86,12 @@ export const discord = () => oauthApp('discord.json');
 // such record exists) and take(kind, key) (remove it), each resolving true only for the one
 // call that did it: the database, not each instance's memory, decides who gets a new
 // credential id or uses an invite.
-export const KINDS = ['credentials', 'sessions', 'users', 'passes', 'members', 'invites', 'apikeys', 'enrolls'];
+export const KINDS = ['credentials', 'sessions', 'users', 'passes', 'members', 'invites', 'apikeys', 'enrolls', 'signins'];
+// The sign-in log (kind "signins"): how long an entry is kept, and how many at most.
+export const SIGNIN_DAYS = 90;
+export const SIGNINS_MAX = 2000;
+// Addresses remembered per owner or member, to tell a sign-in from a new one.
+const ADDRESSES_MAX = 50;
 
 export async function openSqlite(dbFile) {
   let DatabaseSync;
@@ -190,6 +195,8 @@ export class State {
     // invites:     sha256(token) -> { member, createdAt, expiresAt }
     // enrolls:     sha256(token) -> { userId, login, expiresAt }   (npm run enroll; used once)
     // apikeys:     sha256(token) -> { id, name, scopes, owner, hint, createdAt, expiresAt|null, lastUsedAt, uses, usage: { endpoint: calls } }
+    // signins:     "<ms, 13 digits>-<counter><8 hex>" -> { at, outcome, method, reason?, user?, userId?, ip, country?, ua?, device?, site?, rid?, flags? }
+    //              (src/security.js writes them). users and members also carry `ips`: { address: last sign-in from it }.
   }
 
   // ---------- memory <-> backend ----------
@@ -350,7 +357,40 @@ export class State {
     for (const [k, i] of [...this.d.invites]) if (i.expiresAt < now || !this.d.members.has(i.member)) this.#del('invites', k);
     for (const [k, a] of [...this.d.apikeys]) if (a.expiresAt && a.expiresAt < now) this.#del('apikeys', k);
     for (const [k, e] of [...this.d.enrolls]) if (!(e.expiresAt > now)) this.#del('enrolls', k);
+    for (const [k, e] of [...this.d.signins]) if (!(e.at > now - SIGNIN_DAYS * 86400e3)) this.#del('signins', k);
   }
+
+  // ---------- the sign-in log ----------
+  // One record per sign-in attempt, newest SIGNINS_MAX kept for SIGNIN_DAYS. The key starts with
+  // the time, so sorting the keys sorts the log.
+  addSignin(ev) {
+    // Two in one millisecond keep the order they were written in (a counter), and two instances
+    // never pick the same key (random).
+    this.signinSeq = ((this.signinSeq || 0) + 1) % 10000;
+    const key = `${String(ev.at).padStart(13, '0')}-${String(this.signinSeq).padStart(4, '0')}${crypto.randomBytes(4).toString('hex')}`;
+    this.#put('signins', key, ev);
+    const over = this.d.signins.size - SIGNINS_MAX;
+    if (over > 0) for (const k of [...this.d.signins.keys()].sort().slice(0, over)) this.#del('signins', k);
+    return ev;
+  }
+  // Newest first.
+  signins() { return [...this.d.signins.keys()].sort().reverse().map((k) => this.d.signins.get(k)); }
+  // Notes that an owner ("users") or a member ("members") signed in from this address. True
+  // when they have signed in before, but never from here. The first address ever is learned
+  // without saying so: there is nothing to compare it with.
+  signedInFrom(kind, id, address, now = Date.now()) {
+    const rec = this.d[kind]?.get(String(id));
+    if (!rec || !address) return false;
+    const ips = rec.ips && typeof rec.ips === 'object' ? rec.ips : (rec.ips = {});
+    const fresh = !(address in ips) && Object.keys(ips).length > 0;
+    ips[address] = now;
+    const all = Object.entries(ips);
+    if (all.length > ADDRESSES_MAX) rec.ips = Object.fromEntries(all.sort((a, b) => b[1] - a[1]).slice(0, ADDRESSES_MAX));
+    this.#save(kind, rec);
+    return fresh;
+  }
+  // When they last signed in from this address (0: never).
+  lastSignInFrom(kind, id, address) { return Number(this.d[kind]?.get(String(id))?.ips?.[address]) || 0; }
 
   // ---------- guest links ----------
   // One or more sites, until they expire or are turned off. Only the token's hash is kept,

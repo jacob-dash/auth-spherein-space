@@ -27,6 +27,10 @@ const CHECK_WAIT = 3000;
 const PASSED = ['user-agent', 'accept', 'accept-language', 'accept-encoding', 'sec-fetch-mode', 'sec-fetch-site',
   'sec-fetch-dest', 'sec-ch-ua', 'sec-ch-ua-mobile', 'sec-ch-ua-platform'];
 const NO_STORE = { 'cache-control': 'no-store', 'cdn-cache-control': 'no-store', 'cloudflare-cdn-cache-control': 'no-store' };
+// The gate's own short answers (redirect to the challenge, denied, not a browser) carry the same
+// basics as every other answer of the gateway.
+const OWN = { ...NO_STORE, 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'x-frame-options': 'DENY',
+  'strict-transport-security': 'max-age=31536000; includeSubDomains' };
 
 export function createAnubis(cfg, log) {
   if (!cfg || !cfg.url || !Array.isArray(cfg.hosts) || !cfg.hosts.length) return null;
@@ -98,7 +102,7 @@ export function createAnubis(cfg, log) {
       const redir = new URL(req.url, `https://${host}`).searchParams.get('redir');
       let to = '/';
       try { const u = new URL(redir || '/', `https://${host}`); if (u.host === host) to = u.pathname + u.search; } catch { /* front page */ }
-      res.writeHead(307, { location: to, ...NO_STORE });
+      res.writeHead(307, { location: to, ...OWN });
       res.end();
     });
     req.pipe(rq);
@@ -111,7 +115,7 @@ export function createAnubis(cfg, log) {
     if (!hosts.has(host)) return false;
     if (path.startsWith(ANUBIS_PREFIX)) {
       if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'POST') {
-        res.writeHead(405, { 'content-type': 'text/plain', ...NO_STORE }); res.end('Method not allowed'); return true;
+        res.writeHead(405, { 'content-type': 'text/plain', ...OWN }); res.end('Method not allowed'); return true;
       }
       t.outcome = 'anubis';
       proxyChallenge(req, res, host, ip, fix);
@@ -123,16 +127,16 @@ export function createAnubis(cfg, log) {
     if (verdict === 'pass' || verdict === 'unavailable') return false;
     t.outcome = 'anubis_' + verdict;
     if (verdict === 'deny') {
-      res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', ...NO_STORE });
+      res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', ...OWN });
       res.end('Access denied.');
       return true;
     }
     if (req.method === 'GET' || req.method === 'HEAD') {
-      res.writeHead(307, { location: `${ANUBIS_PREFIX}?redir=${encodeURIComponent(`https://${host}${req.url}`)}`, ...NO_STORE });
+      res.writeHead(307, { location: `${ANUBIS_PREFIX}?redir=${encodeURIComponent(`https://${host}${req.url}`)}`, ...OWN });
       res.end();
       return true;
     }
-    res.writeHead(401, { 'content-type': 'application/json', ...NO_STORE });
+    res.writeHead(401, { 'content-type': 'application/json', ...OWN });
     res.end(JSON.stringify({ error: `Open https://${host}/ in a browser first.` }));
     return true;
   }

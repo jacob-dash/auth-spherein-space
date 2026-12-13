@@ -15,6 +15,8 @@
 // to the portal's sign-in page while the visitor has no portal session, so every
 // site signs in the same way. With a session they pass through untouched, so a site
 // that does not trust X-Sphere-Auth yet can still finish its own sign-in.
+// A site's `passHeaders` lists the X-Sphere-* headers its own clients send it (the Sphere hub's
+// key, fleet and client credentials); every other x-sphere-* header a visitor sends is deleted.
 //
 // Signing in: a security key alone (discoverable credential + PIN), or GitHub and
 // then the security key. GitHub alone only works until the first key is registered.
@@ -63,6 +65,7 @@ import { openShared } from './shared.js';
 import { invitePage, linkPage, loginPage, memberPage, passLandingPage, passPage, portalPage } from './pages.js';
 import { SCOPES, createApi } from './api.js';
 import { createAnubis } from './anubis.js';
+import { createSecurity, crossSiteFetch } from './security.js';
 import { buildConfig, describeDiff, diffConfig, revOf, watchConfig } from './config.js';
 import { buildInfo } from './sphere-kit.js';
 import * as telemetry from './telemetry.js';
@@ -176,11 +179,18 @@ function staticFile(f) {
   return c.body;
 }
 const SECURITY = {
-  'content-security-policy': "default-src 'self'; img-src 'self' https://avatars.githubusercontent.com data:; "
+  'content-security-policy': "default-src 'self'; img-src 'self' https://avatars.githubusercontent.com data:; object-src 'none'; "
     + "frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://github.com",
   'x-frame-options': 'DENY',
   'x-content-type-options': 'nosniff',
   'referrer-policy': 'same-origin',
+  // No other window keeps a handle on the portal's pages, and only spherein.space pages may
+  // load its files (a site's wall page uses the portal's stylesheet and mark).
+  'cross-origin-opener-policy': 'same-origin',
+  'cross-origin-resource-policy': 'same-site',
+  // Security keys and passkeys here only; nothing else a page could ask the browser for.
+  'permissions-policy': 'publickey-credentials-get=(self), publickey-credentials-create=(self), camera=(), microphone=(), '
+    + 'geolocation=(), payment=(), usb=(), serial=(), bluetooth=(), hid=(), display-capture=(), browsing-topics=()',
   'strict-transport-security': HSTS,
   'cache-control': 'no-store',
   'cdn-cache-control': 'no-store',
@@ -220,8 +230,12 @@ function setCookie(res, name, value, { maxAge, domain } = {}) {
   const prev = res.getHeader('set-cookie') || [];
   res.setHeader('set-cookie', [...prev, parts.join('; ')]);
 }
+// How long an address (or the account it named) is still locked out of signing in, in seconds,
+// for the request that was turned away: its 429 says so in Retry-After.
+const lockedFor = new WeakMap();
 function send(res, status, body, type = 'text/html; charset=utf-8', extra = {}) {
-  res.writeHead(status, { ...SECURITY, 'content-type': type, ...extra });
+  const wait = status === 429 && res.req ? lockedFor.get(res.req) : 0;
+  res.writeHead(status, { ...SECURITY, 'content-type': type, ...(wait ? { 'retry-after': String(wait) } : {}), ...extra });
   res.end(body);
 }
 const json = (res, status, obj) => send(res, status, JSON.stringify(obj), 'application/json');
@@ -362,9 +376,38 @@ async function endFlow(req, res) {
   setCookie(res, FLOW, '', { maxAge: 0 });
 }
 
-// Failed sign-ins per address, so nobody can grind at it.
-async function limited(req) { return await limits.count(`fail:${addrKey(req)}`) >= 10; }
-const failed = (req) => limits.hit(`fail:${addrKey(req)}`, 600e3);
+// Failed sign-ins: logged, slowed down, then locked out, per address and per account, with
+// alerts (src/security.js; "security" in the config).
+const IP_SHAPE = /^[0-9A-Fa-f:.]{2,45}$/;
+const security = createSecurity({ state, limits, log, settings: () => C.security,
+  outbox: process.env.SPHERE_AUTH_ALERT_OUTBOX || '',
+  pendingWaitMs: Number(process.env.SPHERE_AUTH_PENDING_WAIT_MS) || FLOW_TTL + 5000,
+  who: (req) => {
+    const ip = clientIp(req).replace(/%.*$/, '').replace(/^::ffff:(?=\d+\.)/i, ''), ua = String(req.headers['user-agent'] || '');
+    const country = String(req.headers['cf-ipcountry'] || '');
+    return { ip: IP_SHAPE.test(ip) ? ip : '', addr: addrKey(req), country: /^[A-Z0-9]{2}$/.test(country) ? country : '',
+      // eslint-disable-next-line no-control-regex
+      ua: ua.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 200), device: ua ? device(ua) : '', rid: req[TRACE]?.traceId };
+  } });
+// True when this address (or the account in `about`) is locked out; else it has waited its turn.
+async function limited(req, about) {
+  const secs = await security.check(req, about);
+  if (secs) lockedFor.set(req, secs);
+  return secs > 0;
+}
+const failed = (req, ev) => security.failure(req, ev);
+// "Too many failed attempts. Try again in about 15 minutes."
+function tooManyFails(req, what = 'failed attempts') {
+  const m = Math.ceil((lockedFor.get(req) || 60) / 60);
+  return `Too many ${what}. Try again in ${m < 90 ? `about ${m} minute${m === 1 ? '' : 's'}` : `about ${Math.round(m / 60)} hours`}.`;
+}
+// The site a sign-in is on its way to (from its return address), for the log.
+function rdHost(rd) {
+  try { const h = new URL(String(rd)).hostname; return C.sites.has(h) ? h : null; } catch { return null; }
+}
+const methodOf = (amr) => (amr.includes('device') ? 'device' : amr.includes('enroll') ? 'enroll'
+  : amr.includes('hwk') ? (amr.includes('github') ? 'github_key' : amr.includes('discord') ? 'discord_key' : 'key')
+    : amr.includes('discord') ? 'discord' : 'github');
 
 // Requests per address that make the gateway remember something (a sign-in flow, a
 // device code), so nobody can fill those tables and push real sign-ins out of them.
@@ -425,6 +468,7 @@ async function signIn(req, res, user, amr, rd) {
   setCookie(res, SESSION, token, { maxAge: C.sessionDays * 86400, domain: DOMAIN });
   await endFlow(req, res);
   log(`signed in ${user.login} (${amr.join('+')}) from ${clientIp(req)}`);
+  await security.success(req, { method: methodOf(amr), user: user.login, userId: user.id, site: rdHost(rd), kind: 'users', id: user.id });
   return safeReturn(rd);
 }
 
@@ -438,6 +482,7 @@ async function memberSignIn(req, res, m, rd) {
   await endFlow(req, res);
   state.touchMember(m);
   log(`member ${m.id} signed in from ${clientIp(req)}`);
+  await security.success(req, { method: 'passkey', user: m.name, userId: `m:${m.id}`, site: rdHost(rd), kind: 'members', id: m.id });
   const back = safeReturn(rd);
   return m.hosts.includes(new URL(back).hostname) ? back : `${ORIGIN}/`;
 }
@@ -460,10 +505,10 @@ async function githubStart(req, res, url) {
 async function githubCallback(req, res, url) {
   const flow = await flowOf(req), gh = github();
   const st = url.searchParams.get('state') || '';
-  if (await limited(req)) return send(res, 429, loginPage({ error: 'Too many failed attempts. Try again in a few minutes.' }));
+  if (await limited(req, { method: 'github', site: rdHost(flow?.rd) })) return send(res, 429, loginPage({ error: tooManyFails(req) }));
   if (!gh || !flow?.oauthState || st.length !== flow.oauthState.length
       || !crypto.timingSafeEqual(Buffer.from(st), Buffer.from(flow.oauthState))) {
-    await failed(req);
+    await failed(req, { method: 'github', reason: 'bad_state', site: rdHost(flow?.rd) });
     return send(res, 400, loginPage({ error: 'That GitHub sign-in expired or was not started here. Try again.' }));
   }
   // The state is good for one callback only.
@@ -487,7 +532,7 @@ async function githubCallback(req, res, url) {
     }).catch(() => {});
     const id = String(u.id || '');
     if (!C.allowed.has(id)) {
-      await failed(req);
+      await failed(req, { method: 'github', reason: 'not_allowed', user: u.login, site: rdHost(flow.rd) });
       log(`refused GitHub account ${u.login} (${id}) from ${clientIp(req)}`);
       return send(res, 403, loginPage({ error: `GitHub account ${u.login || '?'} is not allowed here.` }));
     }
@@ -497,12 +542,15 @@ async function githubCallback(req, res, url) {
       // GitHub is only the first half once a key exists: the key finishes it.
       flow.pending = user; flow.oauthState = null;
       await saveFlow(flow);
+      await security.pending(req, { method: 'github', user: u.login, userId: id, site: rdHost(flow.rd) });
       return redirect(res, `${ORIGIN}/login?step=key`);
     }
     return redirect(res, await signIn(req, res, user, ['github'], flow.rd));
   } catch (e) {
     if (e instanceof Busy) throw e;
     log(`GitHub sign-in failed: ${e.message}`);
+    // Logged, not counted: GitHub being slow must not lock anyone out.
+    await security.failure(req, { method: 'github', reason: 'provider_error', site: rdHost(flow.rd), uncounted: true });
     return send(res, 502, loginPage({ error: 'GitHub did not complete the sign-in. Try again.' }));
   }
 }
@@ -529,10 +577,10 @@ async function discordCallback(req, res, url) {
   const flow = await flowOf(req), dc = discord();
   const st = url.searchParams.get('state') || '';
   const expired = 'That Discord sign-in expired or was not started here. Try again.';
-  if (await limited(req)) return send(res, 429, loginPage({ error: 'Too many failed attempts. Try again in a few minutes.' }));
+  if (await limited(req, { method: 'discord', site: rdHost(flow?.rd) })) return send(res, 429, loginPage({ error: tooManyFails(req) }));
   if (!dc || !flow?.oauthState || st.length !== flow.oauthState.length
       || !crypto.timingSafeEqual(Buffer.from(st), Buffer.from(flow.oauthState))) {
-    await failed(req);
+    await failed(req, { method: 'discord', reason: 'bad_state', site: rdHost(flow?.rd) });
     return send(res, 400, loginPage({ error: expired }));
   }
   if (!await claimFlow(flow, 'oauthState')) return send(res, 400, loginPage({ error: expired }));
@@ -557,21 +605,24 @@ async function discordCallback(req, res, url) {
     }).catch(() => {});
     const did = String(u.id || ''), owner = C.discordOwners.get(did);
     if (!owner) {
-      await failed(req);
+      await failed(req, { method: 'discord', reason: 'not_allowed', user: u.username, site: rdHost(flow.rd) });
       log(`refused Discord account ${u.username} (${did}) from ${clientIp(req)}`);
       return send(res, 403, loginPage({ error: `Discord account ${u.username || '?'} is not allowed here.` }));
     }
     if (!state.credentialsOf(owner).length) {
       log(`Discord sign-in for ${owner} refused: no security key registered yet`);
+      await security.failure(req, { method: 'discord', reason: 'no_key', user: state.user(owner).login, userId: owner, site: rdHost(flow.rd), uncounted: true });
       return send(res, 403, loginPage({ error: 'Register a security key first (sign in with GitHub); Discord then works as the first step.' }));
     }
     const login = state.user(owner).login;
     flow.pending = { id: owner, login, via: 'discord' }; flow.oauthState = null;
     await saveFlow(flow);
+    await security.pending(req, { method: 'discord', user: login, userId: owner, site: rdHost(flow.rd) });
     return redirect(res, `${ORIGIN}/login?step=key`);
   } catch (e) {
     if (e instanceof Busy) throw e;
     log(`Discord sign-in failed: ${e.message}`);
+    await security.failure(req, { method: 'discord', reason: 'provider_error', site: rdHost(flow.rd), uncounted: true });
     return send(res, 502, loginPage({ error: 'Discord did not complete the sign-in. Try again.' }));
   }
 }
@@ -595,16 +646,25 @@ async function loginOptions(req, res) {
 
 async function loginVerify(req, res) {
   const flow = await flowOf(req);
-  if (await limited(req)) return json(res, 429, { error: 'Too many failed attempts. Try again in a few minutes.' });
-  if (!flow?.challenge) return json(res, 400, { error: 'This sign-in expired. Reload and try again.' });
+  if (!flow?.challenge) {
+    if (await limited(req, { site: rdHost(flow?.rd) })) return json(res, 429, { error: tooManyFails(req) });
+    return json(res, 400, { error: 'This sign-in expired. Reload and try again.' });
+  }
   const body = await readJson(req).catch(() => null);
   const cred = body && state.credential(body.id);
+  // The account this attempt is about: the one the first step named, else the key's own.
+  const about = flow.pending ? { id: flow.pending.id, login: flow.pending.login }
+    : cred ? { id: cred.userId, login: cred.userId.startsWith('m:') ? state.member(cred.userId.slice(2))?.name : state.user(cred.userId).login } : null;
+  const via = flow.pending ? (flow.pending.via === 'discord' ? 'discord_key' : 'github_key') : cred?.userId.startsWith('m:') ? 'passkey' : 'key';
+  const tried = { method: via, user: about?.login, userId: about?.id, account: about?.id, site: rdHost(flow.rd) };
+  if (await limited(req, tried)) return json(res, 429, { error: tooManyFails(req) });
   // A member's passkey: only on its own (never as GitHub's second half), only while they may sign in.
   const member = cred?.userId.startsWith('m:') ? state.member(cred.userId.slice(2)) : null;
   const ownerKey = cred && C.allowed.has(cred.userId);
   if (!cred || (!ownerKey && !(member && C.allowed.has(member.owner) && !flow.pending))
       || (flow.pending && flow.pending.id !== cred.userId)) {
-    await failed(req);
+    // Against the account only when the first step named it: an unknown key names nobody.
+    await failed(req, { ...tried, reason: 'unknown_key', ...(flow.pending ? {} : { user: undefined, userId: undefined, account: undefined }) });
     return json(res, 400, { error: 'That security key is not registered here.' });
   }
   // A challenge is answered once: the flow is taken, and goes back without it.
@@ -621,7 +681,7 @@ async function loginVerify(req, res) {
     });
   } catch (e) { v = { verified: false, err: e.message }; }
   if (!v.verified) {
-    await failed(req);
+    await failed(req, { ...tried, reason: 'key_check_failed' });
     log(`security key check failed from ${clientIp(req)}: ${v.err || 'not verified'}`);
     return json(res, 400, { error: 'The security key check did not pass.' });
   }
@@ -696,7 +756,7 @@ async function registerVerify(req, res, s) {
 // gateway anyway. It is not a key session on the sites: requireAmr ["hwk"] turns it away.
 async function enroll(req, res, url) {
   const given = crypto.createHash('sha256').update(String(url.searchParams.get('t') || '')).digest('hex');
-  if (await limited(req)) return send(res, 429, loginPage({ error: 'Too many failed attempts. Try again in a few minutes.' }));
+  if (await limited(req, { method: 'enroll' })) return send(res, 429, loginPage({ error: tooManyFails(req) }));
   let e = null;
   const rec = state.enrollment(given);
   if (rec) {
@@ -715,7 +775,7 @@ async function enroll(req, res, url) {
     }
   }
   if (!e || !C.allowed.has(String(e.userId))) {
-    await failed(req);
+    await failed(req, { method: 'enroll', reason: 'bad_link' });
     return send(res, 400, loginPage({ error: 'That enrolment link is used up or expired. Run npm run enroll again.' }));
   }
   e.login = typeof e.login === 'string' && e.login ? e.login.slice(0, 64) : String(e.userId);
@@ -724,6 +784,7 @@ async function enroll(req, res, url) {
   await saved(token);
   setCookie(res, SESSION, token, { maxAge: 3600, domain: DOMAIN });
   log(`enrolment link used from ${clientIp(req)}`);
+  await security.success(req, { method: 'enroll', user: e.login, userId: String(e.userId), kind: 'users', id: String(e.userId), note: 'Enrolment link used' });
   redirect(res, `${ORIGIN}/`);
 }
 
@@ -740,6 +801,12 @@ const POLL = /^[A-Za-z0-9_-]{32}$/;
 const pollHash = (req) => { const p = cookies(req)[DEVICE]; return typeof p === 'string' && POLL.test(p) ? sha(p) : null; };
 
 async function deviceStart(req, res, url) {
+  // Only the sign-in page itself asks for codes (or a client without fetch metadata, such as a TV
+  // browser). A page on another site could otherwise make a visitor's browser ask, and use up
+  // the codes that address may have waiting; the browser's own cookie rules already keep the
+  // answer from it.
+  const fetchSite = req.headers['sec-fetch-site'];
+  if (fetchSite === 'cross-site' || fetchSite === 'same-site') return json(res, 403, { error: 'forbidden' });
   const now = Date.now();
   // A device asking again replaces its earlier code.
   const old = pollHash(req);
@@ -782,6 +849,8 @@ async function devicePoll(req, res) {
   setCookie(res, DEVICE, '', { maxAge: 0 });
   setCookie(res, SESSION, token, { maxAge: Math.round(C.deviceSessionDays * 86400), domain: DOMAIN });
   log(`signed in ${won.approved.login} (device, approved from ${won.approved.by}) from ${clientIp(req)}`);
+  await security.success(req, { method: 'device', user: won.approved.login, userId: String(won.approved.userId), site: rdHost(won.rd),
+    kind: 'users', id: String(won.approved.userId) });
   json(res, 200, { ok: true, next: safeReturn(won.rd) });
 }
 
@@ -794,17 +863,18 @@ function canApprove(s) {
 }
 const WEAK = 'Do this from a browser signed in with your security key.';
 
-async function deviceFind(req) {
+async function deviceFind(req, s) {
   const { code } = await readJson(req).catch(() => ({}));
   const c = cleanCode(code), d = /^[A-Z0-9]{8}$/.test(c) ? await kv.get(`dev:${c}`) : null;
-  if (!d || d.exp < Date.now() || d.approved) { await failed(req); return null; }
+  // A wrong code typed by a signed-in owner: counted per address, never against the account.
+  if (!d || d.exp < Date.now() || d.approved) { await failed(req, { method: 'device_code', reason: 'wrong_code', user: s.login, userId: s.userId }); return null; }
   return { c, d };
 }
 
 async function deviceCheck(req, res, s) {
   if (!canApprove(s)) return json(res, 403, { error: 'Approve devices from a browser signed in with your security key.' });
-  if (await limited(req)) return json(res, 429, { error: 'Too many wrong codes. Try again in a few minutes.' });
-  const hit = await deviceFind(req);
+  if (await limited(req, { method: 'device_code' })) return json(res, 429, { error: tooManyFails(req, 'wrong codes') });
+  const hit = await deviceFind(req, s);
   if (!hit) return json(res, 404, { error: 'No device is waiting with that code. Check it, or get a new one on the device.' });
   const { c, d } = hit;
   json(res, 200, { code: showCode(c), device: device(d.ua), ip: d.ip, country: d.country, site: siteName(d.rd) });
@@ -812,8 +882,8 @@ async function deviceCheck(req, res, s) {
 
 async function deviceApprove(req, res, s) {
   if (!canApprove(s)) return json(res, 403, { error: 'Approve devices from a browser signed in with your security key.' });
-  if (await limited(req)) return json(res, 429, { error: 'Too many wrong codes. Try again in a few minutes.' });
-  const hit = await deviceFind(req);
+  if (await limited(req, { method: 'device_code' })) return json(res, 429, { error: tooManyFails(req, 'wrong codes') });
+  const hit = await deviceFind(req, s);
   if (!hit) return json(res, 404, { error: 'That code expired or was already used. Get a new one on the device.' });
   hit.d.approved = { userId: s.userId, login: s.login, by: device(req.headers['user-agent']) };
   hit.d.exp = Math.min(hit.d.exp, Date.now() + 120e3);   // the device collects it within seconds
@@ -903,6 +973,9 @@ async function me(s) {
     members: canApprove(s) ? state.membersOf(s.userId).sort((a, b) => b.createdAt - a.createdAt).map(publicMember) : [],
     apikeys: canApprove(s) ? state.apiKeysOf(s.userId).sort((a, b) => b.createdAt - a.createdAt).map(publicApiKey) : [],
     scopes: SCOPES, api: API ? `https://${API}` : null,
+    // Sign-in activity: only for a session that may manage the account (it lists addresses).
+    signins: canApprove(s) ? security.list(s.userId, { limit: 50 }) : [],
+    signinsFailed: canApprove(s) ? security.failedSince(s.userId) : 0,
   };
 }
 
@@ -939,15 +1012,16 @@ async function passRedeem(req, res, host, sitecfg) {
   const page = (status, error) => send(res, status, passPage({ error, origin: ORIGIN }), 'text/html; charset=utf-8', {
     'content-security-policy': `default-src 'none'; style-src ${ORIGIN}; img-src ${ORIGIN}; base-uri 'none'; frame-ancestors 'none'`,
   });
-  if (await limited(req)) return page(429, 'Too many tries from here. Wait a few minutes and open the link again.');
+  if (await limited(req, { method: 'guest_link', site: host })) return page(429, tooManyFails(req, 'tries from here'));
   const p = /^[A-Za-z0-9_-]{40,60}$/.test(token) ? state.pass(token) : null;
   if (!p || !p.hosts.includes(host) || !C.allowed.has(p.userId) || !sitecfg.guests) {
-    await failed(req);
+    await failed(req, { method: 'guest_link', reason: 'bad_link', site: host });
     return page(410, 'This link has expired or was turned off. Ask for a new one.');
   }
   state.touchPass(p, true);
   setCookie(res, PASS, token, { maxAge: Math.floor((p.expiresAt - Date.now()) / 1000) });
   log(`guest link for ${host}${p.label ? ` (${p.label})` : ''} opened from ${clientIp(req)} (${device(req.headers['user-agent'])})`);
+  await security.success(req, { method: 'guest_link', user: p.label ? `guest (${p.label})` : 'guest', userId: p.userId, site: host });
   redirect(res, `https://${host}/`);
 }
 
@@ -963,10 +1037,10 @@ function guestOf(req, host, sitecfg) {
 // A guest link for several apps opens here first: one button per app, each leaving that
 // app's own cookie. Nothing else on the portal is reachable with it.
 async function passLanding(req, res, token) {
-  if (await limited(req)) return send(res, 429, passLandingPage({ error: 'Too many tries from here. Wait a few minutes and open the link again.' }));
+  if (await limited(req, { method: 'guest_link' })) return send(res, 429, passLandingPage({ error: tooManyFails(req, 'tries from here') }));
   const p = /^[A-Za-z0-9_-]{40,60}$/.test(token) ? state.pass(token) : null;
   const apps = p && C.allowed.has(p.userId) ? p.hosts.map((h) => C.sites.get(h)).filter((x) => x?.guests && !x.hidden) : [];
-  if (!apps.length) { await failed(req); return send(res, 410, passLandingPage({ error: 'This link has expired or was turned off. Ask for a new one.' })); }
+  if (!apps.length) { await failed(req, { method: 'guest_link', reason: 'bad_link' }); return send(res, 410, passLandingPage({ error: 'This link has expired or was turned off. Ask for a new one.' })); }
   send(res, 200, passLandingPage({ expiresAt: p.expiresAt,
     apps: apps.map((x) => ({ name: x.name, description: x.description, url: `https://${x.host.toLowerCase()}${PASS_PATH}${token}` })) }));
 }
@@ -1029,9 +1103,9 @@ async function memberApi(req, res, s, action) {
 // Opening an invite: the page offers to make a passkey. The invite itself goes into a sign-in
 // flow (a __Host- cookie), so the page's script never handles it.
 async function inviteOpen(req, res, token) {
-  if (await limited(req)) return send(res, 429, invitePage({ error: 'Too many tries from here. Wait a few minutes and open the link again.' }));
+  if (await limited(req, { method: 'invite' })) return send(res, 429, invitePage({ error: tooManyFails(req, 'tries from here') }));
   const inv = /^[A-Za-z0-9_-]{40,60}$/.test(token) ? state.invite(token) : null;
-  if (!inv) { await failed(req); return send(res, 410, invitePage({ error: 'This invite has expired or was replaced by a newer one. Ask for a new link.' })); }
+  if (!inv) { await failed(req, { method: 'invite', reason: 'bad_link' }); return send(res, 410, invitePage({ error: 'This invite has expired or was replaced by a newer one. Ask for a new link.' })); }
   if (await tooMany(req, 'flow', 30)) return send(res, 429, invitePage({ error: TOO_MANY }));
   await startFlow(res, { invite: inv.hash });
   send(res, 200, invitePage({ name: inv.member.name, apps: memberSites(inv.member).map((x) => x.name) }));
@@ -1054,8 +1128,9 @@ async function inviteOptions(req, res) {
 
 async function inviteVerify(req, res) {
   const flow = await flowOf(req), inv = flow?.invite && state.inviteByHash(flow.invite);
-  if (await limited(req)) return json(res, 429, { error: 'Too many failed attempts. Try again in a few minutes.' });
+  if (await limited(req, { method: 'invite' })) return json(res, 429, { error: tooManyFails(req) });
   if (!inv || !flow.challenge) return json(res, 400, { error: 'This invite expired. Open the link again.' });
+  const invited = { method: 'invite', reason: 'passkey_rejected', user: inv.member.name, userId: `m:${inv.member.id}` };
   const body = await readJson(req).catch(() => null);
   // A challenge is answered once: the flow is taken, and goes back without it.
   if (!await claimFlow(flow, 'challenge')) return json(res, 400, { error: 'This invite expired. Open the link again.' });
@@ -1066,8 +1141,8 @@ async function inviteVerify(req, res) {
   try {
     v = await verifyRegistrationResponse({ response: body?.response, expectedChallenge: challenge,
       expectedOrigin: ORIGIN, expectedRPID: RP_ID, requireUserVerification: true });
-  } catch (e) { await failed(req); return json(res, 400, { error: `The passkey could not be saved: ${e.message}` }); }
-  if (!v.verified) { await failed(req); return json(res, 400, { error: 'The passkey could not be saved.' }); }
+  } catch (e) { await failed(req, invited); return json(res, 400, { error: `The passkey could not be saved: ${e.message}` }); }
+  if (!v.verified) { await failed(req, invited); return json(res, 400, { error: 'The passkey could not be saved.' }); }
   const m = inv.member, c = v.registrationInfo.credential;
   // The invite is good for one passkey: it is used up first, and only the one request (on
   // whichever instance) that took it goes on to save a passkey.
@@ -1078,7 +1153,7 @@ async function inviteVerify(req, res) {
     transports: c.transports || [], userId: `m:${m.id}`, login: m.name, name: device(req.headers['user-agent']),
     aaguid: v.registrationInfo.aaguid, createdAt: Date.now(), lastUsedAt: Date.now() }).catch((e) => { throw new Busy(e.message); });
   if (!added) {
-    await failed(req);
+    await failed(req, invited);
     log(`refused a passkey whose id is already registered (member ${m.id}, ${clientIp(req)})`);
     return json(res, 409, { error: 'That passkey could not be saved. Ask for a new invite and try another device.' });
   }
@@ -1274,7 +1349,9 @@ async function portal(req, res, url) {
 // ---------- the sites ----------
 // Headers a visitor could send to make a site think it was reached under another name, or
 // to pose as the gateway. Compared with _ read as - (some servers treat X_Sphere_User as
-// X-Sphere-User). The gateway sets the forwarding ones itself.
+// X-Sphere-User). The gateway sets the forwarding ones itself. Every x-sphere-* header goes
+// too, except the ones a site's `passHeaders` names (its own clients' credentials, such as the
+// Sphere hub's X-Sphere-Key; config.js refuses the gateway's own two there).
 const SPOOFABLE = new Set(['forwarded', 'x-forwarded-host', 'x-forwarded-server', 'x-forwarded-port', 'x-forwarded-prefix',
   'x-forwarded-for', 'x-forwarded-proto', 'x-real-ip', 'x-original-url', 'x-original-host', 'x-rewrite-url', 'x-host']);
 
@@ -1289,7 +1366,7 @@ function siteHeaders(req, site, s) {
   if (!kept) delete req.headers.cookie;
   for (const k of Object.keys(req.headers)) {
     const n = k.replace(/_/g, '-');
-    if (n !== k || SPOOFABLE.has(n) || n.startsWith('x-sphere-') || TRACE_HEADERS.includes(n)) delete req.headers[k];
+    if (n !== k || SPOOFABLE.has(n) || (n.startsWith('x-sphere-') && !site.passHeaders?.has(n)) || TRACE_HEADERS.includes(n)) delete req.headers[k];
   }
   if (req[TRACE]) extra.traceparent = telemetry.traceparent(req[TRACE]);
   extra['x-forwarded-host'] = site.host.toLowerCase();

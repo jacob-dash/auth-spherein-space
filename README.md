@@ -205,6 +205,7 @@ phone passkey) so losing one doesn't lock you out. From then on GitHub alone is 
 | `requireAmr` | For example `["hwk"]`: only a session made with one of these methods counts as signed in here. Any other session (device code, enrolment link) is treated as signed out. Such a site never takes guests or People. Open paths are unaffected. |
 | `assertion` | `v2`, the default and the only kind. Anything else stops the gateway at start. |
 | `hidden` | Left off the portal's app list and the API's service list. |
+| `passHeaders` | `X-Sphere-*` request headers the site's own clients send it and the gateway lets through (the Sphere hub's `X-Sphere-Key`, `X-Sphere-Fleet` and `X-Sphere-Client`). Every other `x-sphere-*` header a visitor sends is deleted; `X-Sphere-Auth` and `X-Sphere-User` can never be listed. |
 
 Other keys in a site entry are ignored by the gateway, so the same entry can carry fields for your own
 monitoring tools (the `add-site` script writes `health`, `id`, `task`, `public` and `status*` fields there).

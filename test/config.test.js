@@ -49,8 +49,20 @@ test('buildConfig refuses what the gateway cannot run with', () => {
     [JSON.stringify(base({ anubis: { url: 'http://x', hosts: ['nowhere.test.local'] } })), /anubis\.hosts/],
     [JSON.stringify(base({ allowedGithubIds: 1 })), /allowedGithubIds/],
     [JSON.stringify(base({ port: 'x' })), /port/],
+    [JSON.stringify(base({ sites: [{ host: ONE, upstream: 'http://a', passHeaders: 'X-Sphere-Key' }] })), /passHeaders/],
+    [JSON.stringify(base({ sites: [{ host: ONE, upstream: 'http://a', passHeaders: ['X-Forwarded-For'] }] })), /not an X-Sphere-\* header/],
+    [JSON.stringify(base({ sites: [{ host: ONE, upstream: 'http://a', passHeaders: ['X-Sphere-Auth'] }] })), /gateway sets that header/],
+    [JSON.stringify(base({ sites: [{ host: ONE, upstream: 'http://a', passHeaders: ['x-sphere-user'] }] })), /gateway sets that header/],
   ];
   for (const [text, re] of bad) assert.throws(() => buildConfig(text), re, text);
+});
+
+test('passHeaders names the X-Sphere-* headers a site keeps, lower-cased', () => {
+  const c = buildConfig(JSON.stringify(base({ sites: [
+    { host: ONE, name: 'One', upstream: 'http://127.0.0.1:1', mode: 'sso', passHeaders: ['X-Sphere-Key', ' x-sphere-fleet '] },
+    { host: TWO, name: 'Two', upstream: 'http://127.0.0.1:1', mode: 'sso' }] })));
+  assert.deepEqual([...c.sites.get(ONE).passHeaders].sort(), ['x-sphere-fleet', 'x-sphere-key']);
+  assert.equal(c.sites.get(TWO).passHeaders.size, 0);
 });
 
 test('a JSON error never quotes the file (it is shown in /healthz)', () => {

@@ -6,7 +6,8 @@
 //   get / set / del / take   short-lived values (JSON) with a time to live; `take` reads and
 //                            removes in one step, so a one-time value is used once whoever asks
 //   hit / count              a counter that starts a window on its first hit and is gone
-//                            when the window ends
+//                            when the window ends; left() is how long that still is (ms),
+//                            reset() ends it early
 //
 // Values fail closed: when Redis cannot be reached, get/set/take throw and the sign-in step
 // answers 503. Counters fail over: `limits` counts in this instance's memory until Redis is
@@ -51,6 +52,8 @@ export function memoryShared() {
       return ++e.n;
     },
     async count(key) { return live(counters, key)?.n || 0; },
+    async left(key) { const e = live(counters, key); return e ? Math.max(0, e.exp - Date.now()) : 0; },
+    async reset(key) { counters.delete(key); },
     async close() { clearInterval(sweep); },
   };
 }
@@ -79,6 +82,8 @@ export async function redisShared(url, { log = () => {}, prefix = 'sphere:' } = 
     async take(key) { const v = await r.getdel(key); return v == null ? null : JSON.parse(v); },
     async hit(key, windowMs) { return Number(await r.sphereHit(key, Math.ceil(windowMs))); },
     async count(key) { return Number(await r.get(key)) || 0; },
+    async left(key) { return Math.max(0, Number(await r.pttl(key)) || 0); },
+    async reset(key) { await r.del(key); },
     async close() { try { await r.quit(); } catch { r.disconnect(); } },
   };
 }
@@ -94,7 +99,7 @@ export function failover(shared, { log = () => {} } = {}) {
       return local[op](...a);
     }
   };
-  return { remote: true, hit: over('hit'), count: over('count'), close: () => local.close() };
+  return { remote: true, hit: over('hit'), count: over('count'), left: over('left'), reset: over('reset'), close: () => local.close() };
 }
 
 export async function openShared({ log = () => {} } = {}) {
