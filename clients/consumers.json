@@ -1,5 +1,5 @@
 {
-  "_": "Every vendored copy of a shared file in clients/ (the auth verifiers, sphere-kit storage/wire helpers, and tv.js, the TV / remote-control script). Paths are relative to the folder that holds this repo (the sites sit next to it). npm run clients:check fails when a copy drifts; npm run clients:sync rewrites them.",
+  "_": "Every vendored copy of a shared file in clients/ (the auth verifiers, sphere-kit storage/wire helpers, tv.js, the TV / remote-control script, and the shared stylesheets: sphere-ui.css tokens for every warm-theme site, sphere-media.css for west/manga/anime, sphere-panel.css for the noo and Orbi panels). Paths are relative to the folder that holds this repo (the sites sit next to it). npm run clients:check fails when a copy drifts; npm run clients:sync rewrites them.",
   "consumers": [
     { "file": "sphere_auth.py", "dest": "AnimeViewer/sphere_auth.py" },
     { "file": "sphere_auth.py", "dest": "manga-spherein-space/sphere_auth.py" },
@@ -66,6 +66,23 @@
     { "file": "rust/sphere_build.rs", "dest": "spherein-space/server/src/sphere_build.rs" },
     { "file": "rust/sphere_build.rs", "dest": "sphere-metrics/src/sphere_build.rs" },
     { "file": "rust/sphere_build.rs", "dest": "sphere-run/src/sphere_build.rs" },
-    { "file": "sphere_kit.py", "dest": "doujinvault/server/sphere_kit.py" }
+    { "file": "sphere_kit.py", "dest": "doujinvault/server/sphere_kit.py" },
+    { "file": "sphere-ui.css", "dest": "auth-spherein-space/public/sphere-ui.css" },
+    { "file": "sphere-ui.css", "dest": "relays-spherein-space/web/sphere-ui.css" },
+    { "file": "sphere-ui.css", "dest": "crm.spherein.space/web/sphere-ui.css" },
+    { "file": "sphere-ui.css", "dest": "jobs-spherein-space/web/sphere-ui.css" },
+    { "file": "sphere-ui.css", "dest": "music-spherein-space/web/sphere-ui.css" },
+    { "file": "sphere-ui.css", "dest": "translate-spherein-space/web/sphere-ui.css" },
+    { "file": "sphere-ui.css", "dest": "waifu/web/status/sphere-ui.css" },
+    { "file": "sphere-ui.css", "dest": "Flights/public/sphere-ui.css" },
+    { "file": "sphere-ui.css", "dest": "NewsMap/public/sphere-ui.css" },
+    { "file": "sphere-ui.css", "dest": "west-spherein-space/web/sphere-ui.css" },
+    { "file": "sphere-ui.css", "dest": "manga-spherein-space/web/sphere-ui.css" },
+    { "file": "sphere-ui.css", "dest": "AnimeViewer/web/sphere-ui.css" },
+    { "file": "sphere-ui.css", "dest": "spherein-space/site/assets/sphere-ui.css" },
+    { "file": "sphere-ui.css", "dest": "donut.spherein.space/hub-go/web/static/sphere-ui.css" },
+    { "file": "sphere-media.css", "dest": "west-spherein-space/web/sphere-media.css" },
+    { "file": "sphere-media.css", "dest": "manga-spherein-space/web/sphere-media.css" },
+    { "file": "sphere-media.css", "dest": "AnimeViewer/web/sphere-media.css" }
   ]
 }

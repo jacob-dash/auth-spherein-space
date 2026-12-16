@@ -27,6 +27,7 @@ export function passPage({ error, origin, title = 'Link not working', back = nul
 <meta name="color-scheme" content="dark light">
 <title>${esc(title)} · spherein.space</title>
 <link rel="icon" href="${esc(origin)}/static/favicon-32.png" type="image/png">
+<link rel="stylesheet" href="${esc(origin)}/static/sphere-ui.css">
 <link rel="stylesheet" href="${esc(origin)}/static/style.css"></head>
 <body class="login"><div class="login-wrap">
   <main class="login-card">
@@ -52,6 +53,7 @@ export function downPage({ site, origin, status, rid }) {
 <meta name="color-scheme" content="dark light">
 <title>${esc(site)} is not answering · spherein.space</title>
 <link rel="icon" href="${esc(origin)}/static/favicon-32.png" type="image/png">
+<link rel="stylesheet" href="${esc(origin)}/static/sphere-ui.css">
 <link rel="stylesheet" href="${esc(origin)}/static/style.css"></head>
 <body class="login"><div class="login-wrap">
   <main class="login-card">
@@ -82,6 +84,7 @@ const shell = (title, body, cls = '') => `<!doctype html>
 <link rel="icon" href="/static/favicon-64.png" type="image/png" sizes="64x64">
 <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
 <script src="/static/tv.js"></script>
+<link rel="stylesheet" href="/static/sphere-ui.css">
 <link rel="stylesheet" href="/static/style.css"></head>
 <body class="${cls}">${body}
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>

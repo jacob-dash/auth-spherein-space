@@ -157,6 +157,7 @@ const APIKEYS_MAX = 25;
 const STATIC = {
   '/static/app.js': ['public/app.js', 'text/javascript'],
   '/static/tv.js': ['public/tv.js', 'text/javascript'],   // shared TV / remote support (generated from clients/tv.js)
+  '/static/sphere-ui.css': ['public/sphere-ui.css', 'text/css'],   // shared tokens (generated from clients/sphere-ui.css)
   '/static/style.css': ['public/style.css', 'text/css'],
   '/static/webauthn.js': ['node_modules/@simplewebauthn/browser/dist/bundle/index.umd.min.js', 'text/javascript'],
   '/static/logo-192.png': ['assets/logo-192.png', 'image/png'],
