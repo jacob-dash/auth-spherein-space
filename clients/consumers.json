@@ -83,6 +83,10 @@
     { "file": "sphere-ui.css", "dest": "donut.spherein.space/hub-go/web/static/sphere-ui.css" },
     { "file": "sphere-media.css", "dest": "west-spherein-space/web/sphere-media.css" },
     { "file": "sphere-media.css", "dest": "manga-spherein-space/web/sphere-media.css" },
-    { "file": "sphere-media.css", "dest": "AnimeViewer/web/sphere-media.css" }
+    { "file": "sphere-media.css", "dest": "AnimeViewer/web/sphere-media.css" },
+    { "file": "sphere-ui.css", "dest": "Zenith/panel/web/sphere-ui.css" },
+    { "file": "sphere-ui.css", "dest": "Hytale-V/meridian/orbi/web/sphere-ui.css" },
+    { "file": "sphere-panel.css", "dest": "Zenith/panel/web/sphere-panel.css" },
+    { "file": "sphere-panel.css", "dest": "Hytale-V/meridian/orbi/web/sphere-panel.css" }
   ]
 }
