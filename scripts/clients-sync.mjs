@@ -17,13 +17,14 @@ if (mode !== '--check' && mode !== '--write') {
   process.exit(2);
 }
 
-const COMMENT = { '.py': '#', '.mjs': '//', '.js': '//', '.cjs': '//', '.rs': '//' };
+const COMMENT = { '.py': '#', '.mjs': '//', '.js': '//', '.cjs': '//', '.rs': '//', '.css': ['/*', ' */'] };
 const lf = (s) => s.replace(/\r\n/g, '\n');
 
 export function vendored(file) {
   const c = COMMENT[path.extname(file)];
   if (!c) throw new Error(`no comment style for ${file}`);
-  const header = `${c} Generated from auth-spherein-space/clients/${file}. Do not edit in place: change the canonical file and run npm run clients:sync there.\n`;
+  const [open, close = ''] = Array.isArray(c) ? c : [c];
+  const header = `${open} Generated from auth-spherein-space/clients/${file}. Do not edit in place: change the canonical file and run npm run clients:sync there.${close}\n`;
   return header + lf(fs.readFileSync(path.join(clients, file), 'utf8'));
 }
 
