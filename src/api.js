@@ -1,4 +1,6 @@
 // api.<domain>: a small read-only API, answered by the gateway itself (no extra process).
+// The only changes it makes are the few write routes the owner allowed (src/apps.js "Writes"):
+// POST, the "write" scope on top of the app's own, their own hourly bucket, never on /mcp.
 //
 // Everything under /v1 needs an API key made in the portal (auth.<domain>, "API keys"):
 //   Authorization: Bearer sph_...      or      X-API-Key: sph_...
@@ -16,8 +18,10 @@ import path from 'node:path';
 import { LOG_FILE_RE, readLog } from './telemetry.js';
 import { GAMES, BOARDS, createGames } from './games.js';
 import { spec } from './openapi.js';
-import { APP_BUCKETS, APP_SCOPES, createApps } from './apps.js';
+import { APP_BUCKETS, APP_SCOPES, WRITE_MAX_BODY, createApps } from './apps.js';
 import { DNS_TYPES, WebError, bodyText, fetchPublic, lookup, readHtml } from './web.js';
+import { trafficFindings } from './traffic-alerts.js';
+import { createTrafficShare } from './traffic-share.js';
 
 export const SCOPES = {
   health: 'Service status, response times and uptime',
@@ -26,10 +30,13 @@ export const SCOPES = {
   games: 'Minecraft and Hytale player data: seen, join date, stats, names, chat, deaths, leaderboards',
   security: 'Sign-in activity: recent attempts and how many failed (no addresses, names or ids)',
   ...APP_SCOPES,
+  // Never implied by another scope: a write needs it and the app's own scope (src/apps.js, "Writes").
+  write: 'Lets the key make the few changes the API offers (POST: translate an image, skip a captcha check), with that app\'s scope too. Not needed to read; never offered on MCP',
 };
 // Requests per key: `all` counts every call; a route may also count in one narrower bucket
-// (web tools, slow searches).
+// (web tools, slow searches, writes).
 const BUCKETS = { all: { limit: 120, windowMs: 60e3 }, web: { limit: 30, windowMs: 60e3 }, ...APP_BUCKETS };
+const HOURLY = Object.fromEntries(Object.entries(APP_BUCKETS).map(([n, b]) => [n, b.limit]));
 const LIMIT = Object.fromEntries(Object.entries(BUCKETS).map(([n, b]) => [n, b.limit]));
 const SLOW_MS = 1000;                  // /v1/traffic/slow keeps requests at least this slow
 const KEEP_RECENT = 500;               // errors and slow requests kept for /v1/traffic/errors|slow
@@ -45,8 +52,36 @@ const WIDTH = F.lat + LAT.length;
 
 const iso = (t) => (t ? new Date(t).toISOString() : null);
 const round = (n, d = 1) => (Number.isFinite(n) ? Math.round(n * 10 ** d) / 10 ** d : null);
+const sizeText = (n) => (n >= 1048576 ? `${round(n / 1048576)} MB` : `${round(n / 1024)} KB`);
 
-export function createApi({ host, authOrigin, sites, state, limits, addrKey, allowed, probe, dataDir, onEvent, root, log, games: gamesCfg, assertFor, sources }) {
+// The MCP tools: one per GET operation of the OpenAPI document, named by its operationId. Only GETs,
+// and never one marked x-write: a write (POST) is never a tool, so no model can make a change
+// through /mcp, whatever the key may do.
+export function mcpTools(doc) {
+  const tools = [];
+  for (const [tpl, item] of Object.entries(doc.paths || {})) {
+    const op = item.get;
+    if (!op?.operationId || op['x-write']) continue;
+    const props = {}, required = [];
+    for (const prm of op.parameters || []) {
+      props[prm.name] = { ...prm.schema, description: prm.description };
+      if (prm.required) required.push(prm.name);
+    }
+    tools.push({ tpl, scope: op['x-scope'] || null, path: (op.parameters || []).filter((x) => x.in === 'path').map((x) => x.name),
+      def: { name: op.operationId, title: op.summary, description: `${op.summary}. ${String(op.description || '').split('\n\nScope:')[0]}`,
+        inputSchema: { type: 'object', properties: props, ...(required.length ? { required } : {}), additionalProperties: false },
+        annotations: { readOnlyHint: true, openWorldHint: op.tags?.[0] === 'Web' } } });
+  }
+  return tools;
+}
+
+// alert(key, ttlMs, text) and alertSettings() (the live "trafficAlerts"): the traffic alerts
+// (src/traffic-alerts.js); without `alert` none are raised.
+// share ({ shared, instance }, with several instances): /v1/traffic* adds the other instances'
+// numbers through the shared store (src/traffic-share.js).
+// appRoutes (tests only): extra app routes, passed to createApps as `extra`.
+export function createApi({ host, authOrigin, sites, state, limits, addrKey, allowed, probe, dataDir, onEvent, root, log, games: gamesCfg, assertFor, sources,
+  alert = null, alertSettings = () => null, share: shareWith = null, appRoutes = null }) {
   // Everything below that comes from the config (the sites, the game databases, the app
   // sources) is made by derive() and can be replaced on a config reload: prepareConfig() builds
   // a new set (and throws if it can't), and the function it returns swaps it in at once.
@@ -59,7 +94,7 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
     const gamesKey = JSON.stringify(gamesCfg ?? null);
     const games = old && old.gamesKey === gamesKey ? old.games : createGames(gamesCfg, { log });
     // ---------- apps: flights, music, manga, west, vpn, status page, metrics (src/apps.js) ----------
-    const apps = createApps({ sites, assertFor, sources, log });
+    const apps = createApps({ sites, assertFor, sources, log, extra: appRoutes });
     // ---------- services ----------
     // The sites the portal shows, plus the portal itself. id = first label of the host
     // ("home" for the bare domain).
@@ -129,6 +164,9 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
   let lastPrune = 0;
   // The last failed and slow requests, one row each: no path, query, visitor or address.
   const recent = { errors: [], slow: [] };
+  let backfilled = false;
+  const share = shareWith ? createTrafficShare({ shared: shareWith.shared, instance: shareWith.instance, slots, recent, width: WIDTH,
+    slotMs: SLOT, ready: () => backfilled, log, everyMs: shareWith.everyMs }) : null;
   function remember(list, row) {
     list.push(row);
     // The backfill adds older rows after newer live ones, so trim by time, not by arrival.
@@ -148,8 +186,10 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
           auth: ev['sphere.auth'] || null, websocket: ws, request_id: ev.trace_id || null };
         if (failed) remember(recent.errors, row);
         if (slow) remember(recent.slow, row);
+        share?.recentChanged();
       }
     }
+    share?.changed(slot);
     let m = slots.get(slot);
     if (!m) { m = new Map(); slots.set(slot, m); }
     let a = m.get(id);
@@ -180,7 +220,6 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
   onEvent(ingest);
   // The last 24 h from the log files, so a restart doesn't zero the numbers. Only events from
   // before this process started: everything since arrives through onEvent.
-  let backfilled = false;
   (async () => {
     const dir = path.join(dataDir, 'requests');
     const from = new Date(Date.now() - DAY).toISOString().slice(0, 10);
@@ -196,6 +235,7 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
       }
     } catch (e) { if (e.code !== 'ENOENT') log(`api: traffic backfill: ${e.message}`); }
     backfilled = true;
+    share?.push().catch((e) => log(`api: could not share traffic (${e.message})`));
   })();
 
   function pctl(a, p) {
@@ -219,10 +259,14 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
       error_rate: a[F.req] ? round((a[F.failed] / a[F.req]) * 100, 2) : 0,
       p50_ms: pctl(a, 0.5), p95_ms: pctl(a, 0.95), p99_ms: pctl(a, 0.99) };
   }
-  function traffic(sinceMs, stepMs, only) {
+  // This instance's slots plus, with `share`, the others' as last read (pullShared() first).
+  const allSlots = () => (share ? [slots, ...share.others()] : [slots]);
+  // Reads the other instances' numbers (at most every 30 s); false when that failed.
+  const pullShared = async () => (share ? share.pull() : true);
+  function traffic(sinceMs, stepMs, only, sharedOk = true) {
     const now = Date.now(), from = Math.floor((now - sinceMs) / SLOT);
     const all = new Float64Array(WIDTH), per = new Map(), series = new Map();
-    for (const [slot, m] of slots) {
+    for (const src of allSlots()) for (const [slot, m] of src) {
       if (slot < from) continue;
       const k = Math.floor((slot * SLOT) / stepMs) * stepMs;
       let s = series.get(k);
@@ -235,7 +279,7 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
       }
     }
     return {
-      since: iso(now - sinceMs), until: iso(now), complete: backfilled,
+      since: iso(now - sinceMs), until: iso(now), complete: backfilled && sharedOk, instances: 1 + (share?.peerCount() || 0),
       totals: totals(all),
       services: [...per].sort((x, y) => y[1][F.req] - x[1][F.req]).map(([id, a]) => ({ id, ...totals(a) })),
       series: [...series].sort((x, y) => x[0] - y[0]).map(([t, a]) => ({ time: iso(t), requests: a[F.req],
@@ -330,7 +374,7 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
   }
 
   // /v1/traffic/errors and /v1/traffic/slow: the kept rows, filtered.
-  function recentRows(which, u, order) {
+  function recentRows(which, u, order, sharedOk = true) {
     const since = window(u.searchParams.get('since'), '24h', DAY);
     if (!since) throw new WebError('bad_since', 'since is a duration from 5m to 24h, such as 15m, 1h or 24h.', 400);
     const sid = u.searchParams.get('service');
@@ -340,8 +384,9 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
     const minMs = which === 'slow' ? Number(u.searchParams.get('min_ms') ?? SLOW_MS) : 0;
     if (which === 'slow' && (!Number.isFinite(minMs) || minMs < SLOW_MS || minMs > 600e3)) throw new WebError('bad_param', `min_ms is from ${SLOW_MS} to 600000.`, 400);
     const from = Date.now() - since;
-    const rows = recent[which].filter((r) => r.at >= from && (!sid || r.service === sid) && (which !== 'slow' || r.duration_ms >= minMs)).sort(order);
-    return { since: iso(from), until: iso(Date.now()), complete: backfilled, ...(which === 'slow' ? { min_ms: minMs } : {}),
+    const kept = share ? [...recent[which], ...share.othersRecent(which)] : recent[which];
+    const rows = kept.filter((r) => r.at >= from && (!sid || r.service === sid) && (which !== 'slow' || r.duration_ms >= minMs)).sort(order);
+    return { since: iso(from), until: iso(Date.now()), complete: backfilled && sharedOk, ...(which === 'slow' ? { min_ms: minMs } : {}),
       total: rows.length, requests: rows.slice(0, n).map(({ at, ...r }) => ({ time: iso(at), ...r })) };
   }
 
@@ -384,7 +429,7 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
     '/v1/me': { scope: null, run: (k, _u, lim) => ({
       key: { id: k.id, name: k.name, scopes: k.scopes, created_at: iso(k.createdAt), expires_at: iso(k.expiresAt), last_used_at: iso(k.lastUsedAt),
         calls: k.uses || 0, calls_by_endpoint: { ...(k.usage || {}) } },
-      rate_limit: { limit: lim.limit, remaining: lim.remaining, reset_seconds: lim.reset, web_limit: LIMIT.web, stays_limit_per_hour: LIMIT.stays } }) },
+      rate_limit: { limit: lim.limit, remaining: lim.remaining, reset_seconds: lim.reset, web_limit: LIMIT.web, stays_limit_per_hour: LIMIT.stays, per_hour: HOURLY } }) },
     '/v1/status': { scope: 'health', run: async () => {
       await refresh();
       return { ...overall(), time: iso(Date.now()), gateway: { uptime_seconds: Math.round(process.uptime()), history_since: iso(started) } };
@@ -395,23 +440,24 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
       const out = { ...o, time: iso(Date.now()), uptime_24h: ups.length ? round(ups.reduce((a, b) => a + b, 0) / ups.length, 2) : null,
         down_now: services.filter((s) => live.get(s.id)?.status === 'down').map((s) => s.id) };
       if (k.scopes.includes('traffic')) {
+        await pullShared();
         const t = traffic(DAY, DAY, null).totals;
         out.traffic_24h = { requests: t.requests, error_rate: t.error_rate, p95_ms: t.p95_ms, kilobytes: t.kilobytes };
       }
       return out;
     } },
     '/v1/services': { scope: 'health', run: async () => { await refresh(); return { services: services.map(serviceView) }; } },
-    '/v1/traffic': { scope: 'traffic', run: (_k, u) => {
+    '/v1/traffic': { scope: 'traffic', run: async (_k, u) => {
       const since = window(u.searchParams.get('since'), '1h', DAY);
       if (!since) throw new WebError('bad_since', 'since is a duration from 5m to 24h, such as 15m, 1h or 24h.', 400);
       const step = window(u.searchParams.get('step'), since <= 3600e3 ? '5m' : since <= 6 * 3600e3 ? '15m' : '1h', DAY);
       if (!step) throw new WebError('bad_step', 'step is a duration from 5m to 24h.', 400);
       const sid = u.searchParams.get('service');
       if (sid && !byId.has(sid) && !['auth', 'api', 'other'].includes(sid)) throw new WebError('not_found', 'No service with that id.', 404);
-      return traffic(since, step, sid || null);
+      return traffic(since, step, sid || null, await pullShared());
     } },
-    '/v1/traffic/errors': { scope: 'traffic', run: (_k, u) => recentRows('errors', u, (a, b) => b.at - a.at) },
-    '/v1/traffic/slow': { scope: 'traffic', run: (_k, u) => recentRows('slow', u, (a, b) => b.duration_ms - a.duration_ms || b.at - a.at) },
+    '/v1/traffic/errors': { scope: 'traffic', run: async (_k, u) => recentRows('errors', u, (a, b) => b.at - a.at, await pullShared()) },
+    '/v1/traffic/slow': { scope: 'traffic', run: async (_k, u) => recentRows('slow', u, (a, b) => b.duration_ms - a.duration_ms || b.at - a.at, await pullShared()) },
     '/v1/web/read': { scope: 'web', web: true, run: async (_k, u) => {
       const maxChars = Math.max(500, Math.min(100000, Number(u.searchParams.get('max_chars')) || 20000));
       const withLinks = u.searchParams.get('links') !== 'false';
@@ -478,7 +524,9 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
   for (const [name, r] of Object.entries(routes)) r.name = name;
 
   // The route for a path, with `name` = its template (what usage counts and MCP tools are keyed by).
-  function resolve(p) {
+  // method "POST": the write route for it (src/apps.js), never anything else.
+  function resolve(p, method = 'GET') {
+    if (method === 'POST') return apps.route(p, 'POST');
     const r = routes[p] || apps.route(p);
     if (r) return r;
     const game = /^\/v1\/(minecraft|hytale)(\/.*)?$/.exec(p);
@@ -491,6 +539,7 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
       const s = byId.get(svc[1]);
       if (!s) throw new WebError('not_found', 'No service with that id.', 404);
       await refresh();
+      await pullShared();
       return { ...serviceView(s), history: uptimeSeries(s.id, 3600e3), traffic_24h: totals(trafficFor(s.id)) };
     } };
     return null;
@@ -515,20 +564,28 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
   }
   // Runs one route for a key: scope, rate limits, use count. `counted`: the request was already
   // counted toward the key's limit (an MCP call counts once, however it is answered).
-  async function execute(k, route, url, { counted = null } = {}) {
+  // A write (route.method POST) also needs the "write" scope, and its body is read only once the key
+  // has passed every check: `body` reads it (up to the route's maxBody) and run gets it as a Buffer.
+  async function execute(k, route, url, { counted = null, body = null } = {}) {
     if (route.scope && !k.scopes.includes(route.scope)) return { status: 403, error: ['missing_scope', `This key lacks the "${route.scope}" scope.`], headers: {} };
+    const write = route.method === 'POST';
+    if (write && (!body || counted)) return { status: 405, error: ['method_not_allowed', 'A change is made with POST, never through MCP.'], headers: {} };
+    if (write && !k.scopes.includes('write')) {
+      return { status: 403, error: ['not_write_key', `This key cannot make changes: it needs the "write" scope as well as "${route.scope}".`], headers: {} };
+    }
     const extra = route.bucket || (route.web ? 'web' : null);
     const lim = counted || await rate(k, 'all'), wlim = extra ? await rate(k, extra) : null;
     const use = wlim && (wlim.over || wlim.remaining < lim.remaining) ? wlim : lim;
     const headers = { 'ratelimit-limit': String(use.limit), 'ratelimit-remaining': String(use.remaining), 'ratelimit-reset': String(use.reset) };
     if (lim.over || wlim?.over) {
-      const msg = wlim?.over && wlim.bucket === 'stays' ? `Hotel and car searches are limited to ${LIMIT.stays} an hour per key. Try again in ${Math.ceil(wlim.reset / 60)} minutes.`
+      const b = wlim?.over && BUCKETS[wlim.bucket];
+      const msg = b?.what && b.windowMs === 3600e3 ? `${b.what} are limited to ${b.limit} an hour per key. Try again in ${Math.ceil(wlim.reset / 60)} minutes.`
         : 'Rate limit reached. Try again in a minute.';
       return { status: 429, error: ['rate_limited', msg], headers: { ...headers, 'retry-after': String(use.reset) } };
     }
     state.touchApiKey(k, route.name);
     try {
-      return { status: 200, body: await route.run(k, url, lim), headers };
+      return { status: 200, body: write ? await route.run(k, url, lim, await body(route.maxBody || WRITE_MAX_BODY)) : await route.run(k, url, lim), headers };
     } catch (e) {
       if (e instanceof WebError) return { status: e.status, error: [e.code, e.message], headers };
       throw e;
@@ -543,6 +600,8 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
   function answer(req, res, url, r) {
     if (r.error) return fail(res, r.status, r.error[0], r.error[1], r.headers, pretty(url));
     const body = pretty(url) ? JSON.stringify(r.body, null, 2) : JSON.stringify(r.body);
+    // A write's answer is the result of that one change: no ETag, nothing to revalidate.
+    if (req.method === 'POST') return send(res, 200, body, 'application/json; charset=utf-8', r.headers);
     const etag = `"${crypto.createHash('sha256').update(body).digest('base64url').slice(0, 27)}"`;
     const headers = { ...r.headers, etag, 'cache-control': 'private, no-cache' };
     const inm = String(req.headers['if-none-match'] || '');
@@ -561,30 +620,20 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
   const MCP_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
   const MCP_MAX_BODY = 64 * 1024;
   const specDoc = JSON.parse(specJson);
-  const tools = [];
-  for (const [tpl, item] of Object.entries(specDoc.paths)) {
-    const op = item.get;
-    if (!op?.operationId) continue;
-    const props = {}, required = [];
-    for (const prm of op.parameters || []) {
-      props[prm.name] = { ...prm.schema, description: prm.description };
-      if (prm.required) required.push(prm.name);
-    }
-    tools.push({ tpl, scope: op['x-scope'] || null, path: (op.parameters || []).filter((x) => x.in === 'path').map((x) => x.name),
-      def: { name: op.operationId, title: op.summary, description: `${op.summary}. ${String(op.description || '').split('\n\nScope:')[0]}`,
-        inputSchema: { type: 'object', properties: props, ...(required.length ? { required } : {}), additionalProperties: false },
-        annotations: { readOnlyHint: true, openWorldHint: op.tags?.[0] === 'Web' } } });
-  }
+  const tools = mcpTools(specDoc);
   const toolByName = new Map(tools.map((t) => [t.def.name, t]));
-  function readBody(req) {
+  // A request body as a Buffer, at most `max` bytes. 15 s for the whole body (60 s past 1 MB): the
+  // server has no request timeout of its own, and a body that never finishes would otherwise hold
+  // this request (and its socket) for ever.
+  function readBody(req, max = MCP_MAX_BODY) {
     return new Promise((resolve, reject) => {
       const chunks = []; let size = 0;
-      // 15 s for the whole body: the server has no request timeout of its own, and a body that
-      // never finishes would otherwise hold this request (and its socket) for ever.
-      const timer = setTimeout(() => { reject(new WebError('body_timeout', 'The request body took too long.', 408)); req.destroy(); }, 15e3);
+      const declared = Number(req.headers['content-length']);
+      if (Number.isFinite(declared) && declared > max) { reject(new WebError('too_large', `Body over ${sizeText(max)}.`, 413)); return; }
+      const timer = setTimeout(() => { reject(new WebError('body_timeout', 'The request body took too long.', 408)); req.destroy(); }, max > 1048576 ? 60e3 : 15e3);
       const fail = (e) => { clearTimeout(timer); reject(e); };
-      req.on('data', (c) => { size += c.length; if (size > MCP_MAX_BODY) { fail(new WebError('too_large', 'Body over 64 KB.', 413)); req.destroy(); } else chunks.push(c); });
-      req.on('end', () => { clearTimeout(timer); resolve(Buffer.concat(chunks).toString('utf8')); });
+      req.on('data', (c) => { size += c.length; if (size > max) { fail(new WebError('too_large', `Body over ${sizeText(max)}.`, 413)); req.destroy(); } else chunks.push(c); });
+      req.on('end', () => { clearTimeout(timer); resolve(Buffer.concat(chunks)); });
       req.on('error', fail);
       req.on('close', () => fail(new Error('closed')));
     });
@@ -597,7 +646,7 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
     if (a.error) return fail(res, a.error[0], a.error[1], a.error[2], a.error[3]);
     const { k } = a;
     let msg;
-    try { msg = JSON.parse(await readBody(req)); } catch (e) {
+    try { msg = JSON.parse((await readBody(req)).toString('utf8')); } catch (e) {
       if (e instanceof WebError) return fail(res, e.status, e.code, e.message);
       return json(res, 400, rpcError(null, -32700, 'Not JSON.'));
     }
@@ -647,7 +696,19 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
     const p = url.pathname;
     if (req.method === 'OPTIONS') { res.writeHead(204, BASE); return res.end(); }
     if (p === '/mcp') return mcp(req, res, trace);
-    if (req.method !== 'GET' && req.method !== 'HEAD') return fail(res, 405, 'method_not_allowed', 'Only GET (and POST to /mcp).', { allow: 'GET, HEAD, OPTIONS' });
+    // Writes: POST to a write route only (src/apps.js "Writes"); a GET path never takes POST.
+    if (req.method === 'POST') {
+      const w = resolve(p, 'POST');
+      if (!w) {
+        return resolve(p) ? fail(res, 405, 'method_not_allowed', 'This endpoint takes GET.', { allow: 'GET, HEAD, OPTIONS' })
+          : fail(res, 404, 'not_found', 'No such endpoint. See /openapi.json.');
+      }
+      const a = await authorize(req, trace);
+      if (a.error) return fail(res, a.error[0], a.error[1], a.error[2], a.error[3]);
+      return answer(req, res, url, await execute(a.k, w, url, { body: (max) => readBody(req, max) }));
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') return fail(res, 405, 'method_not_allowed', 'Only GET, and POST to /mcp and the few write endpoints.', { allow: 'GET, HEAD, POST, OPTIONS' });
+    if (!resolve(p) && resolve(p, 'POST')) return fail(res, 405, 'method_not_allowed', 'This endpoint makes a change: POST, with a key that has the "write" scope.', { allow: 'POST, OPTIONS' });
     if (p === '/' || p === '/reference') return send(res, 200, page(), 'text/html; charset=utf-8', { 'content-security-policy': PAGE_CSP, 'x-frame-options': 'DENY', 'cache-control': 'no-cache' });
     if (p === '/openapi.json') return send(res, 200, specJson, 'application/json; charset=utf-8', { 'cache-control': 'no-cache', etag: specEtag });
     // liveness for monitors (Nova's App Monitor): no key, no work, says nothing about the sites
@@ -664,9 +725,45 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
   }
   function trafficFor(id) {
     const a = new Float64Array(WIDTH), from = Math.floor((Date.now() - DAY) / SLOT);
-    for (const [slot, m] of slots) { if (slot < from) continue; const x = m.get(id); if (x) for (let i = 0; i < WIDTH; i++) a[i] += x[i]; }
+    for (const src of allSlots()) for (const [slot, m] of src) { if (slot < from) continue; const x = m.get(id); if (x) for (let i = 0; i < WIDTH; i++) a[i] += x[i]; }
     return a;
   }
 
-  return { handle, prepareConfig };
+  // ---------- traffic alerts (src/traffic-alerts.js) ----------
+  // Every 5 minutes, once the backfill is in: each site's last `windowMinutes` against its own 24 h.
+  function trafficRows(windowMinutes, now = Date.now()) {
+    const from = Math.floor((now - windowMinutes * 60e3) / SLOT), dayFrom = Math.floor((now - DAY) / SLOT);
+    const win = new Map(), day = new Map();
+    for (const [slot, m] of slots) {
+      if (slot < dayFrom) continue;
+      for (const [id, a] of m) {
+        for (const [into, on] of [[day, true], [win, slot >= from]]) {
+          if (!on) continue;
+          let x = into.get(id);
+          if (!x) into.set(id, (x = new Float64Array(WIDTH)));
+          for (let i = 0; i < WIDTH; i++) x[i] += a[i];
+        }
+      }
+    }
+    return [...win].map(([id, a]) => ({ id, requests: a[F.req], failed: a[F.failed], timed: a[F.timed],
+      p95_ms: pctl(a, 0.95), usual_p95_ms: pctl(day.get(id), 0.95) }));
+  }
+  async function checkTraffic(now = Date.now()) {
+    const s = alertSettings();
+    if (!alert || !s?.enabled || !backfilled) return [];
+    const found = trafficFindings(trafficRows(s.windowMinutes, now), s);
+    for (const f of found) await alert(f.key, 3600e3, f.text);
+    return found;
+  }
+  setInterval(() => checkTraffic().catch((e) => log(`api: traffic alert check failed (${e.message})`)), SLOT).unref();
+
+  // A stopping instance writes its last numbers (src/drain.js).
+  async function flush() {
+    if (!share) return;
+    share.stop();
+    await share.push().catch((e) => log(`api: could not share traffic (${e.message})`));
+  }
+
+  // route(path): the route a path resolves to (tests call its run() directly).
+  return { handle, prepareConfig, checkTraffic, ingest, flush, pullShared, route: resolve };
 }

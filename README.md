@@ -327,7 +327,7 @@ fails when a copy drifts. The same mechanism ships the shared helpers `sphere-ki
 ## API host
 
 With `"apiHost"` in the config, the gateway answers that host itself ([`src/api.js`](src/api.js)): a read-only
-API, with an interactive reference page at `/` and the OpenAPI 3.1 document at `/openapi.json`. Those, their
+API (apart from the few write endpoints below), with an interactive reference page at `/` and the OpenAPI 3.1 document at `/openapi.json`. Those, their
 assets and `/healthz` answer without a key and name no site. Everything under `/v1` needs an API key.
 
 Create keys in the portal (**API keys > New key**, from a key-made session): pick scopes and an end date, copy
@@ -358,11 +358,25 @@ change a key's name and scopes in place.
 <summary>Deployment-specific app connectors</summary>
 
 [`src/apps.js`](src/apps.js) adds read-only views of the owner's own apps under further scopes: `flights`,
-`stays`, `news`, `threads`, `media`, `vpn`, `metrics`, plus `/v1/status/apps|history` under `health` and
+`stays`, `news`, `threads`, `media`, `vpn`, `metrics`, `crm` (pipeline, due today, outreach by week, sending and
+payments status: counts and company names, never contacts, calls or emails), plus `/v1/status/apps|history` under `health` and
 `/v1/{game}/online` under `games`. They call fixed GET endpoints on each app's upstream with `Host` set to its
 public name and a v2 assertion for the key's owner with `amr: ["api"]` (never `hwk` or `guest`), and keep only
 listed fields. Sources that are not sites can be pointed elsewhere with `"apiSources"` in the config. They are
 only useful with matching apps; `/openapi.json` on a running gateway lists every path with its parameters.
+Further scopes `nova`, `captcha`, `relays`, `translate`, `jobs` and `eve` are reserved for the connectors
+being added app by app; each reads nothing until its routes land.
+
+A site lets those calls in route by route: the verifiers in `clients/` have `amrAllows` (Python `amr_allows`,
+Rust `amr_allows`, and a Go copy in the donut hub), which takes an `apiRoutes` list such as
+`["/api/stats", "POST /api/items/*/skip"]`. A plain path is GET and HEAD only, a method in front allows that method
+only for an `amr` that also has `write`, `*` is one segment of letters, digits, `_` or `-`, and anything not listed
+still needs a security key (`hwk`, and no `api`).
+
+Writes: the owner allowed a few changes through the API (translating an image, skipping a captcha check). A write
+route is a `POST`, needs the `write` scope as well as the app's own, counts in its app's hourly bucket (translate 30,
+captcha 20), reads its body only after every check (64 KB unless the route says more), calls the app once with
+`amr: ["api", "write"]`, is never shared, cached or retried, and is never an MCP tool.
 
 Nothing is served after a failed read: calls within 5 s share one upstream read (searches: 1 minute), an app that
 is down is a 503, never its last answer.
@@ -374,7 +388,7 @@ is down is a 503, never its last answer.
 - Compact JSON (`?pretty=1` indents), snake_case, ISO 8601 UTC times ending in `_at`, units in names
   (`_seconds`, `_ms`, `_bytes`, ...), `null` for unknown, `total` on lists that can be cut.
 - Every 200 has a strong `ETag` (`cache-control: private, no-cache`); `If-None-Match` gets an empty 304.
-- 120 requests a minute per key, 30 of them for web tools, plus narrower buckets on slow routes
+- 120 requests a minute per key, 30 of them for web tools, plus narrower buckets on slow routes and writes
   (`RateLimit-*` headers show the tightest that applies). 20 wrong keys from one address lock it out of key
   checks for 10 minutes.
 - Answers never contain upstream addresses or ports, file paths, visitor IPs, user ids or request paths.
@@ -387,7 +401,7 @@ is down is a 503, never its last answer.
 
 `POST /mcp` with a key is a stateless MCP server (Streamable HTTP, JSON answers, protocol versions 2025-06-18,
 2025-03-26 and 2024-11-05). Tools are generated from the OpenAPI document (one read-only tool per GET, named by
-`operationId`), `tools/list` shows only the key's scopes, and `tools/call` runs the endpoint exactly like a GET.
+`operationId`; write endpoints are never tools), `tools/list` shows only the key's scopes, and `tools/call` runs the endpoint exactly like a GET.
 Each MCP request counts once toward the limit. For Claude Code:
 
 ```sh
@@ -598,7 +612,8 @@ npm run clients:test # also runs cargo test on clients/rust
   throwaway servers; the game API tests need `SPHERE_TEST_GAMES_URL`. Without them those tests are skipped. The
   npm package `embedded-postgres` in a scratch folder is enough for a local PostgreSQL.
 - `cargo test --manifest-path clients/rust-pg/Cargo.toml` tests `sphere_pg.rs` and `sphere_gamedb.rs`
-  (with `SPHERE_TEST_PG_URL` set, against a database too).
+  (with `SPHERE_TEST_PG_URL` set, against a throwaway database too: retried and refused writes, a lost
+  COMMIT answer, the spool file across a restart). `npm run clients:test` does not run it.
 - The portal's own static files are kept in memory and picked up within 5 s of a change, so page work needs no restart.
 
 ## Project layout
