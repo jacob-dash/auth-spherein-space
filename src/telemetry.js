@@ -10,7 +10,7 @@
 // semantic-convention names, kept `days` days (default 7). A finished day is gzipped to
 // YYYY-MM-DD.jsonl.gz (at start and a minute after each UTC rollover; about 10x smaller);
 // readLog() streams either form. What is never written: query
-// strings, cookies, auth headers, bodies, full user agents. Path segments that look like
+// strings (only the name of an attack pattern seen in one: "sphere.threat"), cookies, auth headers, bodies, full user agents. Path segments that look like
 // tokens, a site's secret open paths, and everything after /bridge/, /play/, /pass/ or /invite/
 // are replaced before writing.
 import crypto from 'node:crypto';
@@ -20,6 +20,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import zlib from 'node:zlib';
 import { pipeline } from 'node:stream/promises';
+import { classifyUrl } from './threats.js';
 
 export const TRACE = Symbol('sphere.trace');
 
@@ -224,6 +225,8 @@ export function finish(req, { host, secret, device, websocket = false, status, b
     'sphere.auth': t.auth,
     'sphere.upstream_ms': t.upstreamMs,
     'sphere.websocket': websocket || undefined,
+    // The attack pattern the full URL (query too) matches, by name only (src/threats.js); signed-out only.
+    'sphere.threat': t.auth === 'none' ? classifyUrl(req.url) : undefined,
     'error.type': t.error || (aborted ? 'client_abort' : undefined),
   };
   for (const fn of listeners) { try { fn(ev); } catch (e) { log(`request log listener: ${e.message}`); } }
