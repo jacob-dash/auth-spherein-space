@@ -530,6 +530,15 @@ test('every site request starts a new trace: a visitor cannot choose or continue
   assert.notEqual((await request(SSO, '/echo')).headers['x-request-id'], id);
 });
 
+test('/livez answers for the process alone; /healthz is the readiness with its details', async () => {
+  const l = await request(AUTH, '/livez');
+  assert.equal(l.status, 200);
+  assert.deepEqual(JSON.parse(l.body), { ok: true });
+  const h = JSON.parse((await request(AUTH, '/healthz')).body);
+  assert.equal(h.ok, true);
+  assert.ok(h.config && h.build, 'readiness still names the config and build');
+});
+
 test('the gateway request id wins over a site\'s own, and is on portal and error answers too', async () => {
   assert.match((await request(SSO, '/rid')).headers['x-request-id'], /^[0-9a-f]{32}$/);
   assert.match((await request(AUTH, '/healthz')).headers['x-request-id'], /^[0-9a-f]{32}$/);
