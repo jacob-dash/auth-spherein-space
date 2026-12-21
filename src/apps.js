@@ -1,5 +1,5 @@
 // App connectors for api.<domain>: /v1/flights, /v1/stays, /v1/music, /v1/manga, /v1/west, /v1/anime,
-// /v1/news, /v1/vpn, /v1/{game}/online, /v1/threads, /v1/status/apps and /v1/metrics, plus the
+// /v1/news, /v1/vpn, /v1/{game}/online, /v1/threads, /v1/nova, /v1/captcha, /v1/crm, /v1/jobs, /v1/translate, /v1/eve, /v1/relays, /v1/status/apps and /v1/metrics, plus the
 // per-app parts of /v1/summary.
 //
 // The gateway calls a fixed set of GET endpoints on each app's local port, the way it proxies a
@@ -7,8 +7,16 @@
 // key's owner with amr ["api"] (no "hwk", no "guest"). Then it keeps only the fields listed here.
 // Three sources are not sites: sphere-metrics (loopback only), NewsMap's node port (news and the
 // one AniList client on the PC, asked as "this PC") and the thread tracker (loopback only). Nothing the caller sends reaches
-// an app except the few checked query values below, and nothing here can write: every upstream
-// path is fixed and every call is a GET.
+// an app except the few checked query values below. Every upstream path is fixed, and every call
+// is a GET except the write routes below.
+//
+// Writes: the API is read-only by design, with the few exceptions the owner allowed (translating an
+// image, skipping a captcha check). A write route sits in `routes` under "POST /v1/...", with its
+// own `bucket` (APP_BUCKETS) and `maxBody`; its run gets the request body as a fourth argument and
+// calls the app with send(). api.js checks that the key has the route's scope AND "write" before
+// it reads the body, and /mcp never offers a write. The app is called with amr ["api", "write"]
+// and must list the route with its method ("POST /api/...") in its apiRoutes (clients/: amrAllows).
+// A write is never shared with another call or repeated.
 //
 // Freshness: an answer is never older than what the app itself holds. The gateway only joins
 // calls that arrive within FRESH ms of each other into one upstream request (so a burst of
@@ -42,9 +50,27 @@ export const APP_SCOPES = {
   news: 'News map: live events, one event in full, the archive, the morning brief, sources and model spend',
   stays: 'Hotel and rental car prices on demand (slow: a car search can take a minute; 12 searches an hour)',
   threads: 'Tracked forum threads relayed to Discord, and finding live threads to track',
+  // Connectors being added app by app (board cards "API: ..."): until an app's routes land, its scope
+  // reads nothing. Writes (translate an image, skip a captcha check) also need the "write" scope.
+  nova: 'Nova: status, model spend and plan usage, the T3 jobs she started, upcoming schedules (never chat, memory or mail)',
+  // The brief reads the inbox and calendar, so it is never implied by "nova".
+  nova_brief: "Nova's morning brief as text: personal (it names new mail, calendar events and reminders)",
+  captcha: 'Captcha desk: solve counts and the open queue (counts only); skipping a check needs a write key',
+  crm: 'CRM: pipeline counts and values, what is due today, weekly outreach numbers (never contacts, calls or emails)',
+  relays: 'Discord relays: accounts connected, rules and relay counts (never messages, members or tokens)',
+  translate: "Image translation: status and today's count; translating an image needs a write key",
+  jobs: 'Job search: feeds polled, new postings and the application pipeline (never the profile or answers)',
+  eve: 'EVE intel (donut): sightings in the last hour and day, where the clients are, one system, wormholes, gate jumps and the launcher version (never pilot, corporation or alliance names)',
 };
-// Extra per-key limits for slow routes, on top of the general one (api.js rate()).
-export const APP_BUCKETS = { stays: { limit: 12, windowMs: 3600e3 } };
+// Extra per-key limits for slow or costly routes, on top of the general one (api.js rate()).
+// `what` names the calls in the 429 message and the reference.
+export const APP_BUCKETS = {
+  stays: { limit: 12, windowMs: 3600e3, what: 'Hotel and car searches' },
+  translate: { limit: 30, windowMs: 3600e3, what: 'Translations' },
+  captcha: { limit: 20, windowMs: 3600e3, what: 'Captcha skips' },
+};
+// The largest body a write route may take unless it says otherwise (translate sets its own, 12 MB).
+export const WRITE_MAX_BODY = 64 * 1024;
 export const DEFAULT_SOURCES = {
   metrics: { url: 'http://127.0.0.1:8890' },
   // NewsMap's node port answers only Host localhost:3000 and treats a loopback caller as this PC. From the cluster
@@ -92,7 +118,8 @@ const query = (u, min = 2, max = 100) => {
 };
 const page = (list, limit, offset = 0) => ({ total: list.length, items: list.slice(offset, offset + limit) });
 
-export function createApps({ sites, assertFor, sources = {}, log = () => {}, fresh = FRESH }) {
+// extra (tests only): ({ call, send }) => more routes, keyed like `routes`.
+export function createApps({ sites, assertFor, sources = {}, log = () => {}, fresh = FRESH, extra = null }) {
   const src = Object.fromEntries(Object.entries(DEFAULT_SOURCES).map(([n, d]) => [n, { ...d, ...(sources[n] || {}) }]));
   // Sites by the first label of their host (flights, music, ...). Only these get connectors.
   const site = (label) => sites.find((s) => !s.hidden && s.host.toLowerCase().split('.')[0] === label) || null;
@@ -133,6 +160,29 @@ export function createApps({ sites, assertFor, sources = {}, log = () => {}, fre
     return shared(`${label} ${path}`, ttl, () => fetchJson(s.upstream, s.host.toLowerCase(), path, { 'x-sphere-auth': assertFor(s, k) }, opts)
       .catch((e) => { throw upstreamError(s.name, e); }));
   }
+  // A write: one POST to the app as the key's owner, amr ["api", "write"]. Never shared or cached,
+  // never retried. `body` is a Buffer or string, sent as `type`.
+  function send(label, path, k, body, { type = 'application/json', timeout = TIMEOUT, maxBody = MAX_BODY } = {}) {
+    const s = site(label);
+    if (!s) return Promise.reject(new WebError('not_configured', 'That app is not set up on this server.', 404));
+    const u = new URL(s.upstream), data = Buffer.isBuffer(body) ? body : Buffer.from(String(body ?? ''), 'utf8');
+    return new Promise((resolve, reject) => {
+      const rq = http.request({ method: 'POST', hostname: u.hostname === 'localhost' ? '127.0.0.1' : u.hostname, port: u.port || 80, path,
+        headers: { host: s.host.toLowerCase(), accept: 'application/json', 'content-type': type, 'content-length': data.length,
+          'x-sphere-auth': assertFor(s, k, { write: true }) }, timeout }, (r) => {
+        const chunks = []; let size = 0;
+        r.on('data', (c) => { size += c.length; if (size > maxBody) { rq.destroy(new Error('answer too large')); return; } chunks.push(c); });
+        r.on('end', () => {
+          if (r.statusCode < 200 || r.statusCode >= 300) return reject(Object.assign(new Error(`status ${r.statusCode}`), { status: r.statusCode }));
+          try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { reject(new Error('not json')); }
+        });
+        r.on('error', reject);
+      });
+      rq.on('timeout', () => rq.destroy(Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' })));
+      rq.on('error', reject);
+      rq.end(data);
+    }).catch((e) => { throw upstreamError(s.name, e); });
+  }
   // A local source that is not a site (no assertion).
   function local(name, label, path, ttl = fresh, opts) {
     const s = src[name], host = s.host || new URL(s.url).host;
@@ -148,6 +198,7 @@ export function createApps({ sites, assertFor, sources = {}, log = () => {}, fre
     if (e.code === 'ECONNREFUSED' || e.code === 'ECONNRESET') return new WebError('app_down', `${name} is not running right now.`, 503);
     if (e.status === 400) return new WebError('bad_param', `${name} did not accept that request.`, 400);
     if (e.status === 404) return new WebError('not_found', `${name} has no such item.`, 404);
+    if (e.status === 413) return new WebError('too_large', `${name} did not take a body that large.`, 413);
     if (e.status === 429 || e.status === 503) return new WebError('app_busy', `${name} is busy. Try again shortly.`, 503);
     log(`api: ${name}: ${e.message}`);
     // The app's own status stays on the error (never its text), for callers that tell cases apart.
@@ -313,6 +364,287 @@ export function createApps({ sites, assertFor, sources = {}, log = () => {}, fre
     subject: text(t.subject), url: chanLink(t.board, t.thread), state: text(t.state), replies: int(t.replies),
     relayed: int(t.relayed) ?? 0, skipped: int(t.skipped) ?? 0, failing: !!t.error,
     last_post_at: when(num(t.last_post_at)), created_at: when(num(t.created)) });
+
+  // ---------- nova (her web port, as the owner with amr ["api"]) ----------
+  // She lets that assertion through on these GETs only (waifu app/weblogin.py API_ROUTES).
+  // Never chat, memory, mail, a T3 job's title (it is the prompt), places, calendars, reminder ids,
+  // her billing text or the plan note (they can name files).
+  const spend = (t) => (t && typeof t === 'object' ? { calls: int(t.calls) ?? 0, cost_usd: num(t.cost), unpriced_calls: int(t.unpriced_calls) ?? 0,
+    input_tokens: int(t.input), output_tokens: int(t.output), cache_read_tokens: int(t.cache_read),
+    subscription_calls: int(t.subscription_calls) ?? 0, subscription_value_usd: num(t.subscription_value) } : null);
+  const planLimit = (l) => {
+    const used = num(l.percent);
+    return { name: text(l.name), model: text(l.model), percent_used: used, percent_left: used === null ? null : Math.max(0, Math.round((100 - used) * 10) / 10),
+      resets_at: when(l.resets_at) };
+  };
+  const JOB_STATES = { needs: 'needs_answer', working: 'working', failed: 'failed', done: 'done' };
+  const novaJob = (state) => (j) => ({ project: text(j.project), state: JOB_STATES[state], started_at: when(num(j.created)),
+    updated_at: when(num(j.updated)), finished_at: state === 'failed' || state === 'done' ? when(num(j.updated)) : null });
+  const novaStatus = async (k) => {
+    const r = await call('nova', '/api/status', k);
+    const boot = num(r.boot);
+    return { time: iso(Date.now()), up: true, started_at: isoS(boot), uptime_seconds: boot ? Math.max(0, Math.round(Date.now() / 1000 - boot)) : null,
+      model: text(r.model), busy: !!r.busy, waiting_messages: int(r.waiting) ?? 0 };
+  };
+  const novaUsage = (k) => call('nova', '/api/usage', k);
+
+  // ---------- captcha desk (inside Nova, captcha.<domain>, as the owner with amr ["api"]) ----------
+  // The desk lets that assertion through on GET /api/stats, GET /api/items and (amr "write") POST
+  // /api/items/{id}/skip only (waifu app/captcha.py API_ROUTES), and lists open checks to the API
+  // without their page address, job or what it was doing. Kept here: ids, site, kind, state, times.
+  // Never a picture or the live view: solving stays in the page.
+  const CAPTCHA_OPEN = ['waiting', 'checking'];
+  const waited = (at, t) => { const ms = Date.parse(at); return Number.isFinite(ms) ? Math.max(0, Math.round((t - ms) / 1000)) : null; };
+  const tally = (s) => ({ checks: int(s.checks) ?? 0, solved: int(s.solved) ?? 0, failed: int(s.gave_up) ?? 0, blocked: int(s.blocked) ?? 0, waiting: int(s.waiting) ?? 0 });
+  const captchaQueue = async (k) => {
+    const r = await call('captcha', '/api/items', k);
+    const t = Date.now();
+    const items = (Array.isArray(r.open) ? r.open : []).filter((i) => i && typeof i === 'object' && Number.isInteger(i.id))
+      .map((i) => ({ id: i.id, site: text(i.site), kind: text(i.kind), state: CAPTCHA_OPEN.includes(i.state) ? i.state : 'waiting',
+        waiting_seconds: waited(i.added_at, t), expires_at: when(i.expires_at) }));
+    const per = new Map();
+    for (const i of items) {
+      const s = per.get(i.site) || { site: i.site, open: 0, oldest_waiting_seconds: null };
+      s.open += 1;
+      if (i.waiting_seconds !== null) s.oldest_waiting_seconds = Math.max(s.oldest_waiting_seconds ?? 0, i.waiting_seconds);
+      per.set(i.site, s);
+    }
+    const waits = items.map((i) => i.waiting_seconds).filter((w) => w !== null);
+    return { time: iso(t), open: items.length, oldest_waiting_seconds: waits.length ? Math.max(...waits) : null,
+      sites: [...per.values()].sort((a, b) => b.open - a.open || (b.oldest_waiting_seconds ?? 0) - (a.oldest_waiting_seconds ?? 0)), items };
+  };
+  const captchaStats = async (k) => {
+    const r = await call('captcha', '/api/stats', k);
+    const sites = (Array.isArray(r.sites) ? r.sites : []).filter((s) => s && typeof s === 'object').map((s) => {
+      // median_seconds is newer on the desk's side; median_minutes (0.1 min) before it.
+      const mins = num(s.median_minutes);
+      return { site: text(s.site), ...tally(s), median_solve_seconds: int(s.median_seconds) ?? (mins === null ? null : Math.round(mins * 60)),
+        last_check_at: when(s.last_at) };
+    });
+    const totals = sites.reduce((a, s) => { for (const n of Object.keys(a)) a[n] += s[n]; return a; }, { checks: 0, solved: 0, failed: 0, blocked: 0, waiting: 0 });
+    return { time: iso(Date.now()), days: int(r.days), totals, sites,
+      today: r.today && typeof r.today === 'object' ? { since: when(r.today.since), ...tally(r.today) } : null };
+  };
+
+  // ---------- translate (translate.<domain>) ----------
+  // The app lets the API through on GET /api/status (amr ["api"]) and POST /api/translate (amr ["api",
+  // "write"]) only (translate server.py API_ROUTES). The image goes on as it came, typed by its own first
+  // bytes (the caller's Content-Type is not trusted or passed); nothing else of the caller's but the
+  // checked target and model. The app stores neither the image nor its text.
+  const translateStatus = async (k) => {
+    const r = await call('translate', '/api/status', k);
+    return { time: iso(Date.now()), up: r.up !== false, busy: !!r.busy, backend: r.backend === 'local' ? 'local' : 'claude', model: text(r.model),
+      fallback_model: text(r.fallback_model), translations_today: int(r.translations_today) ?? 0, failures_today: int(r.failures_today) ?? 0,
+      average_seconds: num(r.average_seconds), started_at: when(num(r.started)) };
+  };
+  const IMAGE_TYPES = [['image/png', [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]], ['image/jpeg', [0xff, 0xd8, 0xff]], ['image/gif', [0x47, 0x49, 0x46, 0x38]]];
+  const imageType = (b) => {
+    if (!Buffer.isBuffer(b)) return null;
+    for (const [type, magic] of IMAGE_TYPES) if (b.length > magic.length && magic.every((x, i) => b[i] === x)) return type;
+    if (b.length > 12 && b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP') return 'image/webp';
+    return null;
+  };
+  const TRANSLATE_TARGET = /^[A-Za-z][A-Za-z ()]{1,39}$/;
+  const TRANSLATE_TIMEOUT = 170e3;   // the app's own limits: 150 s for a local model, 180 s for Claude
+  const translateImage = async (k, u, body) => {
+    const type = imageType(body);
+    if (!type) throw new WebError('not_an_image', 'Send the image itself as the body: PNG, JPEG, WebP or GIF.', 415);
+    const target = u.searchParams.get('target') || 'English';
+    if (!TRANSLATE_TARGET.test(target)) throw new WebError('bad_param', 'target is a language name, such as English or Japanese.', 400);
+    const model = u.searchParams.get('model') ? enumParam(u, 'model', ['haiku', 'sonnet', 'local']) : null;
+    const qs = new URLSearchParams({ target, ...(model ? { model } : {}) });
+    const r = await send('translate', `/api/translate?${qs}`, k, body, { type, timeout: TRANSLATE_TIMEOUT });
+    const box = (b) => (Array.isArray(b) && b.length === 4 && b.every((v) => Number.isFinite(v) && v >= 0 && v <= 1) ? b : null);
+    const size = Array.isArray(r.size) ? r.size : [];
+    return { source_language: text(r.source), target: text(r.target), model: text(r.model), fallback: r.fallback === true,
+      text: text(r.text), original: text(r.original),
+      blocks: objs(r.blocks).map((b) => ({ box: box(b.box), original: text(b.original), translation: text(b.translation) })),
+      width: int(size[0]), height: int(size[1]), took_ms: int(r.ms), cost_usd: num(r.cost_usd) };
+  };
+
+  // ---------- CRM (crm.<domain>, as the owner with amr ["api"]) ----------
+  // The CRM lets that assertion through on five GETs only (crm server/http.js API_ROUTES): /api/summary,
+  // /api/today, /api/report, /api/outreach/status, /api/payments/status; /api/today answers it company
+  // names and counts only. Kept here: counts, money in cents, company names, times. Never a contact,
+  // phone, address, email address, call note, deal title, the do-not-call or suppression lists, or a key.
+  const CRM_STAGES = ['new', 'contacted', 'interested', 'won', 'lost'];
+  const CRM_OPEN = ['new', 'contacted', 'interested'];
+  const CRM_EVENTS = { reply: 'replies', bounce: 'bounces', complaint: 'complaints', unsubscribe: 'unsubscribes' };
+  const objs = (v) => (Array.isArray(v) ? v.filter((x) => x && typeof x === 'object') : []);
+  // Setting and key names the CRM says are missing (`STRIPE_SECRET_KEY (not a ...)` keeps its name only).
+  const names = (v) => (Array.isArray(v) ? v.map((x) => /^[A-Za-z][A-Za-z0-9_.]{0,63}/.exec(String(x))?.[0]).filter(Boolean) : []);
+  const crmSummary = async (k) => {
+    const r = await call('crm', '/api/summary', k);
+    const by = new Map(objs(r.stages).map((s) => [s.stage, s]));
+    const stages = CRM_STAGES.map((st) => ({ stage: st, deals: int(by.get(st)?.n) ?? 0, value_cents: int(by.get(st)?.value_cents) ?? 0 }));
+    const sum = (pick, f) => stages.filter((s) => pick.includes(s.stage)).reduce((a, s) => a + s[f], 0);
+    return { time: iso(Date.now()), stages,
+      open_deals: sum(CRM_OPEN, 'deals'), open_value_cents: sum(CRM_OPEN, 'value_cents'), won_deals: sum(['won'], 'deals'), won_value_cents: sum(['won'], 'value_cents'),
+      companies: int(r.companies), contacts: int(r.contacts), call_queue: int(r.call_queue), calls_7d: int(r.calls_7d), emails_7d: int(r.emails_7d),
+      callbacks_due: int(r.callbacks_due) };
+  };
+  const crmToday = async (k) => {
+    const r = await call('crm', '/api/today', k);
+    const t = num(r.now) ?? Date.now();
+    const callbacks = objs(r.callbacks).map((c) => ({ company_id: int(c.company_id), company: text(c.company_name), due_at: iso(num(c.callback_ms)),
+      due: num(c.callback_ms) !== null && num(c.callback_ms) <= t }));
+    const sequences = objs(r.outreach).map((o) => ({ name: text(o.name), emails: int(o.n) ?? 0, first_at: iso(num(o.first_ms)) }));
+    const stalled = objs(r.stalled).map((d) => ({ company_id: int(d.company_id), company: text(d.company_name), stage: CRM_STAGES.includes(d.stage) ? d.stage : null,
+      value_cents: int(d.value_cents), last_activity_at: iso(num(d.last_ms)) }));
+    // Events and the call queue are counts; a CRM that sends the lists is counted here.
+    const ev = r.events;
+    const events = Object.fromEntries(Object.entries(CRM_EVENTS).map(([type, name]) => [name,
+      Array.isArray(ev) ? ev.filter((v) => v?.type === type).length : int(ev?.[type]) ?? 0]));
+    return { time: iso(t),
+      callbacks: { due_now: callbacks.filter((c) => c.due).length, total: callbacks.length, items: callbacks },
+      follow_ups: { emails_due_24h: sequences.reduce((a, s) => a + s.emails, 0), sequences },
+      stalled_deals: { total: stalled.length, items: stalled },
+      registry_expiring: objs(r.registry).map((x) => ({ area_code: /^\d{3}$/.test(String(x.area_code)) ? String(x.area_code) : null,
+        expires_at: iso(num(x.expires_ms)), expired: !!x.expired, leads: int(x.leads) })),
+      email_events_7d: events,
+      call_queue: Array.isArray(r.queue) ? r.queue.length : int(r.queue) ?? 0 };
+  };
+  const crmOutreach = async (k) => {
+    const [o, p] = await Promise.all([call('crm', '/api/outreach/status', k), call('crm', '/api/payments/status', k)]);
+    return { time: iso(Date.now()),
+      emails: { provider: text(o.provider), live: !!o.live, sender_ready: !!o.sender_ready, missing: names(o.missing),
+        daily_cap: int(o.daily_cap), cap_used_24h: int(o.cap_used_24h) },
+      payments: { mode: ['stub', 'test', 'live'].includes(p.mode) ? p.mode : null, live_approved: !!p.live_approved, allowed: !!p.allowed,
+        webhook_ready: !!p.webhook_ready, missing: names(p.missing) } };
+  };
+
+  // ---------- jobs (jobs.<domain>, as the owner with amr ["api"]) ----------
+  // Jobs lets that assertion through on three GETs only (jobs server/http.js API_ROUTES): /api/state,
+  // /api/postings and /api/postings/{id}; to it /api/postings/{id} leaves out the kit, the notes and the fit
+  // detail. Kept here: counts, times, and the postings themselves (public job ads: title, company, place, link,
+  // text). Never the profile or saved answers (resume, phone number), the kit or its files, the owner's notes,
+  // which skills matched, the sources' tokens, key names or an error's text.
+  const JOB_STAGES = ['new', 'tailored', 'applied', 'interview', 'rejected'];
+  const JOB_ACTIVE = ['applied', 'interview'];
+  const webLink = (v) => (typeof v === 'string' && /^https?:\/\/[^\s]+$/i.test(v) && v.length <= 1000 ? v : null);
+  const bool = (v) => (typeof v === 'boolean' ? v : null);
+  const jobPosting = (p) => ({ id: int(p.id), title: text(p.title), company: text(p.company), location: text(p.location), remote: bool(p.remote),
+    posted_at: when(p.posted_at), seen_at: when(p.seen_at), score: int(p.fit), status: JOB_STAGES.includes(p.status) ? p.status : null,
+    link: webLink(p.url), source: text(p.kind), credit: text(p.credit) });
+  const jobsState = async (k) => {
+    const r = await call('jobs', '/api/state', k);
+    const f = r.feeds && typeof r.feeds === 'object' ? r.feeds : {};
+    const lp = f.last_pass && typeof f.last_pass === 'object' ? f.last_pass : null;
+    return { time: iso(Date.now()),
+      feeds: { enabled: int(f.enabled), failing: int(f.failing ?? r.sources?.failing), last_run_at: when(f.last_run_at) },
+      last_pass: lp ? { started_at: when(lp.started_at), finished_at: when(lp.finished_at), sources_run: int(lp.sources_run) } : null,
+      new_postings: { since_last_run: int(f.new_since_last_run), today: int(f.new_today), last_24h: int(f.new_24h) },
+      postings_total: int(r.postings_total) };
+  };
+  const jobsPipeline = async (k) => {
+    const r = await call('jobs', '/api/state', k);
+    const stages = JOB_STAGES.map((st) => ({ stage: st, postings: int(r.counts?.[st]) ?? 0 }));
+    return { time: iso(Date.now()), stages, in_progress: stages.filter((x) => JOB_ACTIVE.includes(x.stage)).reduce((a, x) => a + x.postings, 0) };
+  };
+  const jobOne = async (k, id) => {
+    const p = await call('jobs', `/api/postings/${id}`, k);
+    const history = objs(p.events).filter((e) => e.kind === 'status' && JOB_STAGES.includes(e.new))
+      .map((e) => ({ at: when(e.at), from: JOB_STAGES.includes(e.old) ? e.old : null, to: e.new }));
+    const description = text(p.description);
+    return { ...jobPosting(p), posted_exact: p.posted_exact === true, closed_at: when(p.closed_at), applied_at: when(p.applied_at), salary: text(p.salary),
+      apply_link: webLink(p.apply_url) || webLink(p.url), description, description_missing: description === null, history };
+  };
+
+  // ---------- EVE (donut.<domain>, the hub, as the owner with amr ["api"]) ----------
+  // The hub lets that assertion through on its eveAPIRoutes only (hub-go api_eve.go), as GETs:
+  // /api/eve/stats, /api/eve/coverage, /api/eve/system, /api/eve/jumps and /api/wh; /api/launcher/version
+  // is public. Kept here: counts, system names and ids, regions, times. Never a pilot, character,
+  // corporation or alliance, a client's account, process or address, recon streams or frames, client
+  // tokens, admin or cyno data. Pilot names (/api/intel/pilots) are left out on purpose: they are other
+  // players' identities, and nothing here needs them.
+  const EVE_NAME = /^[A-Za-z0-9][A-Za-z0-9 _-]{0,63}$/;
+  const eveName = (v, what) => {
+    const s = typeof v === 'string' ? v.trim() : '';
+    if (!EVE_NAME.test(s)) throw new WebError('bad_param', `${what} is a system name or id (1 to 64 letters, digits, spaces, - or _).`, 400);
+    return s;
+  };
+  const eveClasses = (v) => objs(v).filter((c) => text(c.category)).map((c) => ({ class: c.category, ships: int(c.ships) ?? 0 }));
+  const eveWindow = (w) => ({ ships: int(w?.ships) ?? 0, pilots: int(w?.pilots) ?? 0, systems: int(w?.systems) ?? 0 });
+  const eveStats = async (k) => {
+    const r = await call('donut', '/api/eve/stats', k);
+    const sc = r.scans || {};
+    return { time: isoS(num(r.now)), last_hour: eveWindow(r.sightings?.hour), last_day: eveWindow(r.sightings?.day),
+      classes_day: eveClasses(r.categoriesDay),
+      busiest_systems_day: objs(r.topSystemsDay).map((s) => ({ id: int(s.id), name: text(s.name), ships: int(s.ships) ?? 0 })),
+      tracked_ships: int(r.tracked?.ships), tracked_capital_ships: int(r.tracked?.capitalShips),
+      scans: { last_hour: int(sc.hour), last_day: int(sc.day), lit_cynos: int(sc.litCynos) },
+      last_sighting_at: isoS(num(r.lastSightingAt)), last_scan_at: isoS(num(r.lastScanAt)) };
+  };
+  const eveCoverage = async (k) => {
+    const r = await call('donut', '/api/eve/coverage', k);
+    const systems = objs(r.systems).map((s) => ({ id: int(s.id), name: text(s.name), region: text(s.region), clients: int(s.clients) ?? 0, docked: int(s.docked) ?? 0 }));
+    return { time: isoS(num(r.now)), clients: int(r.clients) ?? 0, docked: int(r.docked) ?? 0, unknown_location: int(r.unknown) ?? 0,
+      total: systems.length, systems };
+  };
+  const eveSystem = async (k, name) => {
+    const r = await call('donut', `/api/eve/system?${new URLSearchParams({ name })}`, k);
+    const sc = r.scan && typeof r.scan === 'object' ? r.scan : null;
+    return { time: isoS(num(r.now)), id: int(r.id), name: text(r.name), region: text(r.region), security: num(r.security), clients: int(r.clients) ?? 0,
+      scan: sc && { lit: sc.lit === true, cyno: num(sc.cyno), local_cynos: num(sc.localCynos), interference: num(sc.interference),
+        seen_at: isoS(num(sc.seenAt)), changed_at: isoS(num(sc.changedAt)) },
+      ships: { last_hour: int(r.ships?.hour) ?? 0, last_day: int(r.ships?.day) ?? 0, last_seen_at: isoS(num(r.ships?.lastSeenAt)),
+        classes_day: eveClasses(r.ships?.categoriesDay) } };
+  };
+  const eveWormholes = async (k) => {
+    const r = await call('donut', '/api/wh', k);
+    const items = objs(r.wormholes).map((w) => ({ from: text(w.from), to: text(w.to), from_id: int(w.fromId), to_id: int(w.toId),
+      signature: text(w.sig), size: text(w.size), life: text(w.life), age_seconds: int(w.ageSeconds) }));
+    return { time: iso(Date.now()), total: items.length, items };
+  };
+  const eveJumps = async (k, u) => {
+    const from = eveName(u.searchParams.get('from'), 'from');
+    const to = String(u.searchParams.get('to') || '').split(',').map((s) => s.trim()).filter(Boolean);
+    if (!to.length || to.length > 10) throw new WebError('bad_param', 'to is 1 to 10 system names or ids, comma separated.', 400);
+    to.forEach((t) => eveName(t, 'to'));
+    const r = await call('donut', `/api/eve/jumps?${new URLSearchParams({ from, to: to.join(',') })}`, k);
+    const sys = (s) => ({ id: int(s?.id), name: text(s?.name) });
+    return { from: sys(r.from), to: objs(r.to).map((t) => ({ ...sys(t), jumps: int(t.jumps) })) };
+  };
+  const eveLauncher = async (k) => {
+    const r = await call('donut', '/api/launcher/version', k);
+    return { version: text(r.version), released_at: isoS(num(r.at)), size_bytes: int(r.size), hub_version: text(r.hubVersion) };
+  };
+
+  // ---------- relays (relays.<domain>, as the owner with amr ["api"]) ----------
+  // The app lets that assertion through on its API_ROUTES only (relays src/web.rs: /api/state and
+  // /api/activity, GETs) and answers /api/state a cut-down view for it. Kept here: ids, states, counts,
+  // times. Never a message, member, search, media, token, webhook, or an account, rule, destination,
+  // server or channel name (mirrored Discord data or the owner's own labels for it).
+  const RELAY_STATES = ['new', 'starting', 'connecting', 'reconnecting', 'online', 'paused', 'off', 'token_rejected', 'needs_attention', 'error'];
+  const RELAY_ERRORS = ['token_rejected', 'needs_attention', 'error', 'paused'];
+  const relayState = (s) => (RELAY_STATES.includes(s) ? s : 'unknown');
+  const relaysState = async (k) => {
+    const r = await call('relays', '/api/state', k);
+    const items = objs(r.accounts).map((a) => {
+      const state = relayState(a.state);
+      return { id: int(a.id), kind: a.kind === 'bot' ? 'bot' : 'user', enabled: a.enabled === true, state, connected: state === 'online',
+        since: iso(num(a.state_ms)), servers: int(a.guilds) ?? 0 };
+    });
+    const dests = objs(r.destinations);
+    return { time: iso(num(r.time_ms)), leader: r.leader === true, paused: r.paused === true,
+      accounts: { total: items.length, enabled: items.filter((a) => a.enabled).length, connected: items.filter((a) => a.connected).length,
+        down: items.filter((a) => a.enabled && !a.connected).length, items },
+      rules: { total: int(r.rules?.total) ?? 0, enabled: int(r.rules?.enabled) ?? 0 },
+      destinations: { total: dests.length, enabled: dests.filter((d) => d.enabled === true).length, frozen: dests.filter((d) => d.frozen === true).length,
+        held: dests.reduce((a, d) => a + (int(d.held) ?? 0), 0) },
+      utils_bot: { configured: r.utils?.configured === true, online: r.utils?.online === true },
+      last_relay_at: iso(num(r.last_relay_ms)),
+      errors: { accounts: items.filter((a) => a.enabled && RELAY_ERRORS.includes(a.state)).map((a) => ({ id: a.id, state: a.state })),
+        failed_deliveries_24h: int(r.failed_24h) ?? 0 } };
+  };
+  const relaysActivity = async (k) => {
+    const r = await call('relays', '/api/activity', k);
+    return { time: iso(num(r.time_ms)), last_relay_at: iso(num(r.last_relay_ms)),
+      totals: { last_hour: int(r.hour) ?? 0, last_24h: int(r.day) ?? 0, last_7d: int(r.week) ?? 0, copies_skipped_24h: int(r.copies_day) ?? 0,
+        failed_24h: int(r.failed_day) ?? 0 },
+      destinations: objs(r.destinations).map((d) => ({ id: int(d.id), enabled: d.enabled === true, last_hour: int(d.hour) ?? 0,
+        last_24h: int(d.day) ?? 0, last_7d: int(d.week) ?? 0, last_relay_at: iso(num(d.last_ms)) })) };
+  };
 
   // ---------- the views ----------
   // Each returns the answer for its route; the summary sections below reuse them.
@@ -550,6 +882,86 @@ export function createApps({ sites, assertFor, sources = {}, log = () => {}, fre
     // ---- vpn ----
     '/v1/vpn': { scope: 'vpn', run: (k) => view.vpn(k) },
 
+    // ---- nova ----
+    '/v1/nova/status': { scope: 'nova', run: (k) => novaStatus(k) },
+    '/v1/nova/usage': { scope: 'nova', run: async (k) => {
+      // The plan read is extra: when it fails the spend still answers, with plan null.
+      const [u, p] = await Promise.all([novaUsage(k), call('nova', '/api/plan-usage', k).catch(() => null)]);
+      return { time: iso(Date.now()), today: spend(u.today), month: u.month ? { month: text(u.month.month), ...spend(u.month) } : null,
+        plan: p && p.ok !== false ? { plan: text(p.plan), read_at: when(num(p.at)), stale: !!p.stale,
+          limits: (Array.isArray(p.limits) ? p.limits : []).filter((l) => l && typeof l === 'object').map(planLimit) } : null };
+    } },
+    '/v1/nova/jobs': { scope: 'nova', run: async (k, u) => {
+      const hours = intParam(u, 'hours', 24, 1, 720);
+      const r = await call('nova', `/api/t3/jobs?hours=${hours}`, k);
+      const g = r.groups && typeof r.groups === 'object' ? r.groups : {};
+      const jobs = Object.keys(JOB_STATES).flatMap((s) => (Array.isArray(g[s]) ? g[s] : []).map(novaJob(s)));
+      return { time: when(num(r.at)), hours,
+        counts: Object.fromEntries(Object.entries(JOB_STATES).map(([s, name]) => [name, int(r.counts?.[s]) ?? 0])), total: jobs.length, jobs };
+    } },
+    '/v1/nova/schedule': { scope: 'nova', run: async (k, u) => {
+      // Each day is one calendar read on her side, hence the short range.
+      const days = intParam(u, 'days', 7, 1, 14);
+      const r = await call('nova', `/api/schedule?days=${days}`, k);
+      const t = Date.now() / 1000;
+      // Upcoming: not yet started, an all-day item of today, or a reminder that is due and not yet sent.
+      const items = (Array.isArray(r.events) ? r.events : []).filter((e) => e && typeof e === 'object' && num(e.at) !== null
+        && (e.at >= t || (e.allDay && e.at >= t - 86400) || (e.kind === 'reminder' && e.late)))
+        .sort((a, b) => a.at - b.at)
+        .map((e) => ({ title: text(e.title), at: isoS(num(e.at)), all_day: !!e.allDay, kind: ['event', 'holiday', 'reminder'].includes(e.kind) ? e.kind : 'event' }));
+      return { time: when(num(r.generated)), days, total: items.length, items };
+    } },
+    '/v1/nova/brief': { scope: 'nova_brief', run: async (k) => {
+      // The cached brief, plain text: refresh=0 never forces a rebuild, view=0 leaves "since your last brief" alone.
+      const r = await call('nova', '/api/brief/text?refresh=0&view=0&markdown=0', k);
+      return { text: text(r.text), written_at: when(num(r.generated)) };
+    } },
+
+    // ---- captcha desk (the skip write is matched by id in match()) ----
+    '/v1/captcha/stats': { scope: 'captcha', run: (k) => captchaStats(k) },
+    '/v1/captcha/queue': { scope: 'captcha', run: (k) => captchaQueue(k) },
+
+    // ---- translate (owner's decision: translating an image is one of the API's writes) ----
+    '/v1/translate/status': { scope: 'translate', run: (k) => translateStatus(k) },
+    'POST /v1/translate': { scope: 'translate', bucket: 'translate', maxBody: 12 * 1048576, run: (k, u, _lim, body) => translateImage(k, u, body) },
+
+    // ---- CRM (reads only; never contacts, calls, emails or the lists) ----
+    '/v1/crm/summary': { scope: 'crm', run: (k) => crmSummary(k) },
+    '/v1/crm/today': { scope: 'crm', run: (k) => crmToday(k) },
+    '/v1/crm/report': { scope: 'crm', run: async (k, u) => {
+      const weeks = intParam(u, 'weeks', 4, 1, 26);
+      // days=7 keeps the CRM's per-source tables (not passed on) to one week's companies.
+      const r = await call('crm', `/api/report?days=7&weeks=${weeks}`, k);
+      return { time: iso(Date.now()), weeks: objs(r.weeks).map((w) => ({ start_at: iso(num(w.start_ms)), end_at: iso(num(w.end_ms)),
+        emails_sent: int(w.sent) ?? 0, emails_recorded_only: int(w.sent_stub) ?? 0, replies: int(w.replied) ?? 0, calls: int(w.calls) ?? 0,
+        reached: int(w.reached) ?? 0, interested: int(w.interested) ?? 0, won: int(w.won) ?? 0, won_value_cents: int(w.won_cents) ?? 0 })) };
+    } },
+    '/v1/crm/outreach': { scope: 'crm', run: (k) => crmOutreach(k) },
+
+    // ---- jobs (reads only; never the profile, answers or kit; /v1/jobs/postings/{id} is matched in match()) ----
+    '/v1/jobs/state': { scope: 'jobs', run: (k) => jobsState(k) },
+    '/v1/jobs/postings': { scope: 'jobs', run: async (k, u) => {
+      const status = enumParam(u, 'status', [...JOB_STAGES, 'all'], 'new');
+      const limit = intParam(u, 'limit', 20, 1, 100), offset = intParam(u, 'offset', 0, 0, 100000);
+      // Only postings a filter matched (and every one the owner moved on), newest first: what the page lists.
+      const qs = new URLSearchParams({ status, matched: '1', sort: 'posted', limit: String(limit), offset: String(offset) });
+      const r = await call('jobs', `/api/postings?${qs}`, k);
+      return { time: iso(Date.now()), status, total: int(r.total) ?? 0, offset, items: objs(r.postings).map(jobPosting) };
+    } },
+    '/v1/jobs/pipeline': { scope: 'jobs', run: (k) => jobsPipeline(k) },
+
+    // ---- EVE, the donut hub (reads only; /v1/eve/systems/{name} is matched in match()) ----
+    '/v1/eve/intel/stats': { scope: 'eve', run: (k) => eveStats(k) },
+    '/v1/eve/coverage': { scope: 'eve', run: (k) => eveCoverage(k) },
+    '/v1/eve/wormholes': { scope: 'eve', run: (k) => eveWormholes(k) },
+    '/v1/eve/jumps': { scope: 'eve', run: (k, u) => eveJumps(k, u) },
+    '/v1/eve/launcher': { scope: 'eve', run: (k) => eveLauncher(k) },
+
+    // ---- relays (reads only, counts only; never messages, members, search or media; the watermark
+    // trace stays on the relays page and is not in this API) ----
+    '/v1/relays/state': { scope: 'relays', run: (k) => relaysState(k) },
+    '/v1/relays/activity': { scope: 'relays', run: (k) => relaysActivity(k) },
+
     // ---- status page (Nova's status.spherein.space data) ----
     '/v1/status/apps': { scope: 'health', run: async (k) => {
       const r = await call('status', '/status/api', k);
@@ -594,10 +1006,26 @@ export function createApps({ sites, assertFor, sources = {}, log = () => {}, fre
           time: isoS(t), cpu_percent: num(cpu), cpu_max_percent: num(cpuMax), private_mb: num(priv), working_set_mb: num(ws) }))])) };
     } },
   };
-  for (const [name, r] of Object.entries(routes)) r.name = name;
+  if (extra) Object.assign(routes, extra({ call, send }));
+  // A route's name is its key: the path for a GET, "POST /v1/..." for a write (usage counts and
+  // the 405 answers go by it). The method is taken from the key, so a write cannot be filed as a GET.
+  for (const [name, r] of Object.entries(routes)) {
+    r.name = name;
+    r.method = /^POST /.test(name) ? 'POST' : 'GET';
+  }
 
-  // Paths with an id in them.
-  function match(p) {
+  // Paths with an id in them. A write with an id in its path is matched above the method check
+  // (name it "POST /v1/.../{id}/..."); everything after it is a GET.
+  function match(p, method = 'GET') {
+    // Skip one open captcha check (owner's decision: the one captcha write). Nothing the caller
+    // sends goes on: the desk gets an empty JSON object.
+    const sk = method === 'POST' && /^\/v1\/captcha\/items\/(\d{1,9})\/skip$/.exec(p);
+    if (sk) return { name: 'POST /v1/captcha/items/{id}/skip', scope: 'captcha', bucket: 'captcha', maxBody: 1024, run: async (k) => {
+      const id = Number(sk[1]);
+      const r = await send('captcha', `/api/items/${id}/skip`, k, '{}');
+      return { id, skipped: r.skipped === true, state: text(r.state) };
+    } };
+    if (method !== 'GET') return null;
     const pl = /^\/v1\/music\/playlists\/(\d{1,9})$/.exec(p);
     if (pl) return { name: '/v1/music/playlists/{id}', scope: 'media', run: async (k) => {
       const r = await call('music', `/api/playlists/${pl[1]}`, k);
@@ -615,6 +1043,14 @@ export function createApps({ sites, assertFor, sources = {}, log = () => {}, fre
         if (!a.events?.length) throw new WebError('not_found', 'No event with that id.', 404);
         return newsDetail(a.events[0], true);
       }
+    } };
+    const jp = /^\/v1\/jobs\/postings\/(\d{1,9})$/.exec(p);
+    if (jp) return { name: '/v1/jobs/postings/{id}', scope: 'jobs', method: 'GET', run: (k) => jobOne(k, Number(jp[1])) };
+    const es = /^\/v1\/eve\/systems\/([^/]{1,192})$/.exec(p);
+    if (es) return { name: '/v1/eve/systems/{name}', scope: 'eve', run: async (k) => {
+      let name;
+      try { name = decodeURIComponent(es[1]); } catch { name = ''; }
+      return eveSystem(k, eveName(name, 'name'));
     } };
     const on = /^\/v1\/(minecraft|hytale)\/online$/.exec(p);
     if (on) return { name: '/v1/{game}/online', scope: 'games', run: (k) => online(on[1], k) };
@@ -672,6 +1108,32 @@ export function createApps({ sites, assertFor, sources = {}, log = () => {}, fre
       const all = await Promise.all(games.map((g) => online(g, k)));
       return Object.fromEntries(all.map((o) => [o.game, { bots: o.total, online: o.online, queued: o.queued }]));
     } },
+    nova: { scope: 'nova', run: async (k) => {
+      const [s, u] = await Promise.all([novaStatus(k), novaUsage(k)]);
+      return { up: s.up, busy: s.busy, waiting_messages: s.waiting_messages, model: s.model,
+        spend_today_usd: num(u.today?.cost), spend_month_usd: num(u.month?.cost) };
+    } },
+    captcha: { scope: 'captcha', run: async (k) => {
+      const [q, s] = await Promise.all([captchaQueue(k), captchaStats(k)]);
+      return { open: q.open, oldest_waiting_seconds: q.oldest_waiting_seconds, solved_today: s.today ? s.today.solved : null };
+    } },
+    crm: { scope: 'crm', run: async (k) => {
+      const [t, s] = await Promise.all([crmToday(k), crmSummary(k)]);
+      return { callbacks_due: t.callbacks.due_now, follow_ups_due_24h: t.follow_ups.emails_due_24h, open_deals: s.open_deals, open_value_cents: s.open_value_cents };
+    } },
+    jobs: { scope: 'jobs', run: async (k) => {
+      const [s, p] = await Promise.all([jobsState(k), jobsPipeline(k)]);
+      return { new_today: s.new_postings.today, applications_in_progress: p.in_progress, feeds_failing: s.feeds.failing };
+    } },
+    eve: { scope: 'eve', run: async (k) => {
+      const [s, c] = await Promise.all([eveStats(k), eveCoverage(k)]);
+      return { ships_last_hour: s.last_hour.ships, ships_last_day: s.last_day.ships, systems_last_hour: s.last_hour.systems,
+        clients: c.clients, systems_covered: c.total };
+    } },
+    relays: { scope: 'relays', run: async (k) => {
+      const [s, a] = await Promise.all([relaysState(k), relaysActivity(k)]);
+      return { accounts_down: s.accounts.down, relays_last_hour: a.totals.last_hour, paused: s.paused };
+    } },
     threads: { scope: 'threads', run: async () => {
       const r = await local('threads', 'Thread tracker', '/api/trackers');
       const list = (r.trackers || []).map(tracker);
@@ -684,5 +1146,12 @@ export function createApps({ sites, assertFor, sources = {}, log = () => {}, fre
     } },
   };
 
-  return { route: (p) => routes[p] || match(p), paths: Object.keys(routes), sections };
+  // route(path, method): the GET route for a path, or with method "POST" the write route.
+  // Whatever a write route says, a route found for POST is a write (api.js checks "write" by it).
+  const route = (p, method = 'GET') => {
+    if (method !== 'POST') return routes[p] || match(p, 'GET') || null;
+    const r = routes[`POST ${p}`] || match(p, 'POST');
+    return r ? Object.assign(r, { method: 'POST' }) : null;
+  };
+  return { route, paths: Object.keys(routes), sections };
 }

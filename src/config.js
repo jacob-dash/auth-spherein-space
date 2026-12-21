@@ -11,6 +11,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { trafficAlertSettings } from './traffic-alerts.js';
 
 // Fetched by browsers without cookies (a page saved to the home screen) or by crawlers.
 export const ALWAYS_OPEN = ['/favicon.ico', '/robots.txt', '/manifest.json', '/manifest.webmanifest'];
@@ -154,6 +155,7 @@ export function buildConfig(text, { pinned = null } = {}) {
     }
   }
   const security = securitySettings(raw.security);
+  const trafficAlerts = trafficAlertSettings(raw.trafficAlerts);   // src/traffic-alerts.js
   const allowed = new Set(raw.allowedGithubIds.map(String));
   // Discord user id -> the owner's GitHub id it stands for. Only an owner can be named here.
   const discordOwners = new Map(Object.entries(raw.discordOwners || {})
@@ -162,7 +164,7 @@ export function buildConfig(text, { pinned = null } = {}) {
   return {
     raw, rev: revOf(String(text)), needsRestart, notes,
     auth, origin: `https://${auth}`, domain, api, port: raw.port,
-    sites, siteList: [...sites.values()], allowed, discordOwners, sessionDays, security,
+    sites, siteList: [...sites.values()], allowed, discordOwners, sessionDays, security, trafficAlerts,
     // A device signed in with a code gets a shorter session than a key does: the code can be
     // talked out of you, the key can't.
     deviceSessionDays: Math.min(Number(raw.deviceSessionDays ?? 7), sessionDays),

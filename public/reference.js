@@ -135,6 +135,14 @@
   function sample(op, which) {
     const values = sampleValues(op), u = buildUrl(op, values);
     const query = (op.parameters || []).filter((p) => p.in === 'query' && values[p.name] !== undefined && values[p.name] !== '');
+    // A write (x-write): POST with a body of the first type it takes, from a file. No "Test request".
+    if (op['x-write']) {
+      const type = Object.keys(op.requestBody?.content || {})[0] || 'application/json', file = type === 'application/json' ? 'body.json' : `image.${type.split('/')[1] || 'bin'}`;
+      if (which === 'cURL') return `curl -X POST '${u.full}' \\\n  -H "Authorization: Bearer $SPHERE_API_KEY" \\\n  -H 'Content-Type: ${type}' \\\n  --data-binary @${file}`;
+      if (which === 'JavaScript') return `import fs from 'node:fs';\n\nconst res = await fetch('${u.full}', {\n  method: 'POST',\n  headers: { Authorization: \`Bearer \${process.env.SPHERE_API_KEY}\`, 'Content-Type': '${type}' },\n  body: fs.readFileSync('${file}'),\n});\nconst data = await res.json();`;
+      if (which === 'Python') return `import os, requests\n\nr = requests.post(\n    '${u.full}',\n    data=open('${file}', 'rb').read(),\n    headers={'Authorization': f"Bearer {os.environ['SPHERE_API_KEY']}", 'Content-Type': '${type}'},\n    timeout=120,\n)\nprint(r.json())`;
+      return `$headers = @{ Authorization = "Bearer $env:SPHERE_API_KEY" }\nInvoke-RestMethod -Method Post -Uri '${u.full}' -Headers $headers -ContentType '${type}' -InFile '${file}'`;
+    }
     if (which === 'cURL') return `curl '${u.full}' \\\n  -H "Authorization: Bearer $SPHERE_API_KEY"`;
     if (which === 'JavaScript') return `const res = await fetch('${u.full}', {\n  headers: { Authorization: \`Bearer \${process.env.SPHERE_API_KEY}\` },\n});\nconst data = await res.json();`;
     if (which === 'Python') {
@@ -242,7 +250,7 @@
         <div class="card">
           <div class="card-head"><span class="t">Request</span><div class="tabs" role="tablist">${LANGS.map((l) => `<button data-lang="${l}" class="${l === lang ? 'on' : ''}">${l}</button>`).join('')}</div></div>
           <pre data-sample="${esc(o.id)}">${esc(sample(o, lang))}</pre>
-          <div class="card-foot"><button class="btn go" data-try="${esc(o.id)}">${I.play}<span>Test request</span></button><span class="grow"></span>
+          <div class="card-foot">${o['x-write'] ? '' : `<button class="btn go" data-try="${esc(o.id)}">${I.play}<span>Test request</span></button>`}<span class="grow"></span>
             <button class="icon-btn" data-copy-sample="${esc(o.id)}" aria-label="Copy request">${I.copy}</button></div>
         </div>
         <div class="card">

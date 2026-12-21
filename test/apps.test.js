@@ -266,7 +266,7 @@ test('summary sections give each app a headline', async () => {
   assert.equal(n.top[0].id, 'ev_a');
   assert.deepEqual(await S.games.run(K), { minecraft: { bots: 2, online: 0, queued: 1 }, hytale: { bots: 1, online: 1, queued: 0 } });
   assert.deepEqual(await S.threads.run(K), { total: 2, live: 1, failing: 1 });
-  for (const [name, sec] of Object.entries(S)) assert.ok(['flights', 'media', 'vpn', 'metrics', 'news', 'games', 'threads'].includes(sec.scope), name);
+  for (const [name, sec] of Object.entries(S)) assert.ok(['flights', 'media', 'vpn', 'metrics', 'news', 'games', 'threads', 'nova', 'captcha', 'crm', 'jobs', 'eve', 'relays'].includes(sec.scope), name);
 });
 
 test('every time is ISO UTC and no field is an empty string', async () => {
@@ -405,4 +405,33 @@ test('threads: no Discord ids; find is a web call with a checked board', async (
   assert.equal(f.threads[0].thread, 292718398);
   assert.equal(f.threads[0].bump_limit, false);
   await assert.rejects(run('/v1/threads/find?board=a/../b&q=xx'), { code: 'bad_param' });
+});
+
+test('connector scopes: one per app, each described; the slow or costly ones have an hourly bucket', async () => {
+  const { APP_SCOPES, APP_BUCKETS } = await import('../src/apps.js');
+  for (const s of ['nova', 'captcha', 'crm', 'relays', 'translate', 'jobs', 'eve']) {
+    assert.ok(typeof APP_SCOPES[s] === 'string' && APP_SCOPES[s].length > 20, `scope ${s}`);
+  }
+  // What each app's connector must never hand out is said in its scope, so a key's owner sees it.
+  assert.match(APP_SCOPES.nova, /never chat, memory or mail/);
+  assert.match(APP_SCOPES.crm, /never contacts/);
+  assert.match(APP_SCOPES.relays, /never messages, members or tokens/);
+  assert.match(APP_SCOPES.jobs, /never the profile/);
+  for (const [name, b] of Object.entries(APP_BUCKETS)) {
+    assert.ok(Number.isInteger(b.limit) && b.limit > 0 && b.windowMs === 3600e3 && b.what, `bucket ${name}`);
+  }
+  assert.equal(APP_BUCKETS.translate.limit, 30);
+  assert.ok(APP_BUCKETS.captcha.limit <= 30);
+});
+
+test('every connector route is a GET until a write is added on purpose; POST finds none of them', () => {
+  for (const p of apps.paths) {
+    if (p.startsWith('POST ')) continue;
+    const r = apps.route(p);
+    assert.equal(r.method, 'GET', p);
+    assert.equal(apps.route(p, 'POST'), null, `${p} must not take POST`);
+  }
+  assert.equal(apps.route('/v1/music/playlists/7', 'POST'), null, 'id paths too');
+  assert.equal(apps.route('/v1/news/events/ev_a', 'POST'), null);
+  assert.equal(apps.route('POST /v1/anything'), null);
 });
