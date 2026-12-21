@@ -282,15 +282,19 @@ export class State {
     return true;
   }
   // A change to a record already stored. If it was removed meanwhile (by another instance),
-  // it is dropped here too.
-  #save(kind, value) {
+  // it is dropped here too. low: only a last-seen time or a usage count changed, which the PostgreSQL
+  // backend may drop while the database is failing (src/write-queue.js); never for anything that
+  // grants or takes away access.
+  #save(kind, value, low = false) {
     const key = KEY.get(value);
     if (key === undefined || this.d[kind].get(key) !== value) return;
     const gone = () => { if (this.d[kind].get(key) === value) this.d[kind].delete(key); };
-    this.#track(this.backend.update(kind, key, value), 'save', kind, key, value, gone);
+    this.#track(this.backend.update(kind, key, value, low ? { low } : undefined), 'save', kind, key, value, gone);
   }
   // How long the feed of other instances' changes has been down, in ms (0: fine, or one instance).
   staleMs() { return this.backend.staleMs?.() || 0; }
+  // Whether the database answers, as last seen (always true for SQLite). See src/readiness.js.
+  dbReachable() { return this.backend.reachable?.() ?? true; }
   // True once every change made so far is safely written (always, for state.db). False when
   // the database has not confirmed within `ms`: the caller should not promise the visitor
   // anything that depends on it.
@@ -354,7 +358,7 @@ export class State {
     if (!token || typeof token !== 'string') return null;
     const s = this.d.sessions.get(sha(token));
     if (!s || s.expiresAt < Date.now()) return null;
-    if (Date.now() - s.seenAt > 3600e3) { s.seenAt = Date.now(); this.#save('sessions', s); }
+    if (Date.now() - s.seenAt > 3600e3) { s.seenAt = Date.now(); this.#save('sessions', s, true); }
     return s;
   }
   // A bootstrap (GitHub-only) session that has just registered a key.
@@ -442,7 +446,8 @@ export class State {
   touchPass(p, opened) {
     const now = Date.now(), stale = !p.seenAt || now - p.seenAt > 600e3;
     if (opened) p.uses = (p.uses || 0) + 1;
-    if (opened || stale) { p.seenAt = now; this.#save('passes', p); }
+    // A use is counted (a pass may be limited by it); a last-seen alone is low.
+    if (opened || stale) { p.seenAt = now; this.#save('passes', p, !opened); }
   }
   passesOf(userId) {
     const now = Date.now(), id = String(userId);
@@ -492,7 +497,7 @@ export class State {
     return true;
   }
   touchMember(m) {
-    if (!m.seenAt || Date.now() - m.seenAt > 600e3) { m.seenAt = Date.now(); this.#save('members', m); }
+    if (!m.seenAt || Date.now() - m.seenAt > 600e3) { m.seenAt = Date.now(); this.#save('members', m, true); }
   }
   // One live invite per member: a new one replaces the last.
   newInvite(memberId, ms) {
@@ -572,7 +577,7 @@ export class State {
       const u = k.usage || (k.usage = {});
       if (u[endpoint] || Object.keys(u).length < 100) u[endpoint] = (u[endpoint] || 0) + 1;
     }
-    if (!k.lastUsedAt || Date.now() - k.lastUsedAt > 60e3) { k.lastUsedAt = Date.now(); this.#save('apikeys', k); }
+    if (!k.lastUsedAt || Date.now() - k.lastUsedAt > 60e3) { k.lastUsedAt = Date.now(); this.#save('apikeys', k, true); }
   }
   apiKeysOf(owner) {
     const now = Date.now(), id = String(owner);
