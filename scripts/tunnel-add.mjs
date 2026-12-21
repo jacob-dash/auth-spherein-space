@@ -17,6 +17,13 @@
 //         comment ends with "(Cloudflare Tunnel, via sphere-auth)").
 // --dry-run does every read (ingress, DNS, probes of the other hostnames) and no write.
 //
+//   node scripts/tunnel-add.mjs origin <cluster|local|URL> [--dry-run]
+// origin: points every rule that goes to the gateway (any of GATEWAY_ORIGINS) at one origin: `cluster` is the
+//         gateway Service (the connectors run in k3s, so the hostlink HAProxy is no longer in the path), `local`
+//         is the old 127.0.0.1:8700 (also the way back). Backs up the ingress, probes every hostname before
+//         and after, and puts the backup back if any got worse. Rules for anything else are left alone.
+//         add follows whichever gateway origin the tunnel already uses.
+//
 // Credentials: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_ZONE_ID, CLOUDFLARE_TUNNEL_ID,
 // or a JSON file with the same keys in lower case (cloudflare_key_file names a file holding the token):
 // CLOUDFLARE_CONFIG, TUNNEL_CONFIG or NOVA_CONFIG, else Nova's config.json in Desktop/Infrastructure/waifu.
@@ -27,6 +34,11 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const GATEWAY = 'http://127.0.0.1:8700';
+// Every origin that reaches the gateway: hostlink's HAProxy on the node's loopback (the Windows connector
+// needed it) and the gateway Service, which the in-cluster connectors can reach without HAProxy.
+export const GATEWAY_SERVICE = 'http://gateway.sphere.svc.cluster.local:8700';
+export const GATEWAY_ORIGINS = [GATEWAY, GATEWAY_SERVICE];
+const ORIGIN_NAMES = { local: GATEWAY, cluster: GATEWAY_SERVICE };
 export const COMMENT_SUFFIX = '(Cloudflare Tunnel, via sphere-auth)';
 const API = 'https://api.cloudflare.com/client/v4';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -73,11 +85,39 @@ export function withRule(ingress, host, service = GATEWAY) {
   return next;
 }
 
+// The gateway origin the tunnel's rules use now (the most common one), so a new rule goes the same way.
+export function gatewayOrigin(ingress) {
+  const n = new Map();
+  for (const r of ingress || []) if (r.hostname && GATEWAY_ORIGINS.includes(r.service)) n.set(r.service, (n.get(r.service) || 0) + 1);
+  let best = GATEWAY, most = 0;
+  for (const [s, c] of n) if (c > most) { best = s; most = c; }
+  return best;
+}
+
+// `cluster`, `local` or one of GATEWAY_ORIGINS; anything else is refused (this only moves the gateway's rules).
+export function resolveOrigin(arg) {
+  const o = ORIGIN_NAMES[String(arg || '').toLowerCase()] || String(arg || '').replace(/\/+$/, '');
+  if (!GATEWAY_ORIGINS.includes(o)) throw new Error(`Unknown origin "${arg}": use cluster, local, or one of ${GATEWAY_ORIGINS.join(', ')}`);
+  return o;
+}
+
+// The ingress with every gateway rule pointed at `to`; other rules and the catch-all are kept as they are.
+export function withOrigin(ingress, to) {
+  const moved = [];
+  const next = (ingress || []).map((r) => {
+    if (!r.hostname || !GATEWAY_ORIGINS.includes(r.service) || r.service === to) return r;
+    moved.push(r.hostname);
+    return { ...r, service: to };
+  });
+  const others = (ingress || []).filter((r) => r.hostname && !GATEWAY_ORIGINS.includes(r.service)).map((r) => `${r.hostname} -> ${r.service}`);
+  return { ingress: next, moved, others };
+}
+
 // What add would do, from the current ingress and the DNS records for host. Pure, for tests.
 export function planAdd(ingress, records, host, tunnelId, service = GATEWAY) {
   const target = `${tunnelId}.cfargotunnel.com`;
   const rule = (ingress || []).find((r) => r.hostname === host);
-  if (rule && rule.service !== service) return { error: `${host} is on the tunnel already but points at ${rule.service}; left alone.` };
+  if (rule && rule.service !== service && !(GATEWAY_ORIGINS.includes(rule.service) && GATEWAY_ORIGINS.includes(service))) return { error: `${host} is on the tunnel already but points at ${rule.service}; left alone.` };
   const ours = (records || []).some((r) => r.type === 'CNAME' && r.content === target);
   if (records?.length && !ours) return { error: `${host} already has a DNS record that is not this tunnel; nothing changed.` };
   return { target, addRule: !rule, addDns: !ours, done: !!rule && ours };
@@ -111,7 +151,7 @@ export async function tunnelState(hostArg, { creds = loadCredentials(), client =
   const host = normalizeHost(hostArg, creds.domain);
   const c = await client.getConfig();
   const recs = await client.dnsRecords(host);
-  const plan = planAdd(c.ingress, recs, host, creds.tunnel);
+  const plan = planAdd(c.ingress, recs, host, creds.tunnel, gatewayOrigin(c.ingress));
   return { host, plan, done: !!plan.done };
 }
 
@@ -120,17 +160,18 @@ export async function add(hostArg, { dryRun = false, comment, log = console.log,
   const c = await client.getConfig();
   const ingress = c.ingress || [];
   const recs = await client.dnsRecords(host);
-  const plan = planAdd(ingress, recs, host, creds.tunnel);
+  const origin = gatewayOrigin(ingress);
+  const plan = planAdd(ingress, recs, host, creds.tunnel, origin);
   if (plan.error) throw new Error(plan.error);
-  if (plan.done) { log(`${host} already present: ingress -> ${GATEWAY}, DNS CNAME -> ${plan.target}. Nothing to do.`); return { host, changed: false }; }
+  if (plan.done) { log(`${host} already present: ingress -> ${origin}, DNS CNAME -> ${plan.target}. Nothing to do.`); return { host, changed: false }; }
   const tag = dryRun ? '[dry-run] would ' : '';
-  if (!plan.addRule) log(`${host} is already on the tunnel -> ${GATEWAY}`);
+  if (!plan.addRule) log(`${host} is already on the tunnel -> ${origin}`);
   else {
     const others = ingress.filter((r) => r.hostname).map((r) => r.hostname);
     const before = await probeAll(others);
     if (dryRun) {
       log(`[dry-run] would back up the ingress (${ingress.length} rules) to ${backupDir()}`);
-      log(`[dry-run] would add ${host} -> ${GATEWAY} before the catch-all, then re-probe these and roll back if any got worse:`);
+      log(`[dry-run] would add ${host} -> ${origin} before the catch-all, then re-probe these and roll back if any got worse:`);
       for (const h of others) log(`  ${h.padEnd(28)} now ${before[h]}`);
     } else {
       const dir = backupDir();
@@ -138,8 +179,8 @@ export async function add(hostArg, { dryRun = false, comment, log = console.log,
       const backup = path.join(dir, `ingress-backup-${Date.now()}.json`);
       fs.writeFileSync(backup, JSON.stringify(c, null, 2));
       log(`Backed up the ingress to ${backup}`);
-      await client.putConfig({ ...c, ingress: withRule(ingress, host) });
-      log(`Added ${host} -> ${GATEWAY}`);
+      await client.putConfig({ ...c, ingress: withRule(ingress, host, origin) });
+      log(`Added ${host} -> ${origin}`);
       await sleep(5000);
       const after = await probeAll(others);
       // A single failed lookup or timeout is usually the local resolver, not the tunnel:
@@ -193,6 +234,50 @@ export async function remove(hostArg, { dryRun = false, log = console.log, creds
   }
 }
 
+// Moves every gateway rule to one origin (see the header). Throws, with the ingress put back, if any hostname got worse.
+export async function setOrigin(arg, { dryRun = false, log = console.log, creds = loadCredentials(), client = makeClient(creds), wait = sleep, probeHosts = probeAll } = {}) {
+  const to = resolveOrigin(arg);
+  const c = await client.getConfig();
+  const { ingress, moved, others } = withOrigin(c.ingress, to);
+  for (const o of others) log(`Left alone (not the gateway): ${o}`);
+  if (!moved.length) { log(`Every gateway rule already points at ${to}. Nothing to do.`); return { changed: false, moved }; }
+  const hosts = (c.ingress || []).filter((r) => r.hostname).map((r) => r.hostname);
+  const before = await probeHosts(hosts);
+  if (dryRun) {
+    log(`[dry-run] would back up the ingress (${(c.ingress || []).length} rules) to ${backupDir()}`);
+    log(`[dry-run] would point ${moved.length} rule(s) at ${to}, then re-probe and roll back if any got worse:`);
+    for (const h of hosts) log(`  ${h.padEnd(28)} ${moved.includes(h) ? 'moves' : 'stays'}   now ${before[h]}`);
+    return { changed: false, moved };
+  }
+  const dir = backupDir();
+  fs.mkdirSync(dir, { recursive: true });
+  const backup = path.join(dir, `ingress-backup-${Date.now()}.json`);
+  fs.writeFileSync(backup, JSON.stringify(c, null, 2));
+  log(`Backed up the ingress to ${backup}`);
+  await client.putConfig({ ...c, ingress });
+  log(`Pointed ${moved.length} rule(s) at ${to}`);
+  // The connectors pick the new ingress up within a few seconds.
+  await wait(8000);
+  const after = await probeHosts(hosts);
+  for (let i = 0; i < 3; i++) {
+    const suspects = hosts.filter((h) => bad(after[h]) && !bad(before[h]));
+    if (!suspects.length) break;
+    await wait(3000);
+    Object.assign(after, await probeHosts(suspects));
+  }
+  let worse = false;
+  for (const h of hosts) {
+    const broke = bad(after[h]) && !bad(before[h]);
+    worse ||= broke;
+    log(`${h.padEnd(28)} before ${String(before[h]).padEnd(14)} after ${after[h]}${broke ? '   <-- worse' : ''}`);
+  }
+  if (worse) {
+    await client.putConfig(c);
+    throw new Error('A hostname got worse: the ingress was put back exactly as it was.');
+  }
+  return { changed: true, moved, backup };
+}
+
 function backupDir() {
   return process.env.TUNNEL_BACKUP_DIR || path.join(process.env.LOCALAPPDATA || os.homedir(), 'sphere-auth', 'tunnel-backups');
 }
@@ -201,7 +286,7 @@ export function parseArgs(argv) {
   const flags = new Set(argv.filter((a) => a.startsWith('--')));
   const pos = argv.filter((a) => !a.startsWith('--'));
   let action = 'add';
-  if (pos[0] === 'add' || pos[0] === 'remove') action = pos.shift();
+  if (pos[0] === 'add' || pos[0] === 'remove' || pos[0] === 'origin') action = pos.shift();
   const unknown = [...flags].filter((f) => f !== '--dry-run' && !f.startsWith('--comment='));
   const comment = [...flags].find((f) => f.startsWith('--comment='))?.slice(10);
   return { action, host: pos[0], dryRun: flags.has('--dry-run'), comment, unknown, extra: pos.slice(1) };
@@ -210,9 +295,11 @@ export function parseArgs(argv) {
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const a = parseArgs(process.argv.slice(2));
   if (!a.host || a.unknown.length || a.extra.length) {
-    console.log('usage: node scripts/tunnel-add.mjs [add|remove] <host> [--dry-run] [--comment=TEXT]');
+    console.log('usage: node scripts/tunnel-add.mjs [add|remove] <host> [--dry-run] [--comment=TEXT]\n       node scripts/tunnel-add.mjs origin <cluster|local|URL> [--dry-run]');
     process.exit(2);
   }
-  (a.action === 'remove' ? remove : add)(a.host, { dryRun: a.dryRun, comment: a.comment })
+  const run = a.action === 'origin' ? () => setOrigin(a.host, { dryRun: a.dryRun })
+    : () => (a.action === 'remove' ? remove : add)(a.host, { dryRun: a.dryRun, comment: a.comment });
+  run()
     .catch((e) => { console.error(e.message); process.exit(1); });
 }

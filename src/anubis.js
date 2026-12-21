@@ -16,12 +16,15 @@
 // visitor is sent to /.within.website/, the challenge page, which this gateway proxies to
 // Anubis on the same host so its cookie lands there) or 403 (denied). Anything else, or no
 // answer within CHECK_WAIT, lets the request through and is logged: a stuck check must not
-// take the homepage down, and the per-address rate limits still apply.
+// take the homepage down, and the per-address rate limits still apply. After BREAKER.failures
+// such checks in a row the gate stops asking for BREAKER.openMs (requests go straight through,
+// instead of each waiting out CHECK_WAIT first), then lets one check try again.
 import http from 'node:http';
 
 const CHECK_PATH = '/.within.website/x/cmd/anubis/api/check';
 export const ANUBIS_PREFIX = '/.within.website/';
 const CHECK_WAIT = 3000;
+const BREAKER = { failures: 3, openMs: 30e3 };
 // Headers Anubis's rules may read (user agent, language, fetch metadata); nothing else of the
 // visitor's travels to it, and of the cookies only its own.
 const PASSED = ['user-agent', 'accept', 'accept-language', 'accept-encoding', 'sec-fetch-mode', 'sec-fetch-site',
@@ -32,7 +35,9 @@ const NO_STORE = { 'cache-control': 'no-store', 'cdn-cache-control': 'no-store',
 const OWN = { ...NO_STORE, 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'x-frame-options': 'DENY',
   'strict-transport-security': 'max-age=31536000; includeSubDomains' };
 
-export function createAnubis(cfg, log) {
+// `opts` (tests): checkMs, failures, openMs.
+export function createAnubis(cfg, log, opts = {}) {
+  const checkMs = opts.checkMs ?? CHECK_WAIT, failures = opts.failures ?? BREAKER.failures, openMs = opts.openMs ?? BREAKER.openMs;
   if (!cfg || !cfg.url || !Array.isArray(cfg.hosts) || !cfg.hosts.length) return null;
   const base = new URL(cfg.url);
   if (base.protocol !== 'http:') throw new Error('anubis.url must be http://');
@@ -56,8 +61,25 @@ export function createAnubis(cfg, log) {
     log(`anubis: ${msg}; letting requests through`);
   };
 
+  // The breaker: checks that failed in a row, until when the gate does not ask, and whether
+  // the one trial check after that is out.
+  const brk = { fails: 0, openUntil: 0, trial: false };
+  function settle(ok, isTrial) {
+    if (isTrial) brk.trial = false;
+    if (ok) { brk.fails = 0; brk.openUntil = 0; return; }
+    if (++brk.fails >= failures || isTrial) {
+      if (!brk.openUntil || isTrial) log(`anubis: ${brk.fails} checks failed in a row; not asking for ${Math.round(openMs / 1000)} s`);
+      brk.openUntil = Date.now() + openMs;
+    }
+  }
+
   // 'pass' | 'challenge' | 'deny' | 'unavailable'
   function check(req, host, ip) {
+    let isTrial = false;
+    if (brk.openUntil) {
+      if (Date.now() < brk.openUntil || brk.trial) return Promise.resolve('unavailable');
+      brk.trial = isTrial = true;
+    }
     return new Promise((resolve) => {
       const headers = forwarded(req, host, ip);
       headers['x-forwarded-uri'] = req.url;
@@ -65,7 +87,7 @@ export function createAnubis(cfg, log) {
       const c = ownCookies(req);
       if (c) headers.cookie = c;
       let done = false;
-      const end = (v) => { if (!done) { done = true; resolve(v); } };
+      const end = (v) => { if (!done) { done = true; settle(v !== 'unavailable', isTrial); resolve(v); } };
       const rq = http.request({ ...target, path: CHECK_PATH, method: 'GET', headers }, (r) => {
         r.resume();
         const s = r.statusCode;
@@ -75,7 +97,7 @@ export function createAnubis(cfg, log) {
         complain(`check answered ${s}`);
         end('unavailable');
       });
-      rq.setTimeout(CHECK_WAIT, () => rq.destroy(Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' })));
+      rq.setTimeout(checkMs, () => rq.destroy(Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' })));
       rq.on('error', (e) => { complain(`check failed (${e.code || e.message})`); end('unavailable'); });
       rq.end();
     });
@@ -141,5 +163,5 @@ export function createAnubis(cfg, log) {
     return true;
   }
 
-  return { gate, hosts };
+  return { gate, hosts, breaker: () => ({ ...brk }) };
 }
