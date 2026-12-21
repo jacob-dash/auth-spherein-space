@@ -113,6 +113,7 @@ test('signed-in visitors, this PC and open paths are never checked', async () =>
   assert.equal((await request(PUB, '/x', { local: true })).status, 200);
   for (const p of ['/healthz', '/robots.txt', '/favicon.ico', '/icon.svg']) assert.equal((await request(PUB, p)).status, 200, p);
   assert.equal((await request(AUTH, '/static/style.css')).status, 200);
+  assert.equal((await request(AUTH, '/livez')).status, 200, 'the liveness probe is never checked');
   assert.notEqual((await request(AUTH, '/device/start')).status, 307);
   assert.equal(checks.length, n);
 });
