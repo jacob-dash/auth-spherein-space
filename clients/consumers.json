@@ -1,6 +1,7 @@
 {
   "_": "Every vendored copy of a shared file in clients/ (the auth verifiers, sphere-kit storage/wire helpers, tv.js, the TV / remote-control script, and the shared stylesheets: sphere-ui.css tokens for every warm-theme site, sphere-media.css for west/manga/anime, sphere-panel.css for the noo and Orbi panels). Paths are relative to the folder that holds this repo (the sites sit next to it). npm run clients:check fails when a copy drifts; npm run clients:sync rewrites them.",
   "consumers": [
+    { "file": "sphere-auth.mjs", "dest": "gitea/sphere-deploy/sphere-auth.mjs" },
     { "file": "sphere_auth.py", "dest": "AnimeViewer/sphere_auth.py" },
     { "file": "sphere_auth.py", "dest": "manga-spherein-space/sphere_auth.py" },
     { "file": "sphere_auth.py", "dest": "west-spherein-space/sphere_auth.py" },
