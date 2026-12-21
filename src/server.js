@@ -60,15 +60,19 @@ import {
   verifyAuthenticationResponse, verifyRegistrationResponse,
 } from '@simplewebauthn/server';
 import { HEADER, signV2 } from './assertion.js';
-import { proxyHttp, proxyUpgrade, smuggledBody } from './proxy.js';
+import { closeTunnels, openTunnels, proxyHttp, proxyUpgrade, smuggledBody } from './proxy.js';
+import { createDrain } from './drain.js';
 import { DATA_DIR, State, discord, github, keyCheckedAt, signingKeys } from './store.js';
 import { openShared } from './shared.js';
-import { downPage, invitePage, linkPage, loginPage, memberPage, passLandingPage, passPage, portalPage } from './pages.js';
+import { attacksPage, downPage, invitePage, linkPage, loginPage, memberPage, passLandingPage, passPage, portalPage } from './pages.js';
+import { createAttacks } from './attacks.js';
 import { SCOPES, createApi } from './api.js';
 import { createAnubis } from './anubis.js';
 import { createSecurity, crossSiteFetch, plain } from './security.js';
 import { buildConfig, describeDiff, diffConfig, revOf, watchConfig } from './config.js';
 import { createPeerCheck } from './peers.js';
+import { createProbe } from './probe.js';
+import { portalReadiness, STALE_MS } from './readiness.js';
 import { buildInfo } from './sphere-kit.js';
 import * as telemetry from './telemetry.js';
 import { TRACE, TRACE_HEADERS } from './telemetry.js';
@@ -156,6 +160,7 @@ const APIKEYS_MAX = 25;
 
 const STATIC = {
   '/static/app.js': ['public/app.js', 'text/javascript'],
+  '/static/attacks.js': ['public/attacks.js', 'text/javascript'],   // the live attack view (/attacks)
   '/static/tv.js': ['public/tv.js', 'text/javascript'],   // shared TV / remote support (generated from clients/tv.js)
   '/static/sphere-ui.css': ['public/sphere-ui.css', 'text/css'],   // shared tokens (generated from clients/sphere-ui.css)
   '/static/style.css': ['public/style.css', 'text/css'],
@@ -859,6 +864,18 @@ async function devicePoll(req, res) {
   json(res, 200, { ok: true, next: safeReturn(won.rd) });
 }
 
+// The live attack view's numbers for the portal page: every site, so only a session that may manage
+// the account. Failed and blocked sign-ins this account can see (security.list) are added as rows.
+async function attacksApi(res, s, url) {
+  if (!canApprove(s)) return json(res, 403, { error: WEAK });
+  const since = Number(url.searchParams.get('since')) || 0;
+  const extra = security.list(s.userId, { limit: 500 })
+    .filter((e) => e.outcome === 'failure' || e.outcome === 'blocked')
+    .map((e) => ({ at: e.at, kind: 'signin_failed', host: e.site || AUTH, method: e.method, path: e.reason || e.what,
+      status: null, outcome: e.outcome, ip: e.ip, country: e.country, rid: null, user: e.user }));
+  return json(res, 200, await attacks.view({ since, limit: since ? 200 : 100, extra }));
+}
+
 // Only a session a key (or the PC's enrolment link) made can let another device in, or
 // manage the account (rename keys, sign other browsers out). Before the first key exists
 // GitHub alone signs in anywhere, so it may too. A device session never can: whoever
@@ -958,21 +975,8 @@ async function deviceApprove(req, res, s) {
 }
 
 // ---------- portal ----------
-// Whether each site answers, asked locally (the same request the tunnel would make), kept 30 s.
-const health = new Map();   // host -> { at, up, ms }
-function probe(site) {
-  const hit = health.get(site.host);
-  if (hit && Date.now() - hit.at < 30e3) return Promise.resolve(hit);
-  const u = new URL(site.upstream), t0 = Date.now();
-  return new Promise((resolve) => {
-    const done = (up) => { const r = { at: Date.now(), up, ms: Date.now() - t0 }; health.set(site.host, r); resolve(r); };
-    const rq = http.request({ hostname: u.hostname === 'localhost' ? '127.0.0.1' : u.hostname, port: u.port || 80,
-      path: '/', method: 'HEAD', headers: { host: site.host }, timeout: 2500 }, (r) => { r.resume(); done(r.statusCode < 500); });
-    rq.on('timeout', () => rq.destroy());
-    rq.on('error', () => done(false));
-    rq.end();
-  });
-}
+// Whether each site answers (src/probe.js), kept 30 s.
+const probe = createProbe();
 
 // Each site's own icon, fetched through its local port as the signed-in user, kept an hour.
 const icons = new Map();    // host -> { at, type, body } (body null: none)
@@ -1304,14 +1308,20 @@ async function portal(req, res, url) {
     return send(res, 200, staticFile(f), type,
       { 'cache-control': type.startsWith('image/') ? 'public, max-age=86400' : 'no-cache' });
   }
-  // An instance that has not heard the others' changes for a minute says so, and the balancer
-  // stops sending to it: it could still honour a session that was ended elsewhere.
-  // Also which config and build this instance runs: two instances with different revs, or a
+  // An instance that has not heard the others' changes for a minute (while the database answers)
+  // says so, and the balancer stops sending to it: it could still honour a session that was ended
+  // elsewhere. Also which config and build this instance runs: two instances with different revs, or a
   // config error, show here.
+  // A stopping instance (src/drain.js) answers 503 too, so it is taken out before it closes.
+  // Readiness, and when the database is away not a 503 on every instance at once: src/readiness.js.
   if (p === '/healthz') {
     const body = { config: configHealth(), build: BUILD, signing_key: { kid: SIGNER.kid, accepted: SIGNER.accepted } };
-    return state.staleMs() > 60e3 ? json(res, 503, { ok: false, ...body }) : json(res, 200, { ok: true, ...body });
+    const stale = state.staleMs();
+    const { status, ...r } = portalReadiness({ draining: drain.draining, staleMs: stale, dbReachable: stale > STALE_MS ? state.dbReachable() : true });
+    return json(res, status, { ...r, ...body });
   }
+  // Liveness: the process answers. Never a dependency's state (a restart fixes none of them).
+  if (p === '/livez') return json(res, 200, { ok: true });
   if (req.method === 'POST' && req.headers.origin !== ORIGIN) return json(res, 403, { error: 'forbidden' });
 
   const s = sessionOf(req);
@@ -1379,7 +1389,13 @@ async function portal(req, res, url) {
     return send(res, 200, ic.body, ic.type, { 'cache-control': 'private, max-age=3600', 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'" });
   }
 
+  if (p === '/attacks' && req.method === 'GET') {
+    return s ? send(res, 200, attacksPage({ allowed: canApprove(s) }))
+      : redirect(res, `/login?rd=${encodeURIComponent(`${ORIGIN}/attacks`)}`);
+  }
+
   if (!s) return json(res, 401, { error: 'Not signed in.' });
+  if (p === '/api/attacks' && req.method === 'GET') return attacksApi(res, s, url);
   if (p === '/api/me' && req.method === 'GET') return json(res, 200, await me(s));
   if (p.startsWith('/site-icon/') && req.method === 'GET') {
     const sitecfg = C.sites.get(p.slice('/site-icon/'.length));
@@ -1688,8 +1704,21 @@ function logged(req, host, extra) {
 // list is read through C on every call.
 const api = API ? createApi({ host: API, authOrigin: ORIGIN, sites: C.siteList, state, limits, addrKey, allowed: { has: (id) => C.allowed.has(id) },
   probe, dataDir: DATA_DIR, onEvent: telemetry.onEvent, root: ROOT, log, games: C.raw.games, sources: C.raw.apiSources,
+  alert: security.alert, alertSettings: () => C.trafficAlerts,   // the per-site traffic alerts (src/traffic-alerts.js)
+  // With several instances, /v1/traffic* counts them all (src/traffic-share.js). An instance is named
+  // by its host and data folder: whose request log it counts, the same after a restart.
+  share: shared.remote ? { shared, instance: process.env.SPHERE_AUTH_INSTANCE
+    || `${os.hostname()}:${crypto.createHash('sha256').update(path.resolve(DATA_DIR)).digest('hex').slice(0, 8)}` } : null,
   // App connectors (src/apps.js) call a site as the key's owner, marked amr ["api"]: never "hwk" or "guest".
-  assertFor: (site, k) => assertion(site, { userId: k.owner, login: state.user(k.owner).login, amr: ['api'] }) }) : null;
+  // A write the key was allowed to make (its "write" scope, checked in api.js) adds "write"; a site's
+  // apiRoutes accept a "POST ..." entry only with it (clients/: amrAllows).
+  assertFor: (site, k, { write = false } = {}) => assertion(site, { userId: k.owner, login: state.user(k.owner).login, amr: write ? ['api', 'write'] : ['api'] }) }) : null;
+
+// The live attack view (src/attacks.js, portal /attacks): blocked and probing requests from the request log
+// events, all instances' through the shared store. Read-only: it never changes what happens to a request.
+const attacks = createAttacks({ onEvent: telemetry.onEvent, dataDir: DATA_DIR, log,
+  shared: shared.remote ? shared : null,
+  instance: process.env.SPHERE_AUTH_INSTANCE || `${os.hostname()}:${crypto.createHash('sha256').update(path.resolve(DATA_DIR)).digest('hex').slice(0, 8)}` });
 
 // Anubis for visitors who are not signed in, on the hosts its config section lists (src/anubis.js).
 // Part of the config bundle (C.anubis), so a reload swaps it with the sites it names.
@@ -1698,7 +1727,7 @@ C.anubis = createAnubis(C.raw.anubis, log);
 // wall page uses its stylesheet), a site's open paths (icons, manifest, secret openFile paths)
 // and guest links.
 function anubisOpen(host, req, p, cfg) {
-  if (p === '/healthz') return true;
+  if (p === '/healthz' || p === '/livez') return true;
   if (host === AUTH) return !!STATIC[p];
   const sitecfg = cfg.sites.get(host);
   return !sitecfg || isOpen(sitecfg, req) || p.startsWith(PASS_PATH);
@@ -1764,7 +1793,7 @@ async function reloadOnce() {
   // The swap: nothing awaited from here to the end.
   C = next;
   commitApi?.();
-  for (const h of [...d.changed, ...d.removed]) { health.delete(h); icons.delete(h); }
+  for (const h of [...d.changed, ...d.removed]) { probe.forget(h); icons.delete(h); }
   Object.assign(configState, { loadedAt: Date.now(), rev, error: null, needsRestart: next.needsRestart });
   for (const n of next.notes) log(n);
   for (const f of next.needsRestart) log(`config: ${f} changed: needs a restart (the old value stays in use)`);
@@ -1790,6 +1819,7 @@ const configWatch = watchConfig(CONFIG_FILE, reloadConfig, {
 const server = http.createServer(async (req, res) => {
   const host = String(req.headers.host || '').toLowerCase().replace(/:\d+$/, '');
   const t = telemetry.begin(req, res);
+  drain.mark(res);
   res.once('close', () => logged(req, host, { status: res.statusCode, aborted: !res.writableFinished }));
   if (!originForm(req)) return (t.outcome = 'refused'), send(res, 400, 'Bad request', 'text/plain');
   let url;
@@ -1842,6 +1872,13 @@ server.on('upgrade', async (req, socket, head) => {
     const sitecfg = C.sites.get(host);
     if (sitecfg) routedBy.set(req, sitecfg);
     if (!sitecfg || !originForm(req)) { t.outcome = sitecfg ? 'refused' : 'unknown_host'; return socket.destroy(); }
+    // Stopping: a new websocket would only be cut at the end of the drain. The client retries
+    // and lands on another instance.
+    if (drain.draining) {
+      t.outcome = 'draining'; t.status = 503;
+      socket.end('HTTP/1.1 503 Service Unavailable\r\nretry-after: 1\r\nconnection: close\r\ncontent-length: 0\r\n\r\n');
+      return;
+    }
     if (smuggledBody(req, true)) {
       t.outcome = 'refused'; t.status = 400;
       socket.end('HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\n\r\n');
@@ -1892,6 +1929,12 @@ process.on('unhandledRejection', (e) => survived('unhandled rejection', e));
 // ...except when the listener itself fails (port taken): exit so the scheduled task retries.
 server.on('error', (e) => { log(`server error: ${e.stack || e}`); process.exit(1); });
 
+// The tunnel (cloudflared) keeps its connections here open for about 90 s between requests.
+// Closing one sooner races a request it is just sending on it, and that request fails (502).
+server.keepAliveTimeout = 120e3;
+// From a request's first byte to the end of its headers (slow-header attacks). On Node 22 it
+// does not run while a kept-alive connection sits idle (checked), so it can stay well below
+// keepAliveTimeout.
 server.headersTimeout = 30000;
 server.requestTimeout = 0;   // long polls and downloads on the sites (a stalled upload: BODY_IDLE in proxy.js)
 server.maxConnections = 4096;   // a ceiling for the whole PC; per address: TRAFFIC
@@ -1899,17 +1942,18 @@ server.maxConnections = 4096;   // a ceiling for the whole PC; per address: TRAF
 // Whatever can reach this port is trusted to say who the visitor is (CF-Connecting-IP), so it
 // must never be open to the internet directly.
 const BIND = process.env.SPHERE_AUTH_BIND || '127.0.0.1';
-// A container is stopped with SIGTERM: finish what is being written, then go.
-for (const sig of ['SIGTERM', 'SIGINT']) {
-  process.once(sig, () => {
-    log(`${sig}: stopping`);
-    server.close();
-    server.closeIdleConnections?.();
-    const bye = () => process.exit(0);
-    setTimeout(bye, 8000).unref();
+// A container is stopped with SIGTERM: stop being ready, let what is running finish (src/drain.js),
+// close the stores last, then go. SPHERE_AUTH_DRAIN_DELAY_MS: how long it still takes new
+// connections first (the cluster sets it; 0 elsewhere); SPHERE_AUTH_DRAIN_WAIT_MS: how long it
+// waits for open requests and websockets.
+const msEnv = (name, def) => { const n = Number(process.env[name]); return Number.isFinite(n) && n >= 0 ? n : def; };
+const drain = createDrain({ server, log, tunnels: openTunnels, closeTunnels,
+  delayMs: msEnv('SPHERE_AUTH_DRAIN_DELAY_MS', 0), waitMs: msEnv('SPHERE_AUTH_DRAIN_WAIT_MS', 15e3),
+  finish: async () => {
     configWatch.close();
     peers?.stop();
-    Promise.allSettled([state.close(), shared.close()]).then(bye);
-  });
-}
+    await api?.flush?.();
+    await Promise.allSettled([state.close(), shared.close()]);
+  } });
+for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => drain.start(sig));
 server.listen(C.port, BIND, () => log(`sphere-auth on ${BIND}:${C.port} (data: ${DATA_DIR}, store: ${state.backend.name}, shared: ${shared.remote ? 'redis' : 'memory'}, GitHub ${github() ? 'ready' : 'NOT set up'}, Discord ${discordReady() ? 'ready' : 'off'})`));
