@@ -7,6 +7,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import * as kit from '../clients/sphere-kit.mjs';
 import { writeJson, readJson, gzipOld, gzipFile, readLines, health, iso, buildInfo } from '../clients/sphere-kit.mjs';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sphere-kit-'));
@@ -22,6 +23,71 @@ test('writeJson is atomic, compact and leaves no temp files', () => {
   writeJson(f, { a: 3 }, { pretty: true });
   assert.ok(fs.readFileSync(f, 'utf8').endsWith('}\n'));
   assert.equal(readJson(path.join(dir, 'missing.json'), 'fb'), 'fb');
+});
+
+test('writeAtomic gives up on a held target quickly instead of blocking the event loop for seconds', () => {
+  const held = path.join(dir, 'held');
+  fs.mkdirSync(path.join(held, 'x.json'), { recursive: true });
+  fs.writeFileSync(path.join(held, 'x.json', 'inside'), '1'); // a folder in the way: every rename fails
+  const t0 = Date.now();
+  assert.throws(() => writeJson(path.join(held, 'x.json'), { a: 1 }));
+  assert.ok(Date.now() - t0 < 1000, `sync retries blocked ${Date.now() - t0} ms`);
+  assert.deepEqual(fs.readdirSync(held), ['x.json'], 'temp file removed');
+});
+
+test('writeAtomicAsync retries without blocking and succeeds once the target is free', async () => {
+  const held = path.join(dir, 'held-async');
+  const target = path.join(held, 'x.json');
+  fs.mkdirSync(target, { recursive: true });
+  fs.writeFileSync(path.join(target, 'inside'), '1');
+  let ticks = 0;
+  const timer = setInterval(() => ticks++, 5);
+  setTimeout(() => fs.rmSync(target, { recursive: true, force: true }), 120);
+  try {
+    await kit.writeJsonAsync(target, { a: 1 });
+  } finally { clearInterval(timer); }
+  assert.ok(ticks >= 5, `event loop ran while retrying (${ticks} ticks)`);
+  assert.deepEqual(readJson(target), { a: 1 });
+  assert.deepEqual(fs.readdirSync(held), ['x.json']);
+});
+
+test('readJson tells missing from corrupt and keeps a copy of a corrupt file', () => {
+  const d = path.join(dir, 'corrupt');
+  fs.mkdirSync(d);
+  const f = path.join(d, 'state.json');
+  assert.deepEqual(kit.readJsonState(f), { state: 'missing', value: undefined });
+  fs.writeFileSync(f, '{"a":1');
+  assert.equal(readJson(f, 'fb'), 'fb');
+  const st = kit.readJsonState(f);
+  assert.equal(st.state, 'corrupt');
+  assert.ok(st.copy && st.copy.startsWith(f + '.bad-'), st.copy);
+  assert.equal(fs.readFileSync(f, 'utf8'), '{"a":1', 'the original stays where it was (people edit some of these files)');
+  const bad = fs.readdirSync(d).filter((n) => n.includes('.bad-'));
+  assert.equal(bad.length, 1, 'the same corrupt version is copied once, however often it is read');
+  assert.equal(fs.readFileSync(path.join(d, bad[0]), 'utf8'), '{"a":1');
+  writeJson(f, { a: 2 });
+  assert.deepEqual(kit.readJsonState(f), { state: 'ok', value: { a: 2 } });
+  assert.equal(fs.readFileSync(path.join(d, bad[0]), 'utf8'), '{"a":1', 'the copy survives the app writing a fresh file');
+});
+
+test('appending to an existing .gz replaces it whole (temp + rename), never in place', async () => {
+  const logs = path.join(dir, 'atomic-gz');
+  fs.mkdirSync(logs);
+  const day = path.join(logs, '2020-01-01.jsonl');
+  const past = new Date('2020-01-02T00:00:00Z');
+  const put = (t) => { fs.writeFileSync(day, t); fs.utimesSync(day, past, past); };
+  put('{"n":1}\n');
+  assert.equal(gzipOld(logs), 1);
+  const ino1 = fs.statSync(day + '.gz').ino;
+  put('{"n":2}\n');
+  assert.equal(gzipOld(logs), 1);
+  const ino2 = fs.statSync(day + '.gz').ino;
+  assert.notEqual(ino2, ino1, 'gzipOld wrote a new file');
+  put('{"n":3}\n');
+  assert.equal(await gzipFile(day), true);
+  assert.notEqual(fs.statSync(day + '.gz').ino, ino2, 'gzipFile wrote a new file');
+  assert.deepEqual(readLines(day + '.gz'), ['{"n":1}', '{"n":2}', '{"n":3}']);
+  assert.deepEqual(fs.readdirSync(logs), ['2020-01-01.jsonl.gz'], 'no temp files left');
 });
 
 test('gzipOld compresses finished logs only, readLines reads both', () => {
@@ -123,6 +189,23 @@ for n in (1, 2):
     assert k.gzip_old(g, utc=(n == 1)) == 1
 assert os.listdir(g) == ['2020-01-01.jsonl.gz']
 assert k.read_lines(day + '.gz') == ['{"n":1}', '{"n":2}']
+ino = os.stat(day + '.gz').st_ino
+open(day, 'w').write('{"n":3}\\n'); os.utime(day, (1577923200, 1577923200))
+assert k.gzip_old(g) == 1
+assert os.stat(day + '.gz').st_ino != ino, 'append replaced the .gz whole, not in place'
+assert os.listdir(g) == ['2020-01-01.jsonl.gz'], os.listdir(g)
+assert k.read_lines(day + '.gz') == ['{"n":1}', '{"n":2}', '{"n":3}']
+cd = os.path.join(d, 'py-corrupt'); os.makedirs(cd)
+cf = os.path.join(cd, 's.json')
+assert k.read_json_state(cf) == ('missing', None, None)
+open(cf, 'w').write('{"a":1')
+assert k.read_json(cf, 'fb') == 'fb'
+st, val, copy = k.read_json_state(cf)
+assert st == 'corrupt' and val is None and copy.startswith(cf + '.bad-'), (st, copy)
+assert open(cf).read() == '{"a":1'
+assert len([n for n in os.listdir(cd) if '.bad-' in n]) == 1
+k.write_json(cf, {"a": 2})
+assert k.read_json_state(cf) == ('ok', {"a": 2}, None)
 b = k.build_info(os.path.dirname(sys.argv[1]))
 assert sorted(b) == ['built_at', 'commit', 'dirty', 'source'], b
 assert b['source'] == 'git' and len(b['commit']) == 40 and isinstance(b['dirty'], bool) and b['built_at'] is None, b

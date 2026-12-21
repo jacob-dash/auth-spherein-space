@@ -10,5 +10,6 @@ sphere.config.json
 sphere.config.json.*
 sphere.config.before-*.json
 clients/rust/target/
+clients/rust-pg/target/
 clients/rust/Cargo.lock
 *.pem
