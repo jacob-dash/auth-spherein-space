@@ -161,6 +161,69 @@ export function linkPage({ allowed = true } = {}) {
   </div>`, 'login');
 }
 
+// The live attack view (public/attacks.js fills it from /api/attacks). Its own script, not app.js:
+// nothing here signs in or changes anything.
+export function attacksPage({ allowed = true } = {}) {
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#1b1a18" media="(prefers-color-scheme: dark)">
+<title>Live attacks · spherein.space</title>
+<link rel="icon" href="/static/favicon-32.png" type="image/png" sizes="32x32">
+<link rel="stylesheet" href="/static/sphere-ui.css">
+<link rel="stylesheet" href="/static/style.css"></head>
+<body>
+  <header class="top">
+    <div class="top-inner">
+      <a class="brand" href="/">${MARK}<span>spherein.space</span></a>
+      <span class="live-dot" id="live" title="Updates every few seconds"><i></i><span id="live-text">Connecting</span></span>
+    </div>
+  </header>
+  <main class="page attacks" data-page="attacks">
+    ${allowed ? `
+    <section>
+      <div class="sec-head"><h2>Live attacks</h2><span class="muted" id="att-sub">Last 24 hours, every site</span></div>
+      <div class="att-stats" id="att-stats"></div>
+    </section>
+    <section>
+      <div class="sec-head"><h2>Per hour</h2><span class="att-legend" id="att-legend"></span></div>
+      <div class="panel att-chart" id="att-chart" role="img" aria-label="Events per hour, last 24 hours"></div>
+    </section>
+    <div class="cols">
+      <div class="col">
+        <section>
+          <div class="sec-head"><h2>Feed</h2>
+            <span class="sec-actions"><label class="att-filter"><input type="checkbox" id="att-quiet"> Bot checks and walls</label>
+            <button class="btn sm ghost" id="att-pause">Pause</button></span></div>
+          <div class="panel"><ul class="rows att-feed" id="att-feed"><li class="empty">Loading…</li></ul></div>
+        </section>
+      </div>
+      <div class="col">
+        <section>
+          <div class="sec-head"><h2>Kinds</h2></div>
+          <div class="panel"><ul class="rows att-list" id="att-kinds"></ul></div>
+        </section>
+        <section>
+          <div class="sec-head"><h2>Top addresses</h2></div>
+          <div class="panel"><ul class="rows att-list" id="att-addrs"></ul></div>
+        </section>
+        <section>
+          <div class="sec-head"><h2>Countries</h2></div>
+          <div class="panel"><ul class="rows att-list" id="att-countries"></ul></div>
+        </section>
+        <section>
+          <div class="sec-head"><h2>Sites</h2></div>
+          <div class="panel"><ul class="rows att-list" id="att-sites"></ul></div>
+        </section>
+      </div>
+    </div>` : `<p class="alert">Open this from a browser signed in with your security key.</p>`}
+  </main>
+  ${allowed ? '<script src="/static/attacks.js"></script>' : ''}
+</body></html>`;
+}
+
 const until = (t) => new Date(t).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
 
 // A guest link for several apps: one button per app (each leaves that app's own cookie).
@@ -278,6 +341,7 @@ export function portalPage() {
     <section id="signins-section" hidden>
       <div class="sec-head"><h2>Sign-in activity</h2>
         <span class="sec-actions"><span class="muted" id="signins-sub"></span>
+        <a class="btn sm ghost" href="/attacks">Live attacks</a>
         <button class="btn sm ghost" id="signins-more" hidden>Show all</button></span></div>
       <div class="panel"><ul class="rows" id="signins"></ul></div>
     </section>

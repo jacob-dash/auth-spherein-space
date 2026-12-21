@@ -411,3 +411,35 @@ code { font-family: var(--mono); font-size: .92em; }
 .app-choice-text small { color: var(--text-2); font-weight: 400; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
 .btn.choice.app-choice .chev { margin: 0; }
 html.tv .page #people-section, html.tv .page #api-keys { display: none !important; }
+
+/* ---------- live attacks (/attacks, public/attacks.js) ---------- */
+.attacks .cols { align-items: start; }
+@media (min-width: 1100px) { html:not(.tv) .attacks .cols { grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); } }
+.live-dot { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-2); }
+.live-dot i { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+.live-dot.on i { background: var(--ok); animation: att-pulse 2s ease-in-out infinite; }
+.live-dot.off i { background: var(--warn); }
+@keyframes att-pulse { 50% { opacity: .35; } }
+.att-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.att-stat { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; display: flex; flex-direction: column; }
+.att-stat b { font-size: 26px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.att-stat span { color: var(--text-2); font-size: 13px; }
+@media (max-width: 560px) { .att-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.att-chart { height: 140px; display: flex; align-items: stretch; gap: 3px; padding: 12px; }
+.att-bar { flex: 1; min-width: 0; display: flex; flex-direction: column-reverse; border-radius: 3px; background: var(--panel-2); overflow: hidden; }
+.att-bar i { display: block; width: 100%; }
+.att-bar i.bad, .att-legend i.bad, .att-sev.bad { background: var(--bad); }
+.att-bar i.warn, .att-legend i.warn, .att-sev.warn { background: var(--accent); }
+.att-bar i.quiet, .att-legend i.quiet, .att-sev.quiet { background: var(--muted); }
+.att-legend { display: inline-flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--text-2); }
+.att-legend span { display: inline-flex; align-items: center; gap: 6px; }
+.att-legend i { width: 9px; height: 9px; border-radius: 2px; }
+.att-sev { width: 4px; align-self: stretch; border-radius: 2px; flex: none; }
+.att-n { font-variant-numeric: tabular-nums; color: var(--text-2); font-size: 14px; }
+.att-list li { padding: 10px 14px; }
+.att-feed { max-height: 70vh; overflow-y: auto; }
+.att-feed li { align-items: stretch; padding: 10px 14px; }
+.att-feed .row-text .mono { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.att-feed li.fresh { animation: att-fresh 2.5s ease-out; }
+@keyframes att-fresh { from { background: color-mix(in srgb, var(--accent) 18%, transparent); } }
+.att-filter { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text-2); cursor: pointer; }
