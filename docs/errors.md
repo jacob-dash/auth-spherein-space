@@ -80,6 +80,12 @@ short-lived connection. New and returned problems found in one look go into one 
 phone alerts, held over the same quiet hours. After a message the next waits at least 10 min, doubling to 60 while new
 ones keep coming, and holds everything found meanwhile; it lists 5 and counts the rest. Asking her lists, shows and resolves problems.
 
+## The gateway itself
+
+`src/server.js` reports what its request and upgrade handlers catch, and what `survived()` logs. App name `auth`, no
+messages; the route is only which part answered (`/portal`, `/api`, `/proxy`). Rows go through the store's own pool,
+outside its write queue, so a sign-in never waits behind one. With the SQLite store nothing is recorded.
+
 ## Adding an app
 
 1. Add the file to `clients/consumers.json` and sync.

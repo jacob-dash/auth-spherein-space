@@ -91,6 +91,7 @@
     { "file": "sphere_errors.py", "dest": "west-spherein-space/sphere_errors.py" },
     { "file": "sphere_errors.py", "dest": "manga-spherein-space/sphere_errors.py" },
     { "file": "sphere_errors.py", "dest": "AnimeViewer/sphere_errors.py" },
+    { "file": "sphere-errors.mjs", "dest": "auth-spherein-space/src/sphere-errors.js" },
     { "file": "sphere-errors.mjs", "dest": "crm.spherein.space/server/sphere-errors.mjs" },
     { "file": "sphere-errors.mjs", "dest": "jobs-spherein-space/server/sphere-errors.mjs" },
     { "file": "sphere-errors.mjs", "dest": "NewsMap/server/sphere-errors.js" },
