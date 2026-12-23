@@ -175,6 +175,8 @@ export async function openPostgres(url, { log = () => {}, onChange = () => {}, o
     // The first load (State.open) waits out a connection that drops right after start, like the writes.
     load: () => attempt(load),
     reachable,
+    // For the errors table (sphere-errors.js) only: one statement, outside the write queue, never retried here.
+    query: (sql, params) => pool.query(sql, params),
     // The value is read when the write runs: a newer write of the same record may have replaced it.
     put: (kind, key, value) => queued((v) => pool.query(PUT, [kind, key, JSON.stringify(v), CHANNEL, note(kind, key)]),
       { op: 'put', kind, key, value }),

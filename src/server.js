@@ -74,6 +74,7 @@ import { createPeerCheck } from './peers.js';
 import { createProbe } from './probe.js';
 import { portalReadiness, STALE_MS } from './readiness.js';
 import { buildInfo } from './sphere-kit.js';
+import { createErrors, pgStore } from './sphere-errors.js';
 import * as telemetry from './telemetry.js';
 import { TRACE, TRACE_HEADERS } from './telemetry.js';
 
@@ -104,6 +105,10 @@ console.log(new Date().toISOString(), `signing with key ${SIGNER.kid}${SIGNER.ac
 const assertion = (site, s) => signV2(SIGNER.privateKey, { sub: s.userId, login: s.login, host: site.host.toLowerCase(), amr: s.amr });
 // Records that last (keys, sessions, guest links, people, API keys): src/store.js.
 const state = await State.open({ log });
+// Unhandled errors, one row per problem, in this gateway's own database (docs/errors.md). Never their text: it could name
+// a visitor. Without PostgreSQL nothing is recorded.
+const errors = createErrors({ app: 'auth', store: state.backend.query ? pgStore(state.backend.query) : null, messages: false, root: ROOT, build: BUILD.commit });
+errors.start();
 // What lasts minutes (sign-in flows, device codes) and the rate-limit counters: src/shared.js.
 const { shared, limits } = await openShared({ log });
 // The store could not take or confirm something a sign-in depends on: the visitor gets a 503
@@ -1863,6 +1868,7 @@ const server = http.createServer(async (req, res) => {
     }
     t.error = 'gateway_error';
     log(`error on ${host}${url.pathname} [${t.traceId}]: ${e.stack || e}`);
+    errors.report(e, { method: req.method, route: `/${t.outcome || 'request'}`, traceparent: `00-${t.traceId}-0000000000000001-01` });
     if (!res.headersSent) send(res, 500, 'Something went wrong.', 'text/plain');
   }
 });
@@ -1911,6 +1917,7 @@ server.on('upgrade', async (req, socket, head) => {
   } catch (e) {
     t.error = 'gateway_error';
     log(`error on upgrade to ${host} [${t.traceId}]: ${e.stack || e}`);
+    errors.report(e, { method: 'GET', route: '/upgrade', traceparent: `00-${t.traceId}-0000000000000001-01` });
     socket.destroy();
   }
 });
@@ -1924,11 +1931,13 @@ const CRASH_WINDOW = 60e3, CRASH_MAX = 20;
 let crashes = [];
 function survived(kind, e) {
   log(`${kind}: ${e?.stack || e}`);
+  errors.report(e);
   const now = Date.now();
   crashes = crashes.filter((t) => now - t < CRASH_WINDOW);
   crashes.push(now);
   if (crashes.length < CRASH_MAX) return;
   log(`${CRASH_MAX} unexpected errors within a minute: exiting to be restarted`);
+  errors.flush().catch(() => {});
   setTimeout(() => process.exit(1), 250).unref();
 }
 process.on('uncaughtException', (e) => survived('uncaught', e));
@@ -1960,6 +1969,7 @@ const drain = createDrain({ server, log, tunnels: openTunnels, closeTunnels,
     configWatch.close();
     peers?.stop();
     await api?.flush?.();
+    await errors.close();
     await Promise.allSettled([state.close(), shared.close()]);
   } });
 for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => drain.start(sig));
