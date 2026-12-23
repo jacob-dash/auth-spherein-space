@@ -38,6 +38,8 @@ keep the old file renamed `*.before-<change>` (the weekly sweep archives those a
   (`/api/health`, plain-text `ok`) keep working as aliases.
 - **Errors (new endpoints):** `{"error": {"code": "not_found", "message": "No such thing"}}` with a matching status
   (`sendError`, `error_body`). Existing endpoints whose pages read `error` as a string keep that shape.
+- **Unhandled errors and 500s:** recorded once per distinct problem in the app's own database by `sphere-errors`
+  (`docs/errors.md`); Nova messages the owner about a new one.
 - **Bodies:** compact JSON, UTF-8, `Content-Length` set. Cloudflare brotli-compresses text at the edge, and manga,
   west and anime gzip their own pages, so don't add compression middleware in front of them.
 - **Casing:** each language's own (camelCase in JS, snake_case in Python and Rust) inside an app. Shared files and

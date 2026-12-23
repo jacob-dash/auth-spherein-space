@@ -1,0 +1,49 @@
+{
+  "_": "Cases every sphere-errors helper must pass (test/errors.test.js, test/errors_test.py, rust/sphere_errors.rs). Made-up values only.",
+  "scrub": [
+    ["division by zero", "division by zero"],
+    ["list index out of range\nPOST body: secret stuff", "list index out of range"],
+    ["can't adapt type 'Jane Example'", "can't adapt type <str>"],
+    ["Unexpected token 'h', \"hello Jane\" is not valid JSON", "Unexpected token <str> <str> is not valid JSON"],
+    ["bad value 'Jane O'Example' here", "bad value <str> here"],
+    ["unterminated \"Jane Example and more", "unterminated <str>"],
+    ["called `Option::unwrap()` on a `None` value", "called `Option::unwrap()` on a `None` value"],
+    ["unknown variant `jane`", "unknown variant <str>"],
+    ["fetch https://u:p@example.test/a/b?token=abc failed", "fetch <url> failed"],
+    ["no such user jane.example@example.test", "no such user <v>"],
+    ["mail to jane@example.test bounced", "mail to <addr> bounced"],
+    ["connect ECONNREFUSED 192.0.2.17:5432", "connect ECONNREFUSED N.N.N.N:N"],
+    ["peer [2001:db8::ab:1]:443 reset", "peer <ip> reset"],
+    ["Authorization: Bearer abcdef", "Authorization: <v>"],
+    ["sent Bearer abcdef again", "sent Bearer <v> again"],
+    ["password hunter wrong", "password <v> wrong"],
+    ["duplicate Key (email)=(Jane Example Smith) already exists", "duplicate Key (email)=<v> already exists"],
+    ["retry api_key=abcdef now", "retry api_key=<v> now"],
+    ["bad cookie: sid abc; other def", "bad cookie: <v>"],
+    ["key eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl rejected", "key <token> rejected"],
+    ["id 9f86d081884c7d65 gone", "id <token> gone"],
+    ["code:9f86d081884c7d659a2f missing", "<token> missing"],
+    ["open C:\\Users\\jane\\file.txt denied", "open <path> denied"],
+    ["open /home/jane/x denied", "open <path> denied"],
+    ["row 12345 of 7", "row N of N"],
+    ["call +1 (555) 010-9999 failed", "call +N (N) N-N failed"],
+    ["a == b", "a == b"],
+    ["", ""]
+  ],
+  "route": [
+    ["GET", "/api/leads/:id", "GET /api/leads/:id"],
+    ["GET", "/api/tracks/{id}", "GET /api/tracks/{id}"],
+    ["GET", "/api/search?q=jane", "GET /api/search"],
+    ["GET", "/api/leads/123", "GET /api/leads/:x"],
+    ["GET", "/u/Jane", "GET /u/:x"],
+    ["GET", "/a/jane%40example", "GET /a/:x"],
+    ["get\r\nx", "/api/x", "/api/x"],
+    ["GET", "", ""]
+  ],
+  "trace": [
+    ["00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "4bf92f3577b34da6a3ce929d0e0e4736"],
+    ["00-00000000000000000000000000000000-00f067aa0ba902b7-01", null],
+    ["jane", null],
+    ["", null]
+  ]
+}
