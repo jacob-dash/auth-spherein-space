@@ -74,7 +74,7 @@ before(async () => {
     security: { lockAfter: 200, slowMs: 0 },
     sites: [{ host: ENF, name: 'Enf', upstream: up, mode: 'enforce', open: ['/pub/icon.png', '/static/open.js'], guests: true },
       { host: SSO, name: 'Sso', upstream: up, mode: 'sso', guests: true, statusGroup: 'media' },
-      { host: PANEL, name: 'Panel', upstream: up, mode: 'enforce', assertion: 'v2' },
+      { host: PANEL, name: 'Panel', upstream: up, mode: 'enforce', assertion: 'v2', statusGroup: 'tools', group: 'system', icon: 'builtin:decepticon' },
       { host: HWK, name: 'Hwk', upstream: up, mode: 'enforce', assertion: 'v2', requireAmr: ['hwk'], guests: true,
         login: ['/login'], open: ['/pub/icon.png'], openFile: path.join(dir, 'hwk-open.json') },
       { host: DOWN, name: 'Down', upstream: `http://127.0.0.1:${await freePort()}`, mode: 'public' },
@@ -321,6 +321,15 @@ test('guest links only for sites that allow them', async () => {
   // the portal lists the apps by kind; one without a kind says so
   assert.equal(me.sites.find((s) => s.host === SSO).group, 'media');
   assert.equal(me.sites.find((s) => s.host === ENF).group, null);
+  assert.equal(me.sites.find((s) => s.host === PANEL).group, 'system', '"group" is the portal\'s own, before the status page\'s');
+});
+
+test('an icon the gateway carries itself', async () => {
+  const r = await request(AUTH, `/site-icon/${PANEL}`, { headers: { cookie: `__Secure-sphere=${TOKENS.key}` } });
+  assert.equal(r.status, 200);
+  assert.equal(r.headers['content-type'].split(';')[0], 'image/svg+xml');
+  assert.match(r.body, /^<svg /);
+  assert.equal((await request(AUTH, `/site-icon/${PANEL}`)).status, 401);
 });
 
 test('Cloudflare may not keep what is behind the wall', async () => {

@@ -282,26 +282,44 @@
     });
   }
 
-  // The apps by kind (the site's statusGroup in the config); anything else, and any kind not named here, is Main.
-  const KINDS = [['media', 'Media'], ['games', 'Games'], ['tools', 'Tools']];
+  // ---------- the two views: Apps and Account (#account) ----------
+  function showView() {
+    const account = location.hash === '#account';
+    $('view-apps').hidden = account; $('view-account').hidden = !account;
+    for (const [id, on] of [['tab-apps', !account], ['tab-account', account]]) {
+      if (on) $(id).setAttribute('aria-current', 'page'); else $(id).removeAttribute('aria-current');
+    }
+    window.scrollTo(0, 0);
+  }
+
+  // The apps by kind: the site's "group" in the config, else its statusGroup; anything not named here is Main.
+  const KINDS = [['main', 'Main'], ['media', 'Media'], ['games', 'Games'], ['tools', 'Tools'], ['system', 'System']];
+  // A logo without its own tile (see-through in the middle of an edge) gets some air around it.
+  function bare(img) {
+    try {
+      const c = document.createElement('canvas'); c.width = c.height = 24;
+      const x = c.getContext('2d'); x.drawImage(img, 0, 0, 24, 24);
+      return [[12, 1], [12, 22], [1, 12], [22, 12]].some(([px, py]) => x.getImageData(px, py, 1, 1).data[3] < 128);
+    } catch { return false; }
+  }
   function renderSites() {
     const down = me.sites.filter((s) => !s.up);
-    $('apps-sub').textContent = down.length ? `${down.map((s) => s.name).join(', ')} not answering` : `All ${me.sites.length} online`;
-    $('apps-sub').classList.toggle('bad', down.length > 0);
+    $('apps-down').hidden = !down.length;
+    $('apps-down').textContent = `${down.map((s) => s.name).join(', ')} not answering`;
     const kindOf = (s) => (KINDS.some(([k]) => k === s.group) ? s.group : 'main');
-    const tile = (s) => `<a class="app" href="${esc(s.url)}" data-host="${esc(s.host)}" title="${esc(s.host)}">
+    const access = (s) => (s.mode === 'public' ? 'Open to anyone' : s.mode === 'sso' ? 'Anyone who signs in can open it' : '');
+    const tile = (s) => `<a class="app${s.up ? '' : ' is-down'}" href="${esc(s.url)}" data-host="${esc(s.host)}" title="${esc([s.name, s.description, s.host, access(s)].filter(Boolean).join('\n'))}">
       <span class="app-icon">${s.icon ? `<img src="${esc(s.icon)}" alt="" loading="lazy" data-letter="${esc(s.name[0])}">` : esc(s.name[0])}</span>
       <span class="app-text"><b>${esc(s.name)}</b><span>${esc(s.description || '')}</span></span>
-      ${s.mode === 'public' ? '<span class="chip">Public</span>' : s.mode === 'sso' ? '<span class="chip" title="Anyone who signs in can open it">Open</span>' : ''}
-      ${s.up ? '' : '<span class="dot down" role="img" aria-label="Not answering" title="Not answering"></span>'}</a>`;
-    $('sites').className = 'app-groups';
-    $('sites').innerHTML = [['main', 'Main'], ...KINDS].map(([kind, title]) => {
+      ${s.up ? '' : '<span class="dot down" role="img" aria-label="Not answering"></span>'}</a>`;
+    $('sites').innerHTML = KINDS.map(([kind, title]) => {
       const list = me.sites.filter((s) => kindOf(s) === kind);
-      return list.length ? `<div class="app-group"><h3 id="kind-${kind}">${title}</h3><div class="apps" role="group" aria-labelledby="kind-${kind}">${list.map(tile).join('')}</div></div>` : '';
+      return list.length ? `<div class="app-group"><h2 id="kind-${kind}">${title}</h2><div class="app-list" role="group" aria-labelledby="kind-${kind}">${list.map(tile).join('')}</div></div>` : '';
     }).join('');
     $('sites').querySelector('.app')?.setAttribute('data-tv-autofocus', '');
     // A site whose icon won't load gets its initial instead.
     $('sites').querySelectorAll('img[data-letter]').forEach((img) => {
+      img.onload = () => { if (bare(img)) img.classList.add('bare'); };
       img.onerror = () => { img.parentElement.textContent = img.dataset.letter; };
     });
     // Right-click (or long-press, where the browser turns that into a context menu) an app
@@ -309,7 +327,7 @@
     $('sites').querySelectorAll('.app[data-host]').forEach((a) => {
       const site = me.sites.find((x) => x.host === a.dataset.host);
       if (!me.manage || !site?.share) return;
-      a.title = `${site.host}\nRight-click to make a guest link`;
+      a.title += '\nRight-click to make a guest link';
       a.addEventListener('contextmenu', (e) => { e.preventDefault(); passDialog(site.host); });
     });
   }
@@ -617,6 +635,7 @@
     if (!me.manage) return;
     const list = me.signins || [], ul = $('signins');
     const failed = me.signinsFailed || 0;
+    $('account-count').hidden = !failed; $('account-count').textContent = failed; $('account-count').title = `${failed} failed sign-ins in the last 24 h`;
     $('signins-sub').textContent = failed ? `${failed} failed in the last 24 h` : '';
     $('signins-sub').classList.toggle('bad', failed > 0);
     more('signins-more', signinsAll, list.length);
@@ -649,6 +668,8 @@
   }
 
   function portalPage() {
+    showView();
+    window.addEventListener('hashchange', showView);
     load().catch(() => toast('Could not load your account. Reload to try again.', true));
     $('key-add').onclick = () => addKey();
     $('pass-add').onclick = () => passDialog();

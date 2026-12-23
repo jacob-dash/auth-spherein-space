@@ -286,23 +286,26 @@ export function portalPage() {
   <header class="top">
     <div class="top-inner">
       <a class="brand" href="/">${MARK}<span>spherein.space</span></a>
+      <nav class="tabs" aria-label="Portal"><a href="#apps" id="tab-apps" aria-current="page">Apps</a><a href="#account" id="tab-account">Account<span class="count" id="account-count" hidden></span></a></nav>
       <div class="me" id="me" hidden><img class="avatar sm" id="avatar" alt=""><span id="who"></span></div>
       <button class="btn ghost icon-btn" id="logout" title="Sign out">${ICON.out}<span class="label">Sign out</span></button>
     </div>
   </header>
   <main class="page" data-page="portal" aria-busy="true">
+    <div id="view-apps">
     <section class="setup" id="setup" hidden>
       <div class="setup-head"><div><h2>Finish setting up</h2><p class="muted" id="setup-sub"></p></div>
         <div class="progress-wrap"><span id="setup-count"></span><div class="progress" aria-hidden="true"><i id="setup-bar"></i></div></div></div>
       <ol class="steps" id="steps"></ol>
     </section>
 
-    <section class="apps-section">
-      <div class="sec-head"><h2>Apps</h2><span class="muted" id="apps-sub"></span></div>
-      <div id="sites" class="apps"><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div>
+    <section class="apps-section" aria-label="Apps">
+      <p class="alert" id="apps-down" role="status" hidden></p>
+      <div id="sites" class="app-groups">${'<div class="skeleton"></div>'.repeat(5)}</div>
     </section>
+    </div>
 
-    <div class="cols">
+    <div class="cols" id="view-account" hidden>
     <div class="col">
     <section>
       <div class="sec-head"><h2>Security keys</h2>
