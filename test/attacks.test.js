@@ -41,6 +41,38 @@ test('ordinary paths are left alone', () => {
   }
 });
 
+// classifyUrl runs on every signed-out request, on the one thread that serves every site: a URL
+// must never be able to make it slow. "union" followed by /**/ comments once took twice as long
+// for each comment added, so a URL of 200 characters could hold the thread for hours.
+test('no URL makes the classifier slow', () => {
+  const timed = (url) => { const t0 = performance.now(); const kind = classifyUrl(url); return { kind, ms: performance.now() - t0 }; };
+  const long = 16000;
+  const urls = {
+    'comments after union, in the query': '/?q=union' + '/**/'.repeat(26),
+    'comments after union, in the path': '/union' + '/**/'.repeat(26),
+    'the same, encoded': '/?q=union' + '%2f%2a%2a%2f'.repeat(26),
+    'the same, encoded twice': '/?q=union' + '%252f%252a%252a%252f'.repeat(26),
+    'a header-sized run of comments': '/?q=union' + '/**/'.repeat(long / 4),
+    'unions inside a comment that never ends': '/?q=' + 'union/*'.repeat(long / 7),
+    'a header-sized run of spaces after union': '/?q=union' + '+'.repeat(long),
+    'spaces after a quote': "/?q='" + '+'.repeat(long),
+    'digits after or': "/?q='or" + '1'.repeat(long),
+    'spaces after a semicolon': '/?q=;' + '+'.repeat(long),
+    'spaces after sleep': '/?q=sleep' + '+'.repeat(long),
+    'dots and slashes': '/' + '../'.repeat(long / 3).replace(/\.\.\//g, '.a/'),
+    'one very long word': '/' + 'a'.repeat(long),
+  };
+  for (const [what, url] of Object.entries(urls)) {
+    const { kind, ms } = timed(url);
+    assert.equal(kind, undefined, what);
+    assert.ok(ms < 250, `${what}: ${Math.round(ms)} ms`);
+  }
+  // What the pattern is for still matches.
+  for (const url of ['/?q=1 union/**/select 1', '/?q=1%20UNION%20/*x*/%20ALL%20SELECT%201', '/?q=union/**//**/select', '/?q=union/*a*b*/select', '/?q=union/***/select']) {
+    assert.equal(classifyUrl(url), 'injection', url);
+  }
+});
+
 test('private addresses are never attackers; public ones are', () => {
   for (const a of ['10.42.0.17', '127.0.0.1', '::1', '192.168.1.4', '172.20.0.1', '100.64.3.2', 'fd00::1', '::ffff:10.0.0.1', '', 'garbage']) assert.ok(isPrivate(a), a);
   for (const a of ['203.0.113.7', '100.43.1.1', '2001:db8::1', '::ffff:198.51.100.2']) assert.ok(!isPrivate(a), a);

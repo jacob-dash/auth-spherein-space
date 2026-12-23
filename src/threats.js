@@ -29,7 +29,12 @@ function decoded(s) {
   return out.toLowerCase();
 }
 const TRAVERSAL = /(^|[/\\])\.\.([/\\]|$)|\/etc\/(passwd|shadow|hosts)\b|\bwin\.ini\b|\bboot\.ini\b|\/proc\/self\//;
-const INJECTION = /\bunion(\s|\/\*.*?\*\/)+(all\s+)?select\b|<\s*script\b|javascript:|\bon(error|load)\s*=|\$\{jndi:|\bsleep\s*\(\s*\d|\bwaitfor\s+delay\b|\bbenchmark\s*\(|'\s*or\s*'?\d+'?\s*=\s*'?\d|\bor\s+1\s*=\s*1\b|;\s*(wget|curl|cat|bash|sh)\s|\|\s*(wget|curl|sh|bash)\b|\/bin\/(ba)?sh\b|\bcmd\.exe\b|\bxp_cmdshell\b/;
+// Every pattern here must take time that grows with the URL's length and no faster: classifyUrl
+// runs for each signed-out request on the thread that serves every site. A comment is matched up
+// to its first "*/" and no further ("[^*]|\*(?!\/)", not ".*?"): with ".*?" a run of /**/ could
+// be split into comments in 2^n ways, all of them tried when no "select" follows
+// (test/attacks.test.js "no URL makes the classifier slow").
+const INJECTION = /\bunion(?:\s|\/\*(?:[^*]|\*(?!\/))*\*\/)+(?:all\s+)?select\b|<\s*script\b|javascript:|\bon(error|load)\s*=|\$\{jndi:|\bsleep\s*\(\s*\d|\bwaitfor\s+delay\b|\bbenchmark\s*\(|'\s*or\s*'?\d+'?\s*=\s*'?\d|\bor\s+1\s*=\s*1\b|;\s*(wget|curl|cat|bash|sh)\s|\|\s*(wget|curl|sh|bash)\b|\/bin\/(ba)?sh\b|\bcmd\.exe\b|\bxp_cmdshell\b/;
 const SECRETS = /(^|\/)\.(env|git|svn|hg|aws|ssh|docker|npmrc|pypirc|htpasswd|htaccess|ds_store|bash_history|vscode|idea)([/._-]|$)|(^|\/)(id_rsa|id_ed25519|credentials|secrets?)(\.\w+)?$|\/wp-config\.php|\.(sql|bak|old|swp|backup)$|\/(backup|dump|db)\.(zip|tar|tar\.gz|tgz|gz|sql)$|\/actuator(\/|$)|\/server-status\b|\/phpinfo|\/debug\.log$|\/\.well-known\/\.\w/;
 const WORDPRESS = /\/wp-(admin|content|includes|login|json|cron)\b|\/xmlrpc\.php|\/wlwmanifest\.xml/;
 const EXPLOIT = /\/cgi-bin\/|\/boaform\/|\/hnap1\b|\/gponform\/|\/setup\.cgi|\/vendor\/phpunit\/|\/solr\/admin|\/manager\/html|\/remote\/fgt_lang|\/owa\/auth|\/\+cscoe\+\/|\/autodiscover\/|\/ecp\/|\/vpn\/index\.html|\/dana-na\/|\/goform\/|\/shell(\.\w+)?$|\.(asp|aspx|jsp|cgi|do|action)$/;
