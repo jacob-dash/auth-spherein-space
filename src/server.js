@@ -1036,8 +1036,8 @@ async function me(s) {
     keys: state.credentialsOf(s.userId).map(({ id, name, createdAt, lastUsedAt, transports }) => ({ id, name, createdAt, lastUsedAt, transports })),
     sessions: state.sessionsOf(s.userId).sort((a, b) => (b.hash === current) - (a.hash === current) || b.seenAt - a.seenAt).map((x) => ({
       key: x.key, current: x.hash === current, device: device(x.ua), amr: x.amr, createdAt: x.createdAt, seenAt: x.seenAt, expiresAt: x.expiresAt })),
-    sites: visible.map(({ host, name, description, mode, icon, guests }, i) => ({ url: `https://${host}/`, host, name, description, mode,
-      icon: icon ? `/site-icon/${host}` : null, up: status[i].up, share: guests })),
+    sites: visible.map(({ host, name, description, mode, icon, guests, statusGroup }, i) => ({ url: `https://${host}/`, host, name, description, mode,
+      icon: icon ? `/site-icon/${host}` : null, up: status[i].up, share: guests, group: statusGroup || null })),
     passes: canApprove(s) ? state.passesOf(s.userId).sort((a, b) => b.createdAt - a.createdAt).map(publicPass) : [],
     members: canApprove(s) ? state.membersOf(s.userId).sort((a, b) => b.createdAt - a.createdAt).map(publicMember) : [],
     apikeys: canApprove(s) ? state.apiKeysOf(s.userId).sort((a, b) => b.createdAt - a.createdAt).map(publicApiKey) : [],

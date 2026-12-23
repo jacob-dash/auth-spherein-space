@@ -73,7 +73,7 @@ before(async () => {
     // the lockout is tested on its own (test/security.test.js, test/scale.test.js), not tripped over here.
     security: { lockAfter: 200, slowMs: 0 },
     sites: [{ host: ENF, name: 'Enf', upstream: up, mode: 'enforce', open: ['/pub/icon.png', '/static/open.js'], guests: true },
-      { host: SSO, name: 'Sso', upstream: up, mode: 'sso', guests: true },
+      { host: SSO, name: 'Sso', upstream: up, mode: 'sso', guests: true, statusGroup: 'media' },
       { host: PANEL, name: 'Panel', upstream: up, mode: 'enforce', assertion: 'v2' },
       { host: HWK, name: 'Hwk', upstream: up, mode: 'enforce', assertion: 'v2', requireAmr: ['hwk'], guests: true,
         login: ['/login'], open: ['/pub/icon.png'], openFile: path.join(dir, 'hwk-open.json') },
@@ -318,6 +318,9 @@ test('guest links only for sites that allow them', async () => {
   const me = JSON.parse((await request(AUTH, '/api/me', { headers: { cookie: `__Secure-sphere=${TOKENS.key}` } })).body);
   assert.equal(me.sites.find((s) => s.host === PANEL).share, false);
   assert.equal(me.sites.find((s) => s.host === ENF).share, true);
+  // the portal lists the apps by kind; one without a kind says so
+  assert.equal(me.sites.find((s) => s.host === SSO).group, 'media');
+  assert.equal(me.sites.find((s) => s.host === ENF).group, null);
 });
 
 test('Cloudflare may not keep what is behind the wall', async () => {

@@ -99,12 +99,12 @@ export function loginPage({ step = 'start', github = true, discord = false, logi
        <div class="touch" aria-hidden="true">${ICON.key}</div>
        <p class="lede">Touch your security key to finish.</p>
        <div class="choices">
-         <button class="btn choice" id="key-login" data-second="1">${ICON.key}<span>Use security key</span></button>
+         <button class="btn choice primary" id="key-login" data-second="1">${ICON.key}<span>Use security key</span></button>
        </div>
        <button class="btn choice" id="device-login" data-tv-autofocus>${ICON.tv}<span>Use another device instead</span></button>
        <a class="link" href="/login">Use a different account</a>`
     : `<div class="choices">
-         <button class="btn choice" id="key-login">${ICON.key}<span>Sign in with passkey or key</span></button>
+         <button class="btn choice primary" id="key-login">${ICON.key}<span>Sign in with passkey or key</span></button>
          ${github ? `<a class="btn choice" id="github-login" href="/auth/github">${ICON.github}<span>Sign in with GitHub</span></a>` : ''}
          ${discord ? `<a class="btn choice" id="discord-login" href="/auth/discord">${ICON.discord}<span>Sign in with Discord</span></a>` : ''}
          <button class="btn choice" id="device-login" data-tv-autofocus>${ICON.tv}<span>Sign in with another device</span></button>
@@ -299,11 +299,17 @@ export function portalPage() {
 
     <section class="apps-section">
       <div class="sec-head"><h2>Apps</h2><span class="muted" id="apps-sub"></span></div>
-      <div class="apps" id="sites"><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div>
+      <div id="sites" class="apps"><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div>
     </section>
 
     <div class="cols">
     <div class="col">
+    <section>
+      <div class="sec-head"><h2>Security keys</h2>
+        <button class="btn sm" id="key-add">${ICON.plus}<span>Add key</span></button></div>
+      <div class="panel"><ul class="rows" id="keys"></ul></div>
+    </section>
+
     <section id="passes-section" hidden>
       <div class="sec-head"><h2>Guest links</h2>
         <button class="btn sm" id="pass-add">${ICON.share}<span>New link</span></button></div>
@@ -326,24 +332,17 @@ export function portalPage() {
     </div>
     <div class="col">
     <section>
-      <div class="sec-head"><h2>Security keys</h2>
-        <button class="btn sm" id="key-add">${ICON.plus}<span>Add key</span></button></div>
-      <div class="panel"><ul class="rows" id="keys"></ul></div>
-    </section>
-
-    <section>
       <div class="sec-head"><h2>Signed-in devices</h2>
         <span class="sec-actions"><a class="btn sm" href="/link">${ICON.tv}<span>Sign in a device</span></a>
         <button class="btn sm ghost danger" id="logout-all">Sign out everywhere</button></span></div>
-      <div class="panel"><ul class="rows" id="sessions"></ul></div>
+      <div class="panel"><ul class="rows" id="sessions"></ul><button class="more" id="sessions-more" hidden></button></div>
     </section>
 
     <section id="signins-section" hidden>
       <div class="sec-head"><h2>Sign-in activity</h2>
         <span class="sec-actions"><span class="muted" id="signins-sub"></span>
-        <a class="btn sm ghost" href="/attacks">Live attacks</a>
-        <button class="btn sm ghost" id="signins-more" hidden>Show all</button></span></div>
-      <div class="panel"><ul class="rows" id="signins"></ul></div>
+        <a class="btn sm ghost" href="/attacks">Live attacks</a></span></div>
+      <div class="panel"><ul class="rows" id="signins"></ul><button class="more" id="signins-more" hidden></button></div>
     </section>
     </div>
     </div>

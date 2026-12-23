@@ -282,17 +282,24 @@
     });
   }
 
+  // The apps by kind (the site's statusGroup in the config); anything else, and any kind not named here, is Main.
+  const KINDS = [['media', 'Media'], ['games', 'Games'], ['tools', 'Tools']];
   function renderSites() {
-    const up = me.sites.filter((s) => s.up).length;
-    $('apps-sub').textContent = `${up} of ${me.sites.length} online`;
-    $('sites').innerHTML = me.sites.map((s, i) => `<a class="app" href="${esc(s.url)}" data-host="${esc(s.host)}"${i === 0 ? ' data-tv-autofocus' : ''}>
+    const down = me.sites.filter((s) => !s.up);
+    $('apps-sub').textContent = down.length ? `${down.map((s) => s.name).join(', ')} not answering` : `All ${me.sites.length} online`;
+    $('apps-sub').classList.toggle('bad', down.length > 0);
+    const kindOf = (s) => (KINDS.some(([k]) => k === s.group) ? s.group : 'main');
+    const tile = (s) => `<a class="app" href="${esc(s.url)}" data-host="${esc(s.host)}" title="${esc(s.host)}">
       <span class="app-icon">${s.icon ? `<img src="${esc(s.icon)}" alt="" loading="lazy" data-letter="${esc(s.name[0])}">` : esc(s.name[0])}</span>
-      <span class="app-text">
-        <b>${esc(s.name)}${s.mode === 'public' ? ' <span class="chip">Public</span>' : s.mode === 'sso' ? ' <span class="chip">Open to anyone</span>' : ''}</b>
-        <span>${esc(s.description || '')}</span>
-        <small>${esc(s.host)}</small>
-      </span>
-      <span class="dot${s.up ? '' : ' down'}" title="${s.up ? 'Online' : 'Not answering'}"></span>${I.chev}</a>`).join('');
+      <span class="app-text"><b>${esc(s.name)}</b><span>${esc(s.description || '')}</span></span>
+      ${s.mode === 'public' ? '<span class="chip">Public</span>' : s.mode === 'sso' ? '<span class="chip" title="Anyone who signs in can open it">Open</span>' : ''}
+      ${s.up ? '' : '<span class="dot down" role="img" aria-label="Not answering" title="Not answering"></span>'}</a>`;
+    $('sites').className = 'app-groups';
+    $('sites').innerHTML = [['main', 'Main'], ...KINDS].map(([kind, title]) => {
+      const list = me.sites.filter((s) => kindOf(s) === kind);
+      return list.length ? `<div class="app-group"><h3 id="kind-${kind}">${title}</h3><div class="apps" role="group" aria-labelledby="kind-${kind}">${list.map(tile).join('')}</div></div>` : '';
+    }).join('');
+    $('sites').querySelector('.app')?.setAttribute('data-tv-autofocus', '');
     // A site whose icon won't load gets its initial instead.
     $('sites').querySelectorAll('img[data-letter]').forEach((img) => {
       img.onerror = () => { img.parentElement.textContent = img.dataset.letter; };
@@ -302,7 +309,7 @@
     $('sites').querySelectorAll('.app[data-host]').forEach((a) => {
       const site = me.sites.find((x) => x.host === a.dataset.host);
       if (!me.manage || !site?.share) return;
-      a.title = 'Right-click to make a guest link';
+      a.title = `${site.host}\nRight-click to make a guest link`;
       a.addEventListener('contextmenu', (e) => { e.preventDefault(); passDialog(site.host); });
     });
   }
@@ -327,7 +334,7 @@
       <span class="row-icon">${I.link}</span>
       <span class="row-text"><b>${esc(p.site)}${p.label ? ` <span class="chip">${esc(p.label)}</span>` : ''}</b>
         <span>${esc(left(p.expiresAt))} · ${p.uses ? `opened ${p.uses}×, active ${esc(ago(p.seenAt))}` : 'not opened yet'}</span></span>
-      <button class="btn sm ghost danger" data-pass="${esc(p.id)}">Turn off</button></li>`).join('');
+      <button class="btn sm ghost quiet" data-pass="${esc(p.id)}">Turn off</button></li>`).join('');
     ul.querySelectorAll('[data-pass]').forEach((b) => {
       b.onclick = async () => {
         busy(b, true);
@@ -399,7 +406,7 @@
         <span class="row-actions">
           <button class="btn ghost icon" data-invite title="New invite link" aria-label="New invite link for ${esc(m.name)}">${I.link}</button>
           <button class="btn ghost icon" data-edit title="Edit" aria-label="Edit ${esc(m.name)}">${I.pencil}</button>
-          <button class="btn ghost icon danger" data-remove title="Remove" aria-label="Remove ${esc(m.name)}">${I.trash}</button>
+          <button class="btn ghost icon quiet" data-remove title="Remove" aria-label="Remove ${esc(m.name)}">${I.trash}</button>
         </span></li>`;
     }).join('');
     ul.querySelectorAll('li[data-id]').forEach((li) => {
@@ -487,7 +494,7 @@
         ${topUsage(k.usage)}</span>
       <span class="row-actions">
         <button class="btn ghost icon" data-edit="${esc(k.id)}" title="Edit" aria-label="Edit ${esc(k.name)}">${I.pencil}</button>
-        <button class="btn ghost icon danger" data-revoke="${esc(k.id)}" title="Revoke" aria-label="Revoke ${esc(k.name)}">${I.trash}</button>
+        <button class="btn ghost icon quiet" data-revoke="${esc(k.id)}" title="Revoke" aria-label="Revoke ${esc(k.name)}">${I.trash}</button>
       </span></li>`).join('');
     ul.querySelectorAll('[data-edit]').forEach((b) => { b.onclick = () => apikeyDialog(me.apikeys.find((x) => x.id === b.dataset.edit)); });
     ul.querySelectorAll('[data-revoke]').forEach((b) => {
@@ -554,7 +561,7 @@
           <span>Added ${esc(ago(k.createdAt))} · last used ${esc(ago(k.lastUsedAt))}${via ? ' · ' + esc(via) : ''}</span></span>
         <span class="row-actions">
           ${me.manage ? `<button class="btn ghost icon" data-rename title="Rename" aria-label="Rename ${esc(k.name)}">${I.pencil}</button>` : ''}
-          ${me.removeKeys ? `<button class="btn ghost icon danger" data-remove title="Remove" aria-label="Remove ${esc(k.name)}">${I.trash}</button>` : ''}
+          ${me.removeKeys ? `<button class="btn ghost icon quiet" data-remove title="Remove" aria-label="Remove ${esc(k.name)}">${I.trash}</button>` : ''}
         </span></li>`;
     }).join('');
     ul.querySelectorAll('li[data-id]').forEach((li) => {
@@ -575,12 +582,22 @@
     });
   }
 
+  // Long lists show their first rows and a button for the rest.
+  const SHORT = 4;
+  function more(id, all, total) {
+    $(id).hidden = total <= SHORT;
+    $(id).textContent = all ? 'Show fewer' : `Show all ${total}`;
+    $(id).setAttribute('aria-expanded', String(all));
+  }
+
+  let sessionsAll = false;
   function renderSessions() {
-    $('sessions').innerHTML = me.sessions.map((s) => `<li>
+    more('sessions-more', sessionsAll, me.sessions.length);
+    $('sessions').innerHTML = (sessionsAll ? me.sessions : me.sessions.slice(0, SHORT)).map((s) => `<li>
       <span class="row-icon">${/iOS|Android/.test(s.device) ? I.phone : I.laptop}</span>
       <span class="row-text"><b>${esc(s.device)}${s.current ? ' <span class="chip accent">This device</span>' : ''}</b>
         <span>${esc(method(s.amr))} · active ${esc(ago(s.seenAt))}</span></span>
-      ${s.current || !me.manage ? '' : `<button class="btn sm ghost danger" data-key="${esc(s.key)}">Sign out</button>`}</li>`).join('');
+      ${s.current || !me.manage ? '' : `<button class="btn sm ghost quiet" data-key="${esc(s.key)}">Sign out</button>`}</li>`).join('');
     $('sessions').querySelectorAll('[data-key]').forEach((b) => {
       b.onclick = async () => {
         busy(b, true);
@@ -598,17 +615,16 @@
   function renderSignins() {
     $('signins-section').hidden = !me.manage;
     if (!me.manage) return;
-    const list = me.signins || [], ul = $('signins'), short = 5;
+    const list = me.signins || [], ul = $('signins');
     const failed = me.signinsFailed || 0;
     $('signins-sub').textContent = failed ? `${failed} failed in the last 24 h` : '';
     $('signins-sub').classList.toggle('bad', failed > 0);
-    $('signins-more').hidden = list.length <= short;
-    $('signins-more').textContent = signinsAll ? 'Show fewer' : 'Show all';
+    more('signins-more', signinsAll, list.length);
     ul.classList.toggle('scroll', signinsAll);
     if (!list.length) { ul.innerHTML = '<li class="empty">No sign-ins logged yet. Every attempt from now on shows here, failed ones too.</li>'; return; }
     const names = Object.fromEntries(me.sites.map((s) => [s.host, s.name]));
     const flags = { new_address: 'New address', locked_address: 'Address locked out', locked_account: 'Account locked out', cross_site: 'Loaded by another site' };
-    ul.innerHTML = (signinsAll ? list : list.slice(0, short)).map((e) => {
+    ul.innerHTML = (signinsAll ? list : list.slice(0, SHORT)).map((e) => {
       const bad = e.outcome === 'failure' || e.outcome === 'blocked';
       const icon = e.outcome === 'success' ? I.check : e.outcome === 'pending' ? I.clock : e.outcome === 'blocked' ? I.lock : I.cross;
       const chips = (e.flags || []).map((f) => `<span class="chip${f === 'new_address' ? ' accent' : f === 'cross_site' ? '' : ' bad'}">${esc(flags[f] || f)}</span>`).join(' ');
@@ -638,6 +654,7 @@
     $('pass-add').onclick = () => passDialog();
     $('person-add').onclick = () => personDialog();
     $('apikey-add').onclick = () => apikeyDialog();
+    $('sessions-more').onclick = () => { sessionsAll = !sessionsAll; renderSessions(); };
     $('signins-more').onclick = () => { signinsAll = !signinsAll; renderSignins(); };
     $('logout').onclick = () => post('/logout').then(() => location.replace('/login'));
     $('logout-all').onclick = () => ask({
