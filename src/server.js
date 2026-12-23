@@ -980,10 +980,17 @@ const probe = createProbe();
 
 // Each site's own icon, fetched through its local port as the signed-in user, kept an hour.
 const icons = new Map();    // host -> { at, type, body } (body null: none)
+// "icon": "builtin:<name>" is a drawing the gateway carries (public/icons/<name>.svg), for a site that serves none.
+const BUILTIN_ICON = /^builtin:([a-z0-9-]+)$/;
+function builtinIcon(name) {
+  try { return { type: 'image/svg+xml', body: staticFile(`public/icons/${name}.svg`) }; } catch { return { type: null, body: null }; }
+}
 function siteIcon(site, s) {
   // A session the site would not take gets no assertion for it, not even for its icon
   // (and the miss is not kept, so a stronger session still gets the icon).
   if (site.mode !== 'public' && !amrOk(site, s)) return Promise.resolve({ type: null, body: null });
+  const own = BUILTIN_ICON.exec(site.icon || '');
+  if (own) return Promise.resolve(builtinIcon(own[1]));
   const hit = icons.get(site.host);
   if (hit && Date.now() - hit.at < 3600e3) return Promise.resolve(hit);
   const u = new URL(site.upstream);
@@ -1036,8 +1043,8 @@ async function me(s) {
     keys: state.credentialsOf(s.userId).map(({ id, name, createdAt, lastUsedAt, transports }) => ({ id, name, createdAt, lastUsedAt, transports })),
     sessions: state.sessionsOf(s.userId).sort((a, b) => (b.hash === current) - (a.hash === current) || b.seenAt - a.seenAt).map((x) => ({
       key: x.key, current: x.hash === current, device: device(x.ua), amr: x.amr, createdAt: x.createdAt, seenAt: x.seenAt, expiresAt: x.expiresAt })),
-    sites: visible.map(({ host, name, description, mode, icon, guests, statusGroup }, i) => ({ url: `https://${host}/`, host, name, description, mode,
-      icon: icon ? `/site-icon/${host}` : null, up: status[i].up, share: guests, group: statusGroup || null })),
+    sites: visible.map(({ host, name, description, mode, icon, guests, group, statusGroup }, i) => ({ url: `https://${host}/`, host, name, description, mode,
+      icon: icon ? `/site-icon/${host}` : null, up: status[i].up, share: guests, group: group || statusGroup || null })),
     passes: canApprove(s) ? state.passesOf(s.userId).sort((a, b) => b.createdAt - a.createdAt).map(publicPass) : [],
     members: canApprove(s) ? state.membersOf(s.userId).sort((a, b) => b.createdAt - a.createdAt).map(publicMember) : [],
     apikeys: canApprove(s) ? state.apiKeysOf(s.userId).sort((a, b) => b.createdAt - a.createdAt).map(publicApiKey) : [],

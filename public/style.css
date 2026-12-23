@@ -217,16 +217,34 @@ body.login {
 .app-text b { display: flex; align-items: center; gap: 8px; font-size: 15px; }
 .app-text span { color: var(--text-2); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .app-text small { color: var(--muted); font-size: 12px; font-family: var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-/* the portal's own list: small tiles by kind, the kind's name beside them */
-.app-groups { display: flex; flex-direction: column; gap: 18px; }
-.app-group { display: grid; grid-template-columns: 76px minmax(0, 1fr); }
-.app-group h3 { font-size: 13px; font-weight: 600; color: var(--text-2); letter-spacing: 0; line-height: 58px; }
-.app-group .apps { grid-template-columns: repeat(auto-fill, minmax(216px, 1fr)); gap: 8px; }
-.app-group .app { min-height: 58px; padding: 9px 12px; gap: 12px; border-radius: 11px; }
-.app-group .app-icon { width: 36px; height: 36px; border-radius: 9px; font-size: 16px; }
-.app-group .app-icon img { width: 25px; height: 25px; }
-.app-group .chip { align-self: flex-start; }
+/* the portal's own list: one panel per kind, side by side, so every app is on the first screen */
+.app-groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(232px, 1fr)); gap: 14px; align-items: stretch; }
+.app-groups > .skeleton { height: 360px; }
+.app-group { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 14px 8px 8px; min-width: 0; }
+.app-group h2 { font-size: 13px; font-weight: 600; color: var(--text-2); letter-spacing: 0; padding: 0 10px 8px; }
+.app-list { display: flex; flex-direction: column; gap: 2px; }
+.app-group .app { border-color: transparent; background: none; min-height: 60px; padding: 8px 10px; gap: 12px; border-radius: 11px; }
+.app-group .app:hover { background: var(--panel-2); border-color: transparent; }
+.app-group .app-icon { width: 42px; height: 42px; border-radius: 10px; border-color: color-mix(in srgb, var(--text) 13%, transparent); }
+.app-group .app-icon img { width: 100%; height: 100%; }   /* the drawings bring their own tile: no tile inside a tile */
+.app-group .app:hover .app-icon { border-color: color-mix(in srgb, var(--accent) 60%, transparent); }
+.app-group .app.is-down .app-icon { opacity: .5; }
 .app-group .dot { margin: 0 3px; }
+.app-group .app-icon img.bare { width: 72%; height: 72%; }
+@media (min-width: 1100px) and (min-height: 760px) {   /* room to spare: bigger targets */
+  html:not(.tv) .app-group .app { min-height: 74px; }
+  html:not(.tv) .app-group .app-icon { width: 50px; height: 50px; border-radius: 12px; }
+  html:not(.tv) .app-group .app-text > span { white-space: normal; line-height: 1.3; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+}
+#apps-down { margin-bottom: 14px; }
+
+/* Apps | Account */
+.tabs { display: flex; gap: 2px; padding: 3px; border-radius: 999px; background: var(--panel); border: 1px solid var(--line); }
+.tabs a { display: flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 15px; border-radius: 999px; color: var(--text-2); font-size: 14px; font-weight: 600; text-decoration: none; }
+.tabs a:hover { color: var(--text); }
+.tabs a[aria-current] { background: var(--hover); color: var(--text); }
+.tabs a:focus-visible { border-radius: 999px; }
+.count { min-width: 18px; padding: 0 5px; border-radius: 999px; font-size: 12px; line-height: 18px; text-align: center; background: color-mix(in srgb, var(--bad) 20%, transparent); color: var(--bad); }
 .more {
   appearance: none; display: block; width: 100%; min-height: 40px; border: 0; border-top: 1px solid var(--line); cursor: pointer;
   background: none; color: var(--text-2); font: inherit; font-size: 13px; font-weight: 600;
@@ -305,12 +323,20 @@ body.login {
   .apps { grid-template-columns: minmax(0, 1fr); gap: 0; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
   .app { border: 0; border-radius: 0; border-top: 1px solid var(--line); min-height: 68px; padding: 12px 14px; }
   .app:first-child { border-top: 0; }
-  .app-groups { gap: 14px; }
-  .app-group { grid-template-columns: minmax(0, 1fr); }
-  .app-group h3 { line-height: 1.4; margin-bottom: 6px; }
-  .app-group .apps { grid-template-columns: repeat(2, minmax(0, 1fr)); background: none; border: 0; border-radius: 0; }
-  .app-group .app { border: 1px solid var(--line); border-radius: 11px; min-height: 54px; padding: 8px 10px; gap: 10px; }
-  .app-group .app-text > span, .app-group .chip { display: none; }   /* the name is enough to tap */
+  /* like a phone's home screen: five to a row, the name under the icon */
+  .brand span { display: none; }
+  .tabs a { min-height: 38px; }
+  .app-groups { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .app-groups > .skeleton { height: 116px; border: 1px solid var(--line); border-radius: 16px; }
+  .app-group { padding: 10px 6px 6px; }
+  .app-group h2 { padding: 0 8px 4px; }
+  .app-list { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 2px; }
+  .app-group .app { position: relative; flex-direction: column; justify-content: flex-start; min-height: 0; padding: 6px 0; gap: 5px; text-align: center; }
+  .app-group .app-icon { width: 48px; height: 48px; border-radius: 12px; }
+  .app-group .app-text { flex: none; width: 100%; }
+  .app-group .app-text b { display: block; font-size: 11.5px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .app-group .app-text > span { display: none; }
+  .app-group .dot { position: absolute; top: 5px; right: 8px; margin: 0; }
   .skeleton { border-radius: 0; border: 0; border-top: 1px solid var(--line); }
   .setup { padding: 16px 14px 4px; }
   .setup-head .progress { width: 64px; }
@@ -387,7 +413,6 @@ html.tv .btn.choice.primary#key-login { background: var(--panel-2); border-color
 html.tv #device-login { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); }
 html.tv .top { padding-top: 32px; }
 html.tv .page { padding-bottom: 32px; display: flex; flex-direction: column; }
-html.tv .apps-section { order: -1; }                    /* apps first, account settings below */
 html.tv .toast { bottom: 36px; }
 
 /* app tiles: bigger, and unmistakable when focused */
@@ -395,9 +420,13 @@ html.tv .app { min-height: 92px; padding: 16px 18px; gap: 16px; }
 html.tv .app-icon { width: 54px; height: 54px; font-size: 22px; }
 html.tv .app-icon img { width: 36px; height: 36px; }
 html.tv .app-text b { font-size: 17px; }
-html.tv .app-group { grid-template-columns: minmax(0, 1fr); }
-html.tv .app-group h3 { line-height: 1.4; margin-bottom: 8px; }
-html.tv .app-group .apps { grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 10px; }
+html.tv .page, html.tv .top-inner { max-width: 1136px; }
+html.tv .app-groups { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
+html.tv .app-group .app { min-height: 64px; padding: 8px 10px; gap: 12px; }
+html.tv .app-group .app-icon { width: 46px; height: 46px; }
+html.tv .app-group .app-icon img:not(.bare) { width: 100%; height: 100%; }
+html.tv .app-group .app-icon img.bare { width: 72%; height: 72%; }
+html.tv .app-group .app-text > span { display: none; }
 html.tv .app-text > span { font-size: 14px; }
 html.tv .app:focus-visible { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--panel)); transform: scale(1.03); }
 html.tv .app:focus-visible .chev { color: var(--accent); }
