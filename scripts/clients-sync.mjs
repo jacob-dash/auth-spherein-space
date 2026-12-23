@@ -1,6 +1,7 @@
 // Keeps every site's vendored copy of the verifiers in clients/ identical to the canonical file.
 //   node scripts/clients-sync.mjs --check   exit 1 and list the copies that drifted (or are missing)
 //   node scripts/clients-sync.mjs --write   copy each canonical file over its consumers
+//   --only <text>   just the copies whose canonical file or destination contains the text (another repo is busy)
 // clients/consumers.json lists the copies; their paths are relative to the folder that holds this
 // repo (SPHERE_SITES_ROOT overrides). Each copy is the canonical file with a header line saying not
 // to edit it in place. Line endings are compared as LF, so a checkout with autocrlf still passes.
@@ -12,8 +13,10 @@ const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const clients = path.join(repo, 'clients');
 const root = path.resolve(process.env.SPHERE_SITES_ROOT || path.join(repo, '..'));
 const mode = process.argv[2];
-if (mode !== '--check' && mode !== '--write') {
-  console.error('usage: node scripts/clients-sync.mjs --check | --write');
+const only = process.argv[3] === '--only' ? process.argv[4] : '';
+// Anything it does not understand stops it: a mistyped filter must not write every copy.
+if ((mode !== '--check' && mode !== '--write') || (process.argv.length > 3 && !only) || process.argv.length > 5) {
+  console.error('usage: node scripts/clients-sync.mjs --check | --write [--only <text>]');
   process.exit(2);
 }
 
@@ -28,7 +31,8 @@ export function vendored(file) {
   return header + lf(fs.readFileSync(path.join(clients, file), 'utf8'));
 }
 
-const { consumers } = JSON.parse(fs.readFileSync(path.join(clients, 'consumers.json'), 'utf8'));
+const { consumers: every } = JSON.parse(fs.readFileSync(path.join(clients, 'consumers.json'), 'utf8'));
+const consumers = every.filter((c) => !only || c.file.includes(only) || c.dest.includes(only));
 let drift = 0;
 for (const { file, dest } of consumers) {
   const want = vendored(file);

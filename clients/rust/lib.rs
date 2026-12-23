@@ -3,6 +3,8 @@
 pub mod sphere_auth;
 #[path = "sphere_kit.rs"]
 pub mod sphere_kit;
+#[path = "sphere_errors.rs"]
+pub mod sphere_errors;
 
 // sphere_build.rs is include!d by apps' build.rs files, so it is tested the same way.
 #[cfg(test)]
