@@ -117,7 +117,7 @@ const { shared, limits } = await openShared({ log });
 const live = createLive({ log });
 state.onAccess = live.kick;
 // What is taken away here, told to the other instances through Redis too (src/access-share.js).
-const accessShare = shared.remote ? createAccessShare({ state, shared, log, instance: crypto.randomBytes(8).toString('hex') }) : null;
+const accessShare = shared.remote ? createAccessShare({ state, shared, log, privateKey: SIGNER.privateKey, instance: crypto.randomBytes(8).toString('hex') }) : null;
 await accessShare?.round();   // what was taken away while this instance was not running
 // The store could not take or confirm something a sign-in depends on: the visitor gets a 503
 // and tries again, never a half-made sign-in.
