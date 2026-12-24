@@ -1069,3 +1069,16 @@ test('Discord sign-in starts at Discord with identify only and needs the flow it
   assert.equal(bad.status, 400);
   await alive();
 });
+
+// The state is compared in constant time, which needs both sides the same length in bytes: a state with the
+// right number of characters but more bytes (non-ASCII) made the compare throw: a 500 and an error record.
+test('an OAuth callback whose state has the right length in characters but not in bytes is a plain 400', async () => {
+  const from = { 'cf-connecting-ip': '198.51.100.78' };
+  const start = await request(AUTH, '/auth/discord', { headers: from });
+  assert.equal(start.status, 303);
+  const state = new URL(start.headers.location).searchParams.get('state');
+  const cookie = start.headers['set-cookie'].map((c) => c.split(';')[0]).join('; ');
+  const bad = await request(AUTH, `/auth/discord/callback?code=x&state=${encodeURIComponent('\u00e9'.repeat(state.length))}`, { headers: { ...from, cookie } });
+  assert.equal(bad.status, 400);
+  await alive();
+});

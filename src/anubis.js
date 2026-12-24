@@ -122,8 +122,10 @@ export function createAnubis(cfg, log, opts = {}) {
       if (res.headersSent) return res.destroy();
       // Anubis is away: back to where the visitor was going, which the check now lets through.
       const redir = new URL(req.url, `https://${host}`).searchParams.get('redir');
+      // A path on this host, whatever the link said: "//other.example" (or "/\\other.example") in a
+      // Location is another site to a browser, so the path starts with exactly one slash.
       let to = '/';
-      try { const u = new URL(redir || '/', `https://${host}`); if (u.host === host) to = u.pathname + u.search; } catch { /* front page */ }
+      try { const u = new URL(redir || '/', `https://${host}`); if (u.host === host) to = '/' + (u.pathname + u.search).replace(/^[/\\]+/, ''); } catch { /* front page */ }
       res.writeHead(307, { location: to, ...OWN });
       res.end();
     });
