@@ -136,6 +136,8 @@ export function smuggledBody(req, upgrade = false) {
 
 // `errorPage(status, code)` (optional) may return { type, body, headers? } for the answer sent
 // when the site cannot be reached; without it, or when it returns null, a line of plain text.
+// Returns take(): stops the site's request so that the caller can answer instead. False when it is too late for that
+// (the answer has begun, or the visitor is still sending): then only cutting the connection is left.
 export function proxyHttp(req, res, upstream, extra, fix, obs = {}, errorPage = null) {
   const { lib, key, agent, opts } = target(upstream, req);
   const t0 = performance.now();
@@ -161,9 +163,10 @@ export function proxyHttp(req, res, upstream, extra, fix, obs = {}, errorPage = 
   const pass = enter(key);
   if (!pass.done) {
     req.resume();
-    return fail(pass.refused, 503, { 'retry-after': String(Math.ceil(pass.retryMs / 1000)) });
+    fail(pass.refused, 503, { 'retry-after': String(Math.ceil(pass.retryMs / 1000)) });
+    return () => false;
   }
-  let gone = false, stall = null;
+  let gone = false, stall = null, current = null;
   res.on('close', () => { if (!res.writableFinished) { gone = true; pass.done('gone'); } });   // the visitor went away
 
   // A bodiless request on a reused connection that the site had just closed is sent again,
@@ -181,6 +184,7 @@ export function proxyHttp(req, res, upstream, extra, fix, obs = {}, errorPage = 
       ur.on('close', () => { if (!ur.complete) { obs.error ||= 'upstream_truncated'; res.destroy(); } });
       ur.on('error', () => { obs.error ||= 'upstream_truncated'; res.destroy(); });
     });
+    current = up;
     connectDeadline(up);
     up.setTimeout(UPSTREAM.answerMs, () => up.destroy(timedOut()));
     up.on('error', (e) => {
@@ -193,8 +197,16 @@ export function proxyHttp(req, res, upstream, extra, fix, obs = {}, errorPage = 
     res.on('close', () => { if (!res.writableFinished) up.destroy(); });
     return up;
   }
+  function take() {
+    if (gone || res.headersSent || !(bodiless || req.complete)) return false;
+    gone = true;
+    pass.done('gone');
+    if (stall) clearTimeout(stall);
+    current.destroy();
+    return true;
+  }
   const up = attempt(false);
-  if (bodiless) { req.resume(); up.end(); return; }   // never pass a body on: see BODILESS
+  if (bodiless) { req.resume(); up.end(); return take; }   // never pass a body on: see BODILESS
   // A body that stops arriving (a stalled or deliberately slow upload) would hold both
   // connections forever, since the server has no request timeout (long polls need that).
   stall = setTimeout(() => {
@@ -212,6 +224,7 @@ export function proxyHttp(req, res, upstream, extra, fix, obs = {}, errorPage = 
   req.once('end', () => clearTimeout(stall));
   req.once('close', () => clearTimeout(stall));
   req.pipe(up);
+  return take;
 }
 
 // Open websocket tunnels (visitor socket -> site socket), so a stopping gateway can wait for

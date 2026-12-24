@@ -132,7 +132,10 @@ let U1, U2, config;
 // retries the rename: on Windows it fails with EPERM while the gateway has the file open for its
 // read or stat (a plain renameSync here failed one run in about 60 that way).
 function writeConfig(text) {
-  writeAtomic(cfgFile, text);
+  // On a busy machine it can be held for longer than writeAtomic waits (it blocks, so it waits little).
+  for (let i = 0; ; i++) {
+    try { return writeAtomic(cfgFile, text); } catch (e) { if (i >= 20 || !['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) throw e; }
+  }
 }
 const count = (re) => (output.match(re) || []).length;
 

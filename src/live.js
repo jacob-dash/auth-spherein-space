@@ -24,11 +24,15 @@ export function createLive({ log = () => {}, everyMs = 2000 } = {}) {
   }
   const timer = setInterval(sweep, everyMs);
   timer.unref();
-  // Keeps an answer (or an upgraded socket) only as long as still() says so.
+  // Keeps an answer (or an upgraded socket) only as long as still() says so. onCut() may return true: it has ended the
+  // stream itself, with an answer that says why (nothing had been sent yet).
   function holdStream(stream, still, onCut = () => {}) {
     // The visitor may have left while a check was awaited: 'close' has been and will not come again.
     if (stream.destroyed || stream.closed) return;
-    stream.once('close', hold(still, () => { onCut(); stream.destroy(); }));
+    stream.once('close', hold(still, () => {
+      let answered = false;
+      try { answered = onCut() === true; } finally { if (!answered) stream.destroy(); }
+    }));
   }
   function hold(still, cut) { const c = { still, cut }; open.add(c); return () => { open.delete(c); }; }
   return {
