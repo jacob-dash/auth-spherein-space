@@ -166,7 +166,8 @@ test('a first step that passes without the key following raises an alert; a fini
   await sleep(150);
   assert.deepEqual(sent(), [], 'the key followed');
   await security.pending({ ip: '203.0.113.21' }, { method: 'github', user: 'ann', userId: '1' });
-  await sleep(150);
+  // The alert is written a little after the wait ends (a file, on a busy machine): give it time.
+  for (let i = 0; i < 100 && !sent().length; i++) await sleep(20);
   assert.equal(sent().length, 1);
   assert.match(sent()[0], /^\*\*Sign-in not finished\*\*: GitHub accepted ann from 203\.0\.113\.21 \(NL\), but no security key followed\./);
   assert.deepEqual(state.signins().map((e) => e.outcome), ['pending', 'success', 'pending']);
@@ -226,7 +227,7 @@ test('the "security" settings are checked like the rest of the config', () => {
 
 test('a page on another site cannot lock a visitor out: cross-site loads of images, frames and fetches are logged, never counted', async () => {
   const { security, state } = await setup();
-  const at = (headers) => ({ ip: '203.0.113.60', headers });
+  const at = (headers, method = 'GET') => ({ ip: '203.0.113.60', method, headers });
   const img = at({ 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'no-cors', 'sec-fetch-dest': 'image' });
   const frame = at({ 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'iframe' });
   const fetched = at({ 'sec-fetch-site': 'same-site', 'sec-fetch-mode': 'no-cors', 'sec-fetch-dest': 'empty' });
@@ -242,4 +243,17 @@ test('a page on another site cannot lock a visitor out: cross-site loads of imag
   for (const r of [opened, own, script, opened, own]) await security.failure(r, { method: 'key', reason: 'unknown_key' });
   assert.ok(await security.check(at({})) > 0, 'five real attempts lock the address as before');
   assert.ok(!state.signins()[0].flags?.includes('cross_site'), 'a real attempt is not flagged');
+});
+
+// Only a page load (GET, HEAD) can be another site's doing. Every POST that reaches a sign-in check has
+// already shown the portal's own Origin, so fetch metadata on one that says "cross-site" was written by
+// the client itself: a script that adds two headers must not get unlimited, uncounted attempts.
+test('fetch metadata on a POST excuses nothing: wrong keys sent with forged cross-site headers still count and lock', async () => {
+  const { security, state } = await setup();
+  const forged = { ip: '203.0.113.61', method: 'POST',
+    headers: { origin: 'https://auth.test', 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'cors', 'sec-fetch-dest': 'empty' } };
+  for (let i = 0; i < 5; i++) await security.failure(forged, { method: 'key', reason: 'unknown_key' });
+  assert.ok(await security.check(forged) > 0, 'the fifth locks the address, whatever the headers say');
+  assert.ok(!state.signins().some((e) => e.flags?.includes('cross_site')), 'and none is logged as another site\'s doing');
+  assert.ok(state.signins().some((e) => e.flags?.includes('locked_address')));
 });

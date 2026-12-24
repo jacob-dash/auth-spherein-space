@@ -59,6 +59,7 @@ import {
   generateAuthenticationOptions, generateRegistrationOptions,
   verifyAuthenticationResponse, verifyRegistrationResponse,
 } from '@simplewebauthn/server';
+import { createApprovals } from './approval.js';
 import { HEADER, signV2 } from './assertion.js';
 import { closeTunnels, openTunnels, proxyHttp, proxyUpgrade, smuggledBody } from './proxy.js';
 import { createDrain } from './drain.js';
@@ -102,6 +103,8 @@ function amrOk(site, v) {
 }
 const SIGNER = signingKeys();
 console.log(new Date().toISOString(), `signing with key ${SIGNER.kid}${SIGNER.accepted.length ? `; also accepted: ${SIGNER.accepted.join(', ')}` : ''}`);
+// The seal on device approvals kept in the shared store (src/approval.js).
+const approvals = createApprovals(SIGNER.privateKey);
 const assertion = (site, s) => signV2(SIGNER.privateKey, { sub: s.userId, login: s.login, host: site.host.toLowerCase(), amr: s.amr });
 // Records that last (keys, sessions, guest links, people, API keys): src/store.js.
 const state = await State.open({ log });
@@ -148,7 +151,8 @@ const DEVICES_MAX = 5000;
 const DEVICES_PER_IP = 3;
 // A waiting device, in the shared store: "dev:<code>" -> { poll (hash of the device's cookie), exp, rd,
 // ua, ip, from, country, approved?: {userId, login, by} }; "devpoll:<that hash>" -> its code;
-// "devfrom:<address>" -> the codes one address has waiting.
+// "devfrom:<address>" -> the codes one address has waiting. An approved record also carries `seal`
+// (src/approval.js): the store may be shared with other things, so `approved` alone is never believed.
 // A device signed in with a code gets a shorter session than a key does (C.deviceSessionDays).
 const HSTS = 'max-age=31536000; includeSubDomains';
 // Guest links. __Host-: set by the site's own host, never shared with another subdomain.
@@ -504,6 +508,10 @@ async function memberSignIn(req, res, m, rd) {
 function log(msg) { console.log(new Date().toISOString(), msg); }
 telemetry.setup({ dataDir: DATA_DIR, days: C.raw.requestLog?.days, enabled: C.raw.requestLog?.enabled !== false, logger: log });
 
+// Two secrets compared in constant time. Their hashes are compared, so the two may differ in length
+// (timingSafeEqual throws on that, and a string's length in characters says nothing of its bytes).
+const sameSecret = (a, b) => crypto.timingSafeEqual(crypto.createHash('sha256').update(String(a)).digest(), crypto.createHash('sha256').update(String(b)).digest());
+
 // ---------- GitHub ----------
 async function githubStart(req, res, url) {
   const gh = github();
@@ -520,8 +528,7 @@ async function githubCallback(req, res, url) {
   const flow = await flowOf(req), gh = github();
   const st = url.searchParams.get('state') || '';
   if (await limited(req, { method: 'github', site: rdHost(flow?.rd) })) return send(res, 429, loginPage({ error: tooManyFails(req) }));
-  if (!gh || !flow?.oauthState || st.length !== flow.oauthState.length
-      || !crypto.timingSafeEqual(Buffer.from(st), Buffer.from(flow.oauthState))) {
+  if (!gh || !flow?.oauthState || !sameSecret(st, flow.oauthState)) {
     await failed(req, { method: 'github', reason: 'bad_state', site: rdHost(flow?.rd) });
     return send(res, 400, loginPage({ error: 'That GitHub sign-in expired or was not started here. Try again.' }));
   }
@@ -592,8 +599,7 @@ async function discordCallback(req, res, url) {
   const st = url.searchParams.get('state') || '';
   const expired = 'That Discord sign-in expired or was not started here. Try again.';
   if (await limited(req, { method: 'discord', site: rdHost(flow?.rd) })) return send(res, 429, loginPage({ error: tooManyFails(req) }));
-  if (!dc || !flow?.oauthState || st.length !== flow.oauthState.length
-      || !crypto.timingSafeEqual(Buffer.from(st), Buffer.from(flow.oauthState))) {
+  if (!dc || !flow?.oauthState || !sameSecret(st, flow.oauthState)) {
     await failed(req, { method: 'discord', reason: 'bad_state', site: rdHost(flow?.rd) });
     return send(res, 400, loginPage({ error: expired }));
   }
@@ -858,6 +864,16 @@ async function devicePoll(req, res) {
   // Collected once, by the device that holds the cookie, on whichever instance it asks.
   const won = await kv.take(`dev:${code}`);
   if (!won?.approved || won.poll !== hash || !C.allowed.has(String(won.approved.userId))) return json(res, 410, { error: 'That code expired. Get a new one.' });
+  // Only an approval a gateway instance made (deviceApprove) becomes a session, never one that something
+  // else wrote into the shared store.
+  if (!approvals.sealed(code, won)) {
+    await kv.del(`devpoll:${hash}`);
+    log(`refused a device approval no gateway instance made (device at ${clientIp(req)})`);
+    security.alert('device:unsealed', 3600e3, '**Device sign-in refused**: a device code was marked approved in the shared store without the gateway\'s seal. '
+      + 'Unless a gateway deploy was under way just then (an approval made by the older build), something else is writing to the gateway\'s Valkey: check what holds its password.')
+      .catch((e) => log(`alert not sent (${e.message})`));
+    return json(res, 410, { error: 'That code expired. Get a new one.' });
+  }
   await kv.del(`devpoll:${hash}`);
   const token = state.newSession(won.approved.userId, won.approved.login, ['device'], C.deviceSessionDays, req.headers['user-agent']);
   await saved(token);
@@ -974,6 +990,7 @@ async function deviceApprove(req, res, s) {
   if (!hit) return json(res, 404, { error: 'That code expired or was already used. Get a new one on the device.' });
   hit.d.approved = { userId: s.userId, login: s.login, by: device(req.headers['user-agent']) };
   hit.d.exp = Math.min(hit.d.exp, Date.now() + 120e3);   // the device collects it within seconds
+  hit.d.seal = approvals.seal(hit.c, hit.d);
   await kv.set(`dev:${hit.c}`, hit.d, hit.d.exp - Date.now());
   log(`${s.login} approved a device sign-in (${device(hit.d.ua)}, ${hit.d.ip})`);
   json(res, 200, { ok: true });
