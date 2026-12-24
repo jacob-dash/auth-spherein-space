@@ -12,6 +12,9 @@
 // while the database is failing, and a full queue refuses new writes instead of growing memory.
 //
 // Needs the `pg` package (an optional dependency: `npm install` brings it).
+//
+// What is read here is laid under what this instance still has on its way (State's marks), and a read that overlapped
+// one of our own writes landing is done again: an older reading never replaces a newer record in memory.
 import crypto from 'node:crypto';
 import { writeQueue } from './write-queue.js';
 
@@ -96,8 +99,10 @@ export async function openPostgres(url, { log = () => {}, onChange = () => {}, o
     ON CONFLICT (kind, key) DO UPDATE SET value = EXCLUDED.value, updated_at = now())
     SELECT pg_notify($4, $5)`;
   const DEL = 'WITH w AS (DELETE FROM sphere_state WHERE kind = $1 AND key = $2) SELECT pg_notify($3, $4)';
-  // Only a record that is still there: a "last seen" must not bring back one another instance removed.
-  const UPD = `WITH w AS (UPDATE sphere_state SET value = $3::jsonb, updated_at = now() WHERE kind = $1 AND key = $2 RETURNING 1)
+  // Only a record that is still there: a "last seen" must not bring back one another instance removed. And only the
+  // fields that changed: this instance's copy of the rest may be older than what another one wrote meanwhile (a scope
+  // or an app taken away), and writing it back would undo that.
+  const UPD = `WITH w AS (UPDATE sphere_state SET value = value || $3::jsonb, updated_at = now() WHERE kind = $1 AND key = $2 RETURNING 1)
     SELECT (SELECT count(*) FROM w)::int AS n, CASE WHEN EXISTS (SELECT 1 FROM w) THEN pg_notify($4, $5) END`;
 
   // Only if no such record exists / only if it is still there: true for the one instance that did it.
@@ -107,12 +112,56 @@ export async function openPostgres(url, { log = () => {}, onChange = () => {}, o
   const TAKE = `WITH w AS (DELETE FROM sphere_state WHERE kind = $1 AND key = $2 RETURNING 1)
     SELECT (SELECT count(*) FROM w)::int AS n, CASE WHEN EXISTS (SELECT 1 FROM w) THEN pg_notify($3, $4) END`;
 
-  const load = async () => (await pool.query('SELECT kind, key, value FROM sphere_state')).rows.map((r) => [r.kind, r.key, r.value]);
-  // After every write made so far, so a reload never misses a change this instance still has queued.
-  // And in line with the changes heard from the others, so an older reading of the table is
-  // never applied over a newer change.
-  let heard = Promise.resolve();
-  const reload = () => { heard = heard.then(() => queued(load)).then(onReload).catch((e) => log(`postgres reload failed: ${e.message}`)); return heard; };
+  // Every record of a kind whose field has this value (all sessions of a user), known here or not. One notice per record.
+  const DELW = `WITH w AS (DELETE FROM sphere_state WHERE kind = $1 AND value->>($2::text) = $3 RETURNING key)
+    SELECT key, pg_notify($4, json_build_object('o', $5::text, 'k', $1::text, 'key', key)::text) FROM w`;
+
+  // Reads that are running, each with the records our own writes changed meanwhile.
+  const reads = new Set();
+  const landed = (kind, key) => { for (const r of reads) r.set(`${kind} ${key}`, [kind, key]); };
+  // A write, noted for the reads running beside it once the database has it.
+  const write = (sql, params, kind, key) => pool.query(sql, params).then((r) => { landed(kind, key); return r; });
+  const one = async (kind, key) => (await pool.query('SELECT value FROM sphere_state WHERE kind = $1 AND key = $2', [kind, key])).rows[0]?.value ?? null;
+  // One record as it is now: read again while a write of ours landed on it during the read.
+  async function readOne(kind, key) {
+    const seen = new Map(), id = `${kind} ${key}`;
+    reads.add(seen);
+    try {
+      let v;
+      do { seen.clear(); v = await one(kind, key); } while (seen.has(id));
+      return v;
+    } finally { reads.delete(seen); }
+  }
+  // The whole table, with the records our own writes changed during the read looked up again.
+  async function load() {
+    const seen = new Map();
+    reads.add(seen);
+    try {
+      const rows = new Map((await pool.query('SELECT kind, key, value FROM sphere_state')).rows.map((r) => [`${r.kind} ${r.key}`, [r.kind, r.key, r.value]]));
+      while (seen.size) {
+        const [id, [kind, key]] = seen.entries().next().value;
+        seen.delete(id);
+        const v = await one(kind, key);
+        if (v === null) rows.delete(id); else rows.set(id, [kind, key, v]);
+      }
+      return [...rows.values()];
+    } finally { reads.delete(seen); }
+  }
+  // In line with the changes heard from the others, so an older reading of the table is never applied over a newer
+  // change. Not in the write queue: one write stuck there must not keep this instance from hearing of a sign-out.
+  let heard = Promise.resolve(), reloads = 0;
+  const reload = () => {
+    if (reloads > 1) return heard;   // one running, one waiting: the waiting one will see everything
+    reloads++;
+    heard = heard.then(() => attempt(load)).then(onReload).catch((e) => { if (!closed) log(`postgres reload failed: ${e.message}`); }).finally(() => { reloads--; });
+    return heard;
+  };
+
+  // One record another instance changed.
+  function refresh(kind, key) {
+    heard = heard.then(async () => { onChange(kind, key, await readOne(kind, key)); })
+      .catch((e) => { if (!closed) { log(`postgres change not read, reloading: ${e.message}`); reload(); } });
+  }
 
   // ---------- hearing the other instances ----------
   let listener = null, listening, lostAt = Date.now();
@@ -124,7 +173,6 @@ export async function openPostgres(url, { log = () => {}, onChange = () => {}, o
         await c.connect();
         await c.query(`LISTEN ${CHANNEL}`);
         listener = c;
-        lostAt = 0;
         listening();
         const lost = new Promise((resolve) => { c.once('error', resolve); c.once('end', resolve); });
         c.on('notification', (m) => {
@@ -132,12 +180,11 @@ export async function openPostgres(url, { log = () => {}, onChange = () => {}, o
           try { msg = JSON.parse(m.payload); } catch { return; }
           if (!msg || msg.o === origin) return;
           if (msg.reload || typeof msg.k !== 'string' || typeof msg.key !== 'string') { if (msg.reload) reload(); return; }
-          heard = heard.then(async () => {
-            const r = await pool.query('SELECT value FROM sphere_state WHERE kind = $1 AND key = $2', [msg.k, msg.key]);
-            onChange(msg.k, msg.key, r.rows[0]?.value ?? null);
-          }).catch((e) => { log(`postgres change not read, reloading: ${e.message}`); reload(); });
+          refresh(msg.k, msg.key);
         });
-        if (n) { log('postgres: listening again, reloading'); await reload(); }
+        // Current again only once the table was read: until then this instance may still not know of a sign-out.
+        if (n) { log('postgres: listening again, reloading'); await Promise.race([reload(), lost]); }
+        lostAt = 0;
         n = 0;
         await lost;
         listener = null;
@@ -145,6 +192,8 @@ export async function openPostgres(url, { log = () => {}, onChange = () => {}, o
         if (!closed) log('postgres: lost the change feed, reconnecting');
       } catch (e) {
         if (!closed && Date.now() - lastLog > 30e3) { lastLog = Date.now(); log(`postgres listen: ${e.message}`); }
+        // Deaf, though queries may well work: read the table now and then instead (about every 15 s).
+        if (!closed && n && n % 3 === 0) reload();
       }
       try { await c.end(); } catch { /* already gone */ }
       if (!closed) await sleep(Math.min(5000, 250 * 2 ** Math.min(n, 5)));
@@ -175,18 +224,24 @@ export async function openPostgres(url, { log = () => {}, onChange = () => {}, o
     // The first load (State.open) waits out a connection that drops right after start, like the writes.
     load: () => attempt(load),
     reachable,
+    refresh,
     // For the errors table (sphere-errors.js) only: one statement, outside the write queue, never retried here.
     query: (sql, params) => pool.query(sql, params),
     // The value is read when the write runs: a newer write of the same record may have replaced it.
-    put: (kind, key, value) => queued((v) => pool.query(PUT, [kind, key, JSON.stringify(v), CHANNEL, note(kind, key)]),
+    put: (kind, key, value) => queued((v) => write(PUT, [kind, key, JSON.stringify(v), CHANNEL, note(kind, key)], kind, key),
       { op: 'put', kind, key, value }),
-    del: (kind, key) => queued(() => pool.query(DEL, [kind, key, CHANNEL, note(kind, key)]), { op: 'del', kind, key }),
-    // low: a last-seen or usage counter (State.touch*), which may be dropped while the database is failing.
-    update: (kind, key, value, { low = false } = {}) => queued((v) => pool.query(UPD, [kind, key, JSON.stringify(v), CHANNEL, note(kind, key)]),
-      { op: 'update', kind, key, value, low }).then((r) => (r === true ? true : r.rows[0].n > 0)),
-    insert: (kind, key, value) => queued(() => pool.query(INS, [kind, key, JSON.stringify(value), CHANNEL, note(kind, key)]),
+    del: (kind, key) => queued(() => write(DEL, [kind, key, CHANNEL, note(kind, key)], kind, key), { op: 'del', kind, key }),
+    delWhere: (kind, field, value) => queued(async () => {
+      const keys = (await pool.query(DELW, [kind, field, String(value), CHANNEL, origin])).rows.map((r) => r.key);
+      for (const key of keys) landed(kind, key);
+      return keys;
+    }, { op: 'del' }),
+    // `fields`: only what changed. low: a last-seen or usage counter (State.touch*), which may be dropped while the database is failing.
+    update: (kind, key, fields, { low = false } = {}) => queued((v) => write(UPD, [kind, key, JSON.stringify(v), CHANNEL, note(kind, key)], kind, key),
+      { op: 'update', kind, key, value: fields, low }).then((r) => (r === true ? true : r.rows[0].n > 0)),
+    insert: (kind, key, value) => queued(() => write(INS, [kind, key, JSON.stringify(value), CHANNEL, note(kind, key)], kind, key),
       { op: 'insert', kind, key }).then((r) => r.rows[0].n > 0),
-    take: (kind, key) => queued(() => pool.query(TAKE, [kind, key, CHANNEL, note(kind, key)]), { op: 'take', kind, key }).then((r) => r.rows[0].n > 0),
+    take: (kind, key) => queued(() => write(TAKE, [kind, key, CHANNEL, note(kind, key)], kind, key), { op: 'take', kind, key }).then((r) => r.rows[0].n > 0),
     // waiting, failing, merged, dropped, refused (for /healthz and the logs).
     queue: () => wq.stats(),
     // How long this instance has not been hearing the others (0: it is).
