@@ -1,6 +1,8 @@
 #!/bin/sh
-# Pre-push check: the whole test suite before anything leaves this machine.
-# npm test already includes the clients/ drift check (test/clients.test.js runs clients:check).
+# Pre-push check: the whole test suite before anything leaves this machine, with the database tests on a throwaway
+# PostgreSQL and Redis (scripts/test-full.mjs). A test that was skipped and is not on that script's list of expected
+# skips stops the push too: a skipped test once hid a broken one for ten days.
+# It includes the clients/ drift check (test/clients.test.js runs clients:check).
 # Enable once per clone: git config privacy-guard.localhooks .githooks
 # (the global privacy-guard hook runs first, then chains here). Skip: SPHERE_CHECKS=off git push
 # The ref list on stdin is not needed.
@@ -11,11 +13,11 @@ fi
 cd "$(git rev-parse --show-toplevel)" || exit 1
 log=$(mktemp) || exit 1
 start=$(date +%s)
-if ! npm test >"$log" 2>&1; then
+if ! npm run test:full >"$log" 2>&1 </dev/null; then
   tail -n 40 "$log" >&2
-  echo "pre-push: npm test failed (full output: $log); push stopped" >&2
+  echo "pre-push: npm run test:full failed (full output: $log); push stopped" >&2
   exit 1
 fi
 rm -f "$log"
-echo "pre-push: npm test passed in $(( $(date +%s) - start )) s" >&2
+echo "pre-push: npm run test:full passed in $(( $(date +%s) - start )) s" >&2
 exit 0
