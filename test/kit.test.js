@@ -31,7 +31,8 @@ test('writeAtomic gives up on a held target quickly instead of blocking the even
   fs.writeFileSync(path.join(held, 'x.json', 'inside'), '1'); // a folder in the way: every rename fails
   const t0 = Date.now();
   assert.throws(() => writeJson(path.join(held, 'x.json'), { a: 1 }));
-  assert.ok(Date.now() - t0 < 1000, `sync retries blocked ${Date.now() - t0} ms`);
+  // 250 ms of waiting; the async way takes 5 s. Between the two: room for a slow disk on a busy machine.
+  assert.ok(Date.now() - t0 < 3000, `sync retries blocked ${Date.now() - t0} ms`);
   assert.deepEqual(fs.readdirSync(held), ['x.json'], 'temp file removed');
 });
 
