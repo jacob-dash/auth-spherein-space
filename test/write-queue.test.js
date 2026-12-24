@@ -114,3 +114,20 @@ test('a failed write rejects all of its callers and the queue goes on', async ()
   await assert.rejects(a, /refused/);
   assert.equal(await q.push(run, { op: 'put', kind: 'users', key: 'x', value: 2 }), 'ok');
 });
+
+test('an older decision of who may do what, sent again, goes under a newer one that is waiting', async () => {
+  let open; const gate = new Promise((r) => { open = r; }), wrote = [];
+  const wq = writeQueue({ attempt: async (run) => { await gate; return run(); } });
+  const update = (value) => wq.push((v) => { wrote.push(v); }, { op: 'update', kind: 'members', key: 'm', value });
+  wq.push(() => {}, { op: 'put', kind: 'users', key: 'x', value: {} });
+  await null; await null;
+  update({ hosts: ['a'], reachAt: 5 });
+  update({ hosts: ['a', 'b'], reachAt: 3, name: 'Sam' });
+  update({ seenAt: 9 });
+  const last = update({ hosts: ['c'], reachAt: 7 });
+  open(); await last;
+  assert.deepEqual(wrote, [{ hosts: ['c'], reachAt: 7, name: 'Sam', seenAt: 9 }]);
+  update({ hosts: ['a'], reachAt: 9 });
+  await update({ hosts: ['a', 'b'], reachAt: 8 });
+  assert.deepEqual(wrote[1], { hosts: ['a'], reachAt: 9 });
+});

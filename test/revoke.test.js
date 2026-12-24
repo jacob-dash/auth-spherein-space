@@ -10,7 +10,7 @@ import { AUTH, ENF, PASS, PG, REDIS, SESSION, SSO, TWO, post, request, sha, slee
 const opts = { skip: !(PG && REDIS) && 'SPHERE_TEST_DATABASE_URL and SPHERE_TEST_REDIS_URL not set', timeout: 90e3 };
 const API = 'api.test.local', WRITE = '/v1/translate', SCOPE = 'translate';
 const now = Date.now(), DAY = 86400e3;
-const T = Object.fromEntries(['stolen', 'other', 'keep', 'sam', 'guest', 'guest2', 'brief', 'pg1', 'pg2', 'redis1', 'both1', 'both2', 'crash1', 'config1', 'kim', 'late', 'every', 'lone', 'lone2'].map((k) => [k, token()]));
+const T = Object.fromEntries(['stolen', 'other', 'keep', 'sam', 'guest', 'guest2', 'brief', 'pg1', 'pg2', 'redis1', 'both1', 'both2', 'crash1', 'config1', 'kim', 'late', 'every', 'flood', 'lone', 'lone2'].map((k) => [k, token()]));
 const session = (userId, amr = ['hwk'], more = {}) => ({ userId, login: 't', amr, createdAt: now, authAt: now, seenAt: now, expiresAt: now + DAY, ua: '', ...more });
 const pass = (id, more = {}) => ({ id, hosts: [ENF, SSO], label: '', userId: '1', createdAt: now, expiresAt: now + DAY, uses: 0, seenAt: now, ...more });
 const member = (id, hosts) => ({ id, name: id, hosts, owner: '1', webauthnId: 'AAAA', createdAt: now, expiresAt: null, seenAt: now });
@@ -22,7 +22,7 @@ before(async () => {
   if (opts.skip) return;
   w = await twoGateways({ rows: {
     users: { 1: { login: 't', webauthnId: 'AAAAAAAAAAAAAAAAAAAAAA' }, 2: { login: 'u', webauthnId: 'BBBBBBBBBBBBBBBBBBBBBB' } }, credentials: [],
-    sessions: Object.fromEntries([['stolen', '1'], ['other', '1'], ['keep', '2'], ['pg1', '1'], ['pg2', '1'], ['redis1', '1'], ['both1', '1'], ['both2', '1'], ['crash1', '1'], ['config1', '3']]
+    sessions: Object.fromEntries([['stolen', '1'], ['other', '1'], ['keep', '2'], ['pg1', '1'], ['pg2', '1'], ['redis1', '1'], ['both1', '1'], ['both2', '1'], ['crash1', '1'], ['config1', '3'], ['flood', '2']]
       .map(([k, u]) => [sha(T[k]), session(u)]).concat([[sha(T.sam), session('m:sam', ['passkey', 'member'])], [sha(T.kim), session('m:kim', ['passkey', 'member'])]])),
     passes: { [sha(T.guest)]: pass('g1'), [sha(T.guest2)]: pass('g2') },
     members: { sam: member('sam', [ENF, TWO]), kim: member('kim', [ENF, TWO]) },
@@ -205,6 +205,16 @@ test('an API call still running ends when its key is revoked or loses a scope th
   await alive([c2, c3], 'the call does not need the scope that went');
   assert.equal((await post(w.A, '/api/apikeys/edit', { id: two.id, scopes: ['health'] }, T.keep)).status, 200);
   await ended([c2, c3], 'the narrowed key\'s calls to end', 3000);
+});
+
+test('made-up sessions "signed out" in a flood are turned away, and real sign-outs still work', opts, async () => {
+  const from = (tok) => request(w.A, AUTH, '/logout', { method: 'POST', body: '{}', headers: { origin: `https://${AUTH}`, 'content-type': 'application/json', cookie: as(tok), 'cf-connecting-ip': '203.0.113.99' } });
+  const got = [];
+  for (let i = 0; i < 45; i++) got.push((await from(token())).status);
+  assert.equal(got[0], 200);
+  assert.equal(got.at(-1), 429);
+  assert.equal((await from(T.flood)).status, 200, 'a session that exists ends all the same');
+  assert.equal((await request(w.A, ENF, '/', { headers: { cookie: as(T.flood) } })).status, 401);
 });
 
 test('"sign out everywhere" ends open connections on both instances', opts, async () => {

@@ -16,6 +16,8 @@
 //   3. The gateway signs with the new key: SPHERE_AUTH_SIGNING_KEY_FILE = the new .pem and
 //      SPHERE_AUTH_ACCEPT_PUBLIC_KEYS_FILE = the old .pub (so the signing.pub it writes lists both),
 //      then restart it. /healthz `signing_key.kid` shows the new id on every instance.
+//      Until every instance has the new key they ignore each other's sealed notes in Redis (src/access-share.js; what is
+//      taken away still travels through PostgreSQL) and refuse a device approval the other made, with an alert.
 //   4. A few minutes later (assertions live 60 s), drop the old key: unset the accept file, restart,
 //      and write only the new .pub where the sites read signing.pub.
 import crypto from 'node:crypto';

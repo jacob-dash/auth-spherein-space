@@ -39,6 +39,14 @@ export function sealer(privateKey) {
   };
 }
 
+const saidAt = (text) => { try { return Number(JSON.parse(text).at); } catch { return NaN; } };
+// Whether our entry stands over another instance's of the same record.
+function stands(own, e) {
+  if ((own.fields === null) !== (e.f === null)) return own.fields === null;
+  const a = Number(own.fields?.reachAt) || 0, b = Number(e.f?.reachAt) || 0;
+  return a !== b ? a > b : own.at > e.at;
+}
+
 export function createAccessShare({ state, shared, privateKey, log = () => {}, everyMs = 1000, keepMs = 60e3, adoptMs = 15e3, instance }) {
   const seal = sealer(privateKey);
   const mine = new Map();   // id -> { fields, at, done, until, dirty }
@@ -60,15 +68,19 @@ export function createAccessShare({ state, shared, privateKey, log = () => {}, e
     for (const [id, e] of mine) if (!Object.hasOwn(all, id)) { if (now > e.until) mine.delete(id); else { e.dirty = true; again = true; } }
     for (const [id, text] of Object.entries(all)) {
       const e = seal.read(id, text), i = id.indexOf(' ');
-      // Not an instance's (or one with a newer signing key, so it is not taken out): written over if it hides ours.
-      if (!e || i <= 0) { if (mine.has(id)) { mine.get(id).dirty = true; again = true; } continue; }
+      // Not an instance's: written over if it hides ours. It may be one with another signing key (while the key is being
+      // replaced), so it is taken out only when no instance would still need it.
+      if (!e || i <= 0) {
+        if (mine.has(id)) { mine.get(id).dirty = true; again = true; } else if (!(now - saidAt(text) < 3600e3)) await shared.mapDel(MAP, id);
+        continue;
+      }
       if (e.o === instance) {
         if (!mine.has(id) || now > mine.get(id).until) { mine.delete(id); await shared.mapDel(MAP, id); }
         continue;
       }
-      // Another instance changed the same record: a removal stands over a change of reach, else the later one.
+      // Another instance changed the same record: a removal stands over a change of reach, else the later decision.
       const own = mine.get(id);
-      if (own && ((own.fields === null) === (e.f === null) ? own.at > e.at : own.fields === null)) { own.dirty = true; continue; }
+      if (own && stands(own, e)) { own.dirty = true; continue; }
       mine.delete(id);
       const entry = { kind: id.slice(0, i), key: id.slice(i + 1), fields: e.f };
       if (!e.done) { pending.set(id, entry); if (!(now - e.at < adoptMs)) lost.push([id, entry]); continue; }
