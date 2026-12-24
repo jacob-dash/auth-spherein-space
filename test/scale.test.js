@@ -396,9 +396,9 @@ test('two instances: a device code started on one is approved and collected on t
 
 test('two instances: limits are counted once, not per instance', two, async () => {
   await pair();
-  // wrong guesses: 5 in all, whichever instance takes them
-  const bad = (g) => request(g, AUTH, `/pass/${b64(crypto.randomBytes(32))}`, { ip: '203.0.113.70' });
-  for (const g of [A, B, A, B, A]) assert.equal((await bad(g)).status, 410);
+  // wrong keys: 5 in all, whichever instance takes them, then locked out on both
+  const bad = async (g) => { const ip = '203.0.113.70', c = await challenge(g, ip); return answer(g, c.flow, securityKey().assert(c.challenge), ip); };
+  for (const g of [A, B, A, B, A]) assert.equal((await bad(g)).status, 400);
   assert.equal((await bad(A)).status, 429);
   assert.equal((await bad(B)).status, 429);
   // device codes: three waiting per address
