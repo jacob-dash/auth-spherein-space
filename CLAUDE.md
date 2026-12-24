@@ -19,7 +19,11 @@ secrets) are in the owner's private notes (SPHERE.md), not here.
 - `npm test` is safe to run anywhere: every suite uses temp folders, free ports and its own config
   (`SPHERE_AUTH_CONFIG`, `SPHERE_AUTH_DATA`). Never point a test or script at the live config or
   data folder.
-- Database tests skip unless given throwaway databases. Use npm `embedded-postgres` in a scratch folder
+- `npm run test:full` is what the pre-push hook runs: everything, with the database and two-instance tests on a
+  throwaway PostgreSQL (npm `embedded-postgres`) and Redis (`scripts/test-services.mjs`; `SPHERE_TEST_REDIS_BIN`, else
+  one on PATH, else in the WSL distro `SPHERE_TEST_WSL_DISTRO`). A skipped test that is not on its `SKIPS_OK` list fails
+  it. Name files to run only those. `test/two.mjs` is the two-gateway harness with cuttable database and Redis links.
+- In plain `npm test` database tests skip unless given throwaway databases. Use npm `embedded-postgres` in a scratch folder
   (nothing installed), make two databases, then
   `SPHERE_TEST_DATABASE_URL=... SPHERE_TEST_GAMES_URL=... npm test`. Two-instance tests also want
   `SPHERE_TEST_REDIS_URL`. Never use the live cluster's database for this.
@@ -33,7 +37,7 @@ secrets) are in the owner's private notes (SPHERE.md), not here.
 `clients/` is the only source of the verifiers (`sphere_auth.py`, `sphere-auth.mjs`,
 `rust/sphere_auth.rs`), `sphere-kit`, `tv.js` and friends. The copies in each site (and `src/sphere-kit.js`,
 `public/tv.js` here) are generated from `clients/consumers.json`. Never edit a vendored copy: change
-`clients/`, run `npm run clients:sync`, then rebuild/restart the sites. `npm run clients:check` (part of
+`clients/`, run `npm run clients:sync` (it leaves a copy with uncommitted changes alone and says so), then rebuild/restart the sites. `npm run clients:check` (part of
 `npm test`) fails on drift.
 
 ## Config: hot reload
@@ -68,6 +72,15 @@ secrets) are in the owner's private notes (SPHERE.md), not here.
   OAuth callbacks nothing started) and wrong enrolment links only slow down and alert, each in its own count, so
   a neighbour on a shared public address can lock nobody out of signing in or recovery. Give a new failure path
   a `method` (and `check(req, { method })` before it) so it lands in the right count.
+
+## Taking access away
+- Records change by field, never whole: `state`/backend `update(kind, key, fields)` merges in the database. Writing a
+  whole record from memory can bring back access another instance took away meanwhile.
+- A connection that outlives its request (websocket, stream, download, API call) is registered with `holdOpen`
+  (`src/live.js`), which asks again whether its session, link, member or key may still, and cuts it when not. A new kind
+  of long connection made for someone must do the same; sites do not check again themselves.
+- What is taken away also goes to the other instance through Redis (`src/access-share.js`), for when PostgreSQL is away.
+  That path may only ever narrow access. `test/revoke.test.js` covers all of this with two instances.
 
 ## Key check before sensitive changes
 - Portal changes that hand out or keep access (API keys made or edited, security keys added or removed,
