@@ -58,7 +58,7 @@ addresses with `@`, IPs, `name=value` values, what follows a label such as `pass
 becomes `N`. Routes are cut at `?`, and a segment that does not look like fixed route text becomes `:x`.
 
 Limit: a bare name in plain prose ("Smith was not found") looks like any other word. So an app that holds people's data or
-messages (crm, jobs, relays) is set to `messages: false` and stores type, place and route only.
+messages, or whose errors name what someone watches (crm, jobs, relays, NewsMap, anime), is set to `messages: false` and stores type, place and route only.
 
 Nova's message names the app, the error type and the count. The rest is shown when asked for.
 
