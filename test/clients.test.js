@@ -284,3 +284,25 @@ test('every vendored copy matches clients/ (skipped when the sites are not next 
   const r = spawnSync(process.execPath, [path.join(repo, 'scripts', 'clients-sync.mjs'), '--check'], { encoding: 'utf8' });
   assert.equal(r.status, 0, r.stdout + r.stderr);
 });
+
+test('clients:sync writes the copies, and leaves one with uncommitted changes alone', () => {
+  const repo = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const root = path.join(dir, 'sites');
+  const { dest } = JSON.parse(fs.readFileSync(path.join(repo, 'clients', 'consumers.json'), 'utf8')).consumers.find((c) => c.file === 'sphere-kit.mjs');
+  const file = path.join(root, dest);
+  const sync = (mode) => spawnSync(process.execPath, [path.join(repo, 'scripts', 'clients-sync.mjs'), mode, '--only', dest], { encoding: 'utf8', env: { ...process.env, SPHERE_SITES_ROOT: root } });
+  const git = (...args) => assert.equal(spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'core.hooksPath=/dev/null', ...args], { cwd: root }).status, 0);
+  fs.mkdirSync(root);
+  git('init', '-q');
+  assert.equal(sync('--write').status, 0);
+  git('add', '.'); git('commit', '-qm', 'a');
+  assert.equal(sync('--check').status, 0);
+  fs.appendFileSync(file, '// someone is working here\n');
+  const r = sync('--write');
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /left alone/);
+  assert.match(fs.readFileSync(file, 'utf8'), /someone is working here/);
+  git('add', '.'); git('commit', '-qm', 'b');
+  assert.equal(sync('--write').status, 0, 'committed: a drifted copy is written again');
+  assert.equal(sync('--check').status, 0);
+});

@@ -1,10 +1,12 @@
 // Keeps every site's vendored copy of the verifiers in clients/ identical to the canonical file.
 //   node scripts/clients-sync.mjs --check   exit 1 and list the copies that drifted (or are missing)
 //   node scripts/clients-sync.mjs --write   copy each canonical file over its consumers
+//                                           (a copy with uncommitted changes is left alone and listed: exit 1)
 //   --only <text>   just the copies whose canonical file or destination contains the text (another repo is busy)
 // clients/consumers.json lists the copies; their paths are relative to the folder that holds this
 // repo (SPHERE_SITES_ROOT overrides). Each copy is the canonical file with a header line saying not
 // to edit it in place. Line endings are compared as LF, so a checkout with autocrlf still passes.
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -33,7 +35,13 @@ export function vendored(file) {
 
 const { consumers: every } = JSON.parse(fs.readFileSync(path.join(clients, 'consumers.json'), 'utf8'));
 const consumers = every.filter((c) => !only || c.file.includes(only) || c.dest.includes(only));
-let drift = 0;
+// Someone is working on that copy, or an earlier sync there was never committed: not ours to write over. A folder
+// that is not a git repository has nothing to ask.
+const uncommitted = (file) => {
+  const r = spawnSync('git', ['status', '--porcelain', '--', path.basename(file)], { cwd: path.dirname(file), encoding: 'utf8', windowsHide: true });
+  return r.status === 0 && r.stdout.trim() !== '';
+};
+let drift = 0, busy = 0;
 for (const { file, dest } of consumers) {
   const want = vendored(file);
   const target = path.join(root, dest);
@@ -41,6 +49,7 @@ for (const { file, dest } of consumers) {
   try { have = lf(fs.readFileSync(target, 'utf8')); } catch { /* missing */ }
   if (have === want) continue;
   if (mode === '--write') {
+    if (have !== null && uncommitted(target)) { busy++; console.log(`left alone, it has uncommitted changes: ${dest}`); continue; }
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, want);
     console.log(`wrote ${dest}`);
@@ -49,6 +58,7 @@ for (const { file, dest } of consumers) {
     console.log(`${have === null ? 'missing' : 'drifted'}: ${dest} (from clients/${file})`);
   }
 }
+if (busy) process.exitCode = 1;
 if (mode === '--check') {
   if (drift) { console.log(`${drift} of ${consumers.length} copies differ; run npm run clients:sync`); process.exit(1); }
   console.log(`all ${consumers.length} copies match clients/`);
