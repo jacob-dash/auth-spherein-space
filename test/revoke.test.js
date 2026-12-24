@@ -8,7 +8,7 @@ import { ENF, PASS, PG, REDIS, SESSION, SSO, TWO, post, request, sha, sleep, soc
 
 const opts = { skip: !(PG && REDIS) && 'SPHERE_TEST_DATABASE_URL and SPHERE_TEST_REDIS_URL not set', timeout: 90e3 };
 const now = Date.now(), DAY = 86400e3;
-const T = Object.fromEntries(['stolen', 'other', 'keep', 'sam', 'guest', 'guest2', 'brief', 'pg1', 'pg2', 'redis1', 'both1', 'both2', 'crash1', 'config1', 'lone', 'lone2'].map((k) => [k, token()]));
+const T = Object.fromEntries(['stolen', 'other', 'keep', 'sam', 'guest', 'guest2', 'brief', 'pg1', 'pg2', 'redis1', 'both1', 'both2', 'crash1', 'config1', 'kim', 'lone', 'lone2'].map((k) => [k, token()]));
 const session = (userId, amr = ['hwk'], more = {}) => ({ userId, login: 't', amr, createdAt: now, authAt: now, seenAt: now, expiresAt: now + DAY, ua: '', ...more });
 const pass = (id, more = {}) => ({ id, hosts: [ENF, SSO], label: '', userId: '1', createdAt: now, expiresAt: now + DAY, uses: 0, seenAt: now, ...more });
 const member = (id, hosts) => ({ id, name: id, hosts, owner: '1', webauthnId: 'AAAA', createdAt: now, expiresAt: null, seenAt: now });
@@ -21,9 +21,9 @@ before(async () => {
   w = await twoGateways({ rows: {
     users: { 1: { login: 't', webauthnId: 'AAAAAAAAAAAAAAAAAAAAAA' }, 2: { login: 'u', webauthnId: 'BBBBBBBBBBBBBBBBBBBBBB' } }, credentials: [],
     sessions: Object.fromEntries([['stolen', '1'], ['other', '1'], ['keep', '2'], ['pg1', '1'], ['pg2', '1'], ['redis1', '1'], ['both1', '1'], ['both2', '1'], ['crash1', '1'], ['config1', '3']]
-      .map(([k, u]) => [sha(T[k]), session(u)]).concat([[sha(T.sam), session('m:sam', ['passkey', 'member'])]])),
+      .map(([k, u]) => [sha(T[k]), session(u)]).concat([[sha(T.sam), session('m:sam', ['passkey', 'member'])], [sha(T.kim), session('m:kim', ['passkey', 'member'])]])),
     passes: { [sha(T.guest)]: pass('g1'), [sha(T.guest2)]: pass('g2') },
-    members: { sam: member('sam', [ENF, TWO]) },
+    members: { sam: member('sam', [ENF, TWO]), kim: member('kim', [ENF, TWO]) },
   }, config: { allowedGithubIds: [1, 2, 3] } });
 });
 after(() => w?.close());
@@ -59,6 +59,21 @@ test('turning a guest link off, and taking one app from a member, end exactly th
   await ended(stay.filter((_, i) => i % 2 === 0), 'the removed member\'s connections to close');
   await alive(stay.filter((_, i) => i % 2 === 1), 'another guest link was cut');
   for (const c of stay) c.end();
+});
+
+test('an app taken from a member and given back works again on both instances, and stays', opts, async () => {
+  const c = [];
+  for (const [i, g] of [...both(), ...both()].entries()) {
+    const old = await socket(g, ENF, as(T.kim));
+    assert.equal((await post(both()[i % 2], '/api/members/update', { id: 'kim', hosts: [TWO] }, T.other)).status, 200);
+    await ended([old], 'the member\'s connection to the removed app to close');
+    // Given back by the other instance: the first one's removal is still in Redis then.
+    assert.equal((await post(both()[(i + 1) % 2], '/api/members/update', { id: 'kim', hosts: [ENF, TWO] }, T.other)).status, 200);
+    for (const h of both()) await until('the app to work again', async () => (await request(h, ENF, '/', { headers: { cookie: as(T.kim) } })).status === 200, 5000);
+    c.push(await socket(w.A, ENF, as(T.kim)), await socket(w.B, ENF, as(T.kim)));
+    await sleep(3000);
+    await alive(c.splice(0), 'access given back was cut again');
+  }
 });
 
 test('a session that runs out ends its connections', opts, async () => {
