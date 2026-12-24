@@ -198,7 +198,7 @@ export function requestLine(method, route, status, ms, traceparent) {
   const segments = String(route ?? '').split(/[?#]/, 1)[0].split('/').slice(0, 9).map((s) => (!s || SEGMENT.test(s) ? s : ':x'));
   const trace = TRACE.exec(String(traceparent ?? ''))?.[1];
   return `request ${/^[A-Z]{3,7}$/.test(String(method ?? '')) ? method : '-'} ${segments.join('/').slice(0, 160) || '-'}`
-    + ` ${Number.isInteger(status) && status >= 100 && status <= 599 ? status : '-'} ${Math.max(0, Math.floor(Number(ms) || 0))}ms`
+    + ` ${Number.isInteger(status) && status >= 100 && status <= 599 ? status : '-'} ${Number.isFinite(Number(ms)) ? Math.max(0, Math.floor(Number(ms))) : 0}ms`
     + (trace && /[^0]/.test(trace) ? ` trace_id=${trace}` : '');
 }
 

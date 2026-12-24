@@ -302,6 +302,11 @@ test('clients:sync writes the copies, and leaves one with uncommitted changes al
   assert.equal(r.status, 1);
   assert.match(r.stdout, /left alone/);
   assert.match(fs.readFileSync(file, 'utf8'), /someone is working here/);
+  // The last sync's own copy, not committed there yet, is nobody's work: it may be replaced.
+  const old = spawnSync('git', ['show', 'HEAD:clients/sphere-kit.mjs'], { cwd: repo, encoding: 'utf8' }).stdout;
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').split('\n')[0] + '\n' + old);
+  assert.equal(sync('--write').status, 0, 'an earlier version of the canonical file');
+  fs.appendFileSync(file, '// committed\n');
   git('add', '.'); git('commit', '-qm', 'b');
   assert.equal(sync('--write').status, 0, 'committed: a drifted copy is written again');
   assert.equal(sync('--check').status, 0);

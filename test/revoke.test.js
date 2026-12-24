@@ -2,13 +2,15 @@
 // Also what happens while PostgreSQL or Redis is away: access still ends, and connections that are still allowed stay.
 // Needs throwaway services: npm run test:full.
 import assert from 'node:assert/strict';
+import net from 'node:net';
 import { after, before, test } from 'node:test';
 import { State } from '../src/store.js';
-import { ENF, PASS, PG, REDIS, SESSION, SSO, TWO, post, request, sha, sleep, socket, stream, token, twoGateways, until } from './two.mjs';
+import { AUTH, ENF, PASS, PG, REDIS, SESSION, SSO, TWO, post, request, sha, sleep, socket, stream, token, twoGateways, until } from './two.mjs';
 
 const opts = { skip: !(PG && REDIS) && 'SPHERE_TEST_DATABASE_URL and SPHERE_TEST_REDIS_URL not set', timeout: 90e3 };
+const API = 'api.test.local', WRITE = '/v1/translate', SCOPE = 'translate';
 const now = Date.now(), DAY = 86400e3;
-const T = Object.fromEntries(['stolen', 'other', 'keep', 'sam', 'guest', 'guest2', 'brief', 'pg1', 'pg2', 'redis1', 'both1', 'both2', 'crash1', 'config1', 'kim', 'lone', 'lone2'].map((k) => [k, token()]));
+const T = Object.fromEntries(['stolen', 'other', 'keep', 'sam', 'guest', 'guest2', 'brief', 'pg1', 'pg2', 'redis1', 'both1', 'both2', 'crash1', 'config1', 'kim', 'late', 'every', 'lone', 'lone2'].map((k) => [k, token()]));
 const session = (userId, amr = ['hwk'], more = {}) => ({ userId, login: 't', amr, createdAt: now, authAt: now, seenAt: now, expiresAt: now + DAY, ua: '', ...more });
 const pass = (id, more = {}) => ({ id, hosts: [ENF, SSO], label: '', userId: '1', createdAt: now, expiresAt: now + DAY, uses: 0, seenAt: now, ...more });
 const member = (id, hosts) => ({ id, name: id, hosts, owner: '1', webauthnId: 'AAAA', createdAt: now, expiresAt: null, seenAt: now });
@@ -24,7 +26,7 @@ before(async () => {
       .map(([k, u]) => [sha(T[k]), session(u)]).concat([[sha(T.sam), session('m:sam', ['passkey', 'member'])], [sha(T.kim), session('m:kim', ['passkey', 'member'])]])),
     passes: { [sha(T.guest)]: pass('g1'), [sha(T.guest2)]: pass('g2') },
     members: { sam: member('sam', [ENF, TWO]), kim: member('kim', [ENF, TWO]) },
-  }, config: { allowedGithubIds: [1, 2, 3] } });
+  }, config: { apiHost: API, allowedGithubIds: [1, 2, 3] } });
 });
 after(() => w?.close());
 const ended = (list, what, ms) => until(what, () => list.every((c) => c.closed), ms);
@@ -159,6 +161,62 @@ test('"sign out everywhere" also ends a session this instance has not heard of y
   assert.ok(await w.row('sessions', sha(T.keep)), 'another account\'s session stays');
 });
 
+test('signing out on an instance that has not heard of the session still ends it everywhere', opts, async () => {
+  const known = async (g) => (await request(g, ENF, '/', { headers: { cookie: as(T.late) } })).status === 200;
+  await w.B.pg.cut();
+  try {
+    await sleep(500);
+    await w.db.query('INSERT INTO sphere_state (kind, key, value) VALUES ($1, $2, $3)', ['sessions', sha(T.late), session('1')]);
+    await w.db.query("SELECT pg_notify('sphere_state', $1)", [JSON.stringify({ o: 'test', k: 'sessions', key: sha(T.late) })]);
+    await until('A to know the session', () => known(w.A), 3000);
+    const c = await socket(w.A, ENF, as(T.late));
+    assert.equal((await post(w.B, '/logout', {}, T.late)).status, 503, 'not promised: B cannot reach the database');
+    await ended([c], 'the session\'s connection on A to close', 3000);
+    assert.equal(await known(w.A), false);
+  } finally { await w.B.pg.up(); }
+  await until('the session to be gone from the database', async () => !(await w.row('sessions', sha(T.late))), 15e3);
+  assert.equal(await known(w.B), false);
+});
+
+test('an API call still running ends when its key is revoked or loses a scope the call needs', opts, async () => {
+  // The body never finishes, so the call stays open for as long as it is allowed to (the body limit is 15 s).
+  const call = (g, key) => new Promise((resolve) => {
+    const c = net.connect(g.port, '127.0.0.1', () => { c.write(`POST ${WRITE} HTTP/1.1\r\nhost: ${API}\r\nauthorization: Bearer ${key}\r\ncontent-type: application/json\r\ncontent-length: 50\r\n\r\n{`); setTimeout(() => resolve(r), 400); });
+    const r = { closed: false, end: () => c.destroy() };
+    c.on('close', () => { r.closed = true; }); c.on('error', () => {}); c.on('data', (d) => { r.got = String(d).split('\r\n')[0]; });
+  });
+  const make = async (scopes) => {
+    const r = JSON.parse((await post(w.A, '/api/apikeys/create', { name: 'k', scopes, days: 0 }, T.keep)).body);
+    assert.ok(r.key, JSON.stringify(r));
+    // Asked on the owner's page: trying the key itself before B has heard of it counts as a wrong key there.
+    await until('B to know the key', async () => (await request(w.B, AUTH, '/api/me', { headers: { cookie: as(T.keep) } })).body.includes(`"hint":"${r.key.slice(-4)}"`), 12e3);
+    const st = await request(w.B, API, '/v1/me', { headers: { authorization: `Bearer ${r.key}` } });
+    assert.equal(st.status, 200, st.body);
+    return { key: r.key, id: (await w.row('apikeys', sha(r.key))).id };
+  };
+  const one = await make([SCOPE, 'write', 'health']), two = await make([SCOPE, 'write', 'health']);
+  const c1 = await call(w.B, one.key), c2 = await call(w.B, two.key), c3 = await call(w.A, two.key);
+  assert.deepEqual([c1.got, c2.got, c3.got], [undefined, undefined, undefined], 'still running');
+  assert.equal((await post(w.A, '/api/apikeys/revoke', { id: one.id }, T.keep)).status, 200);
+  await ended([c1], 'the revoked key\'s call to end', 3000);
+  await alive([c2, c3], 'another key\'s call was cut');
+  assert.equal((await post(w.A, '/api/apikeys/edit', { id: two.id, scopes: [SCOPE, 'write'] }, T.keep)).status, 200);
+  await sleep(1500);
+  await alive([c2, c3], 'the call does not need the scope that went');
+  assert.equal((await post(w.A, '/api/apikeys/edit', { id: two.id, scopes: ['health'] }, T.keep)).status, 200);
+  await ended([c2, c3], 'the narrowed key\'s calls to end', 3000);
+});
+
+test('"sign out everywhere" ends open connections on both instances', opts, async () => {
+  await w.db.query('INSERT INTO sphere_state (kind, key, value) VALUES ($1, $2, $3)', ['sessions', sha(T.every), session('2')]);
+  await w.db.query("SELECT pg_notify('sphere_state', $1)", [JSON.stringify({ o: 'test', k: 'sessions', key: sha(T.every) })]);
+  await sleep(500);
+  const c = [];
+  for (const g of both()) c.push(await socket(g, ENF, as(T.every)), await stream(g, ENF, as(T.every)));
+  assert.equal((await post(w.A, '/logout-all', {}, T.every)).status, 200);
+  await ended(c, 'the connections to close', 5000);
+});
+
 // ---------- the store alone: late writes ----------
 async function states() {
   const { openPostgres } = await import('../src/store-pg.js');
@@ -201,5 +259,53 @@ test('a late "last used" cannot bring back a scope or an app that was taken away
     assert.ok(rows[`apikeys ${sha(key)}`].lastUsedAt, 'the use itself is recorded');
     await sleep(300);
     for (const st of [a, b]) { assert.deepEqual(st.apiKey(key).scopes, ['health']); assert.deepEqual(st.member(m.id).hosts, [TWO]); }
+  } finally { await holder.end(); await a.close(); await b.close(); }
+});
+
+test('a removal that waited in a queue does not undo what was allowed after it', opts, async () => {
+  const { a, b, holder } = await states();
+  try {
+    const m = a.newMember('1', 'Sam', [ENF, TWO], 0), key = a.newApiKey('1', 'k', ['health', 'write'], 0), old = a.newSession('9', 't', ['hwk'], 1, '');
+    a.user('holder', 'x');
+    await a.durable();
+    await until('b to know them', () => b.member(m.id) && b.apiKey(key) && b.session(old) && b.d.users.has('holder'));
+    await holder.query('BEGIN');
+    await holder.query("SELECT 1 FROM sphere_state WHERE kind = 'users' AND key = 'holder' FOR UPDATE");
+    a.user('holder', 'z');
+    await sleep(100);
+    a.endAllSessions('9');
+    a.updateMember('1', m.id, { hosts: [TWO] });
+    a.editApiKey('1', a.apiKey(key).id, { scopes: ['health'] });
+    assert.equal(await a.durable(300), false, 'not confirmed');
+    await sleep(20);
+    // Later, on the other instance: a new sign-in, the app and the scope given back.
+    const fresh = b.newSession('9', 't', ['hwk'], 1, '');
+    b.updateMember('1', m.id, { hosts: [ENF, TWO] });
+    b.editApiKey('1', b.apiKey(key).id, { scopes: ['health', 'write'] });
+    assert.equal(await b.durable(), true);
+    await holder.query('COMMIT');
+    assert.equal(await a.durable(15e3), true);
+    await sleep(500);
+    const rows = Object.fromEntries((await a.backend.load()).map(([k, kk, v]) => [`${k} ${kk}`, v]));
+    assert.ok(rows[`sessions ${sha(fresh)}`], 'the later sign-in stays');
+    assert.ok(!rows[`sessions ${sha(old)}`], 'the earlier one is gone');
+    assert.deepEqual(rows[`members ${m.id}`].hosts, [ENF, TWO]);
+    assert.deepEqual(rows[`apikeys ${sha(key)}`].scopes, ['health', 'write']);
+    for (const st of [a, b]) {
+      assert.ok(st.session(fresh)); assert.equal(st.session(old), null);
+      assert.deepEqual(st.member(m.id).hosts, [ENF, TWO]); assert.deepEqual(st.apiKey(key).scopes, ['health', 'write']);
+    }
+    // The same through Redis: an old narrowing, replayed or adopted, changes nothing any more.
+    const gone = { kind: 'members', key: m.id, fields: { hosts: [TWO], reachAt: Date.now() - 60e3 } };
+    b.setForeign(new Map([[`members ${m.id}`, gone]]));
+    assert.deepEqual(b.member(m.id).hosts, [ENF, TWO]);
+    b.setForeign(new Map());
+    b.adopt(gone);
+    await b.durable();
+    assert.deepEqual((await b.backend.load()).find(([, k]) => k === m.id)[2].hosts, [ENF, TWO]);
+    // A newer one counts, and is written.
+    b.adopt({ ...gone, fields: { hosts: [TWO], reachAt: Date.now() + 1000 } });
+    await b.durable();
+    assert.deepEqual((await b.backend.load()).find(([, k]) => k === m.id)[2].hosts, [TWO]);
   } finally { await holder.end(); await a.close(); await b.close(); }
 });

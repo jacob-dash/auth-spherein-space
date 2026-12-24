@@ -164,6 +164,7 @@ const VECTORS = JSON.parse(fs.readFileSync(new URL('../clients/kit-vectors.json'
 test('requestLine: the route, status, time and trace id, and nothing of the visitor', () => {
   for (const [method, route, status, ms, trace, line] of VECTORS) assert.equal(kit.requestLine(method, route, status, ms, trace), line);
   assert.equal(kit.requestLine(undefined, undefined, undefined, undefined, undefined), 'request - - - 0ms');
+  for (const ms of [NaN, Infinity, -5, 'x']) assert.equal(kit.requestLine('GET', '/a', 200, ms), 'request GET /a 200 0ms');
 });
 
 const PY = [process.env.SPHERE_PYTHON, path.join(process.env.LOCALAPPDATA || '', 'Programs/Python/Python313/python.exe')].filter(Boolean).find((p) => fs.existsSync(p));
@@ -222,6 +223,8 @@ assert k.build_info(e) == {"commit": None, "dirty": None, "built_at": None, "sou
 for *case, line in json.load(open(os.path.join(sys.argv[1], 'kit-vectors.json'), encoding='utf-8'))['request_line']:
     assert k.request_line(*case) == line, (case, k.request_line(*case))
 assert k.request_line(None, None, None, None) == 'request - - - 0ms'
+for ms in (float('nan'), float('inf'), -5, 'x'):
+    assert k.request_line('GET', '/a', 200, ms) == 'request GET /a 200 0ms'
 print('ok')
 `;
   const r = spawnSync(PY, ['-I', '-c', script, clients, dir], { encoding: 'utf8' });

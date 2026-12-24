@@ -70,7 +70,13 @@ async function startPostgres() {
   const pg = new EmbeddedPostgres({ databaseDir: path.join(dir, 'data'), port, user: 'postgres', password, persistent: false,
     initdbFlags: ['--encoding=UTF8', '--locale=C'], postgresFlags: ['-c', 'listen_addresses=127.0.0.1', '-c', 'fsync=off'], onLog: note, onError: note });
   const stop = async () => {
-    await pg.stop().catch(() => {});
+    // Asked to stop, not killed: on Windows killing it leaves worker processes behind that hold the folder.
+    const { pg_ctl } = await import(`@embedded-postgres/${process.platform === 'win32' ? 'windows' : process.platform}-${process.arch}`).catch(() => ({}));
+    const asked = pg_ctl && await new Promise((resolve) => {
+      spawn(pg_ctl, ['stop', '-D', path.join(dir, 'data'), '-m', 'fast', '-w', '-t', '20'], { windowsHide: true, stdio: 'ignore' })
+        .once('error', () => resolve(false)).once('exit', (code) => resolve(code === 0));
+    });
+    if (asked) pg.process = undefined; else await pg.stop().catch(() => {});
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   };
   try {

@@ -35,7 +35,7 @@ function run(list, concurrency, env = {}) {
   const out = path.join(tmp, `skips-${concurrency}.jsonl`);
   const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('SPHERE_TEST_') && !k.startsWith('SPHERE_AUTH_')));
   return new Promise((resolve) => {
-    child = spawn(process.execPath, ['--experimental-sqlite', '--disable-warning=ExperimentalWarning', '--test', `--test-concurrency=${concurrency}`,
+    child = spawn(process.execPath, ['--experimental-sqlite', '--disable-warning=ExperimentalWarning', '--test', `--test-concurrency=${concurrency}`, '--test-timeout=600000',
       '--test-reporter=spec', '--test-reporter-destination=stdout',
       '--test-reporter=./scripts/skips-reporter.mjs', `--test-reporter-destination=${out}`, ...list],
     { cwd: ROOT, stdio: ['ignore', 'inherit', 'inherit'], env: { ...clean, ...env } });
