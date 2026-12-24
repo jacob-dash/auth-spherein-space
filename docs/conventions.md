@@ -40,6 +40,11 @@ keep the old file renamed `*.before-<change>` (the weekly sweep archives those a
   (`sendError`, `error_body`). Existing endpoints whose pages read `error` as a string keep that shape.
 - **Unhandled errors and 500s:** recorded once per distinct problem in the app's own database by `sphere-errors`
   (`docs/errors.md`); Nova messages the owner about a new one.
+- **Request log lines:** `requestLine` / `request_line` builds them: method, route template, status, time and the
+  gateway's trace id (`request GET /api/leads/:id 500 12ms trace_id=<32 hex>`), so `npm run requests -- --id <id>` and
+  the app's own log lead to each other. Pass the `traceparent` header the gateway sends and the route's **template**.
+  Never log the address asked for, a query, a body, a network address or who it was. The gateway already logs every
+  request, so an app writes the line for failures (status 500 and up) and slow ones (over a second), not for all.
 - **Bodies:** compact JSON, UTF-8, `Content-Length` set. Cloudflare brotli-compresses text at the edge, and manga,
   west and anime gzip their own pages, so don't add compression middleware in front of them.
 - **Casing:** each language's own (camelCase in JS, snake_case in Python and Rust) inside an app. Shared files and

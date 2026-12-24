@@ -21,6 +21,10 @@
 //   health(ok, extra)              the /healthz body: { ok, ...extra }
 //   sendJson(res, status, body)    JSON answer with Content-Length and no-store
 //   sendError(res, status, code, message)   { error: { code, message } }
+//   requestLine(method, route, status, ms, traceparent)
+//                                  one request as a log line: "request GET /api/leads/:id 500 12ms trace_id=<32 hex>".
+//                                  route is the route's template, never the address asked for: a query is cut off and
+//                                  segments that look like values become :x, but a plain word (/u/jane) would stay
 //   nowMs(), iso(ms)               storage timestamps are integer ms; wire timestamps are ISO 8601 UTC
 //   buildInfo(srcDir)              which build runs, for /healthz "build": { commit, dirty, built_at, source }. From env
 //                                  SPHERE_BUILD (JSON, set in images; source "env"), else git in srcDir (default: this
@@ -187,6 +191,17 @@ export function sendJson(res, status, body) {
 }
 
 export const sendError = (res, status, code, message) => sendJson(res, status, { error: { code, message: message || code } });
+
+// The same cleaning as routeOf/traceOf in sphere-errors.mjs (each file is vendored on its own); clients/kit-vectors.json.
+const SEGMENT = /^(?:[a-z][a-z._-]{0,23}|:[A-Za-z_]{1,24}|\{\*?[A-Za-z_]{1,24}\}|\*)$/;
+const TRACE = /^[0-9a-f]{2}-([0-9a-f]{32})-[0-9a-f]{16}-[0-9a-f]{2}$/;
+export function requestLine(method, route, status, ms, traceparent) {
+  const segments = String(route ?? '').split(/[?#]/, 1)[0].split('/').slice(0, 9).map((s) => (!s || SEGMENT.test(s) ? s : ':x'));
+  const trace = TRACE.exec(String(traceparent ?? ''))?.[1];
+  return `request ${/^[A-Z]{3,7}$/.test(String(method ?? '')) ? method : '-'} ${segments.join('/').slice(0, 160) || '-'}`
+    + ` ${Number.isInteger(status) && status >= 100 && status <= 599 ? status : '-'} ${Math.max(0, Math.floor(Number(ms) || 0))}ms`
+    + (trace && /[^0]/.test(trace) ? ` trace_id=${trace}` : '');
+}
 
 export const nowMs = () => Date.now();
 export const iso = (ms = Date.now()) => new Date(ms).toISOString();

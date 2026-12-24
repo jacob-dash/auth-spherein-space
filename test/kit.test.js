@@ -160,6 +160,12 @@ test('health and iso shapes', () => {
   assert.equal(iso(0), '1970-01-01T00:00:00.000Z');
 });
 
+const VECTORS = JSON.parse(fs.readFileSync(new URL('../clients/kit-vectors.json', import.meta.url), 'utf8')).request_line;
+test('requestLine: the route, status, time and trace id, and nothing of the visitor', () => {
+  for (const [method, route, status, ms, trace, line] of VECTORS) assert.equal(kit.requestLine(method, route, status, ms, trace), line);
+  assert.equal(kit.requestLine(undefined, undefined, undefined, undefined, undefined), 'request - - - 0ms');
+});
+
 const PY = [process.env.SPHERE_PYTHON, path.join(process.env.LOCALAPPDATA || '', 'Programs/Python/Python313/python.exe')].filter(Boolean).find((p) => fs.existsSync(p));
 test('sphere_kit.py matches', { skip: !PY && 'no Python 3.13 found' }, () => {
   const clients = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'clients');
@@ -213,6 +219,9 @@ b['commit'] = 'changed'
 assert k.build_info(os.path.dirname(sys.argv[1]))['commit'] != 'changed'
 e = os.path.join(d, 'py-nogit'); os.makedirs(e)
 assert k.build_info(e) == {"commit": None, "dirty": None, "built_at": None, "source": "none"}
+for *case, line in json.load(open(os.path.join(sys.argv[1], 'kit-vectors.json'), encoding='utf-8'))['request_line']:
+    assert k.request_line(*case) == line, (case, k.request_line(*case))
+assert k.request_line(None, None, None, None) == 'request - - - 0ms'
 print('ok')
 `;
   const r = spawnSync(PY, ['-I', '-c', script, clients, dir], { encoding: 'utf8' });

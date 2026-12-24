@@ -1,0 +1,13 @@
+{
+  "_": "Cases requestLine / request_line must pass in all three languages: [method, route, status, ms, traceparent, line]. Made-up values only.",
+  "request_line": [
+    ["GET","/api/leads/:id",500,12,"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01","request GET /api/leads/:id 500 12ms trace_id=4bf92f3577b34da6a3ce929d0e0e4736"],
+    ["POST","/api/tracks/{id}",200,0,"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01","request POST /api/tracks/{id} 200 0ms trace_id=4bf92f3577b34da6a3ce929d0e0e4736"],
+    ["GET","/api/search?q=jane&token=abc",200,3,"","request GET /api/search 200 3ms"],
+    ["GET","/u/Jane/123/a%40b/9f86d081884c7d65",404,3,"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01","request GET /u/:x/:x/:x/:x 404 3ms trace_id=4bf92f3577b34da6a3ce929d0e0e4736"],
+    ["GET","/x y\r\nrequest GET /forged",200,1,"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01","request GET /:x/forged 200 1ms trace_id=4bf92f3577b34da6a3ce929d0e0e4736"],
+    ["get\r\nx","/api/x",200,1,"jane","request - /api/x 200 1ms"],
+    ["GET","",0,1,"00-00000000000000000000000000000000-00f067aa0ba902b7-01","request GET - - 1ms"],
+    ["GET","/healthz",200,1,"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\n","request GET /healthz 200 1ms"]
+  ]
+}
