@@ -1159,8 +1159,9 @@ function stillAllowed(v, host) {
   };
 }
 // Keeps an answer (or an upgraded socket) only as long as `still()` says so. `t`: noted in the request log.
-function holdOpen(stream, still, t) {
-  live.holdStream(stream, still, () => { t.accessEnded = true; });
+// `answer()`: may answer instead of the cut, while nothing has been sent; true when it did.
+function holdOpen(stream, still, t, answer = () => false) {
+  live.holdStream(stream, still, () => { t.accessEnded = true; return answer(); });
 }
 
 // A guest link for several apps opens here first: one button per app, each leaving that
@@ -1703,6 +1704,21 @@ function siteReturn(host, url, sitecfg) {
   return `https://${host}/`;
 }
 
+// What someone gets who may not be on this site: a page is sent to sign in, anything else is told to.
+function wall(req, res, host, sitecfg, t) {
+  t.outcome = 'wall';
+  const html = req.method === 'GET' && String(req.headers.accept || '').includes('text/html');
+  // A member signed in for other apps: sending them to sign in again would only loop.
+  if (html && memberOf(req)) {
+    return send(res, 403, passPage({ title: 'No access', error: `Your access doesn't include ${sitecfg.name}. Ask for it to be added.`,
+      origin: ORIGIN, back: `${ORIGIN}/` }), 'text/html; charset=utf-8', {
+      'content-security-policy': `default-src 'none'; style-src ${ORIGIN}; img-src ${ORIGIN}; base-uri 'none'; frame-ancestors 'none'`,
+    });
+  }
+  if (html) return redirect(res, `${ORIGIN}/login?rd=${encodeURIComponent(`https://${host}${req.url}`)}`);
+  return json(res, 401, { error: 'Sign in at ' + ORIGIN });
+}
+
 // `sitecfg`: the entry the request was routed by (a reload in the meantime does not change it).
 function site(req, res, url, host, sitecfg) {
   const t = req[TRACE];
@@ -1712,27 +1728,12 @@ function site(req, res, url, host, sitecfg) {
   const s = visitorOf(req, sitecfg, host);
   if (s) t.auth = s.amr.join('+');
   t.outcome = 'redirect';
-  const here = `https://${host}${req.url}`;
   if (url.pathname === '/.sphere/login') return redirect(res, `${ORIGIN}/login?rd=${encodeURIComponent(`https://${host}/`)}`);
   if (url.pathname === '/.sphere/portal') return redirect(res, `${ORIGIN}/`);
   if (!s && sitecfg.login.has(url.pathname) && (req.method === 'GET' || req.method === 'HEAD')) {
     return redirect(res, `${ORIGIN}/login?rd=${encodeURIComponent(siteReturn(host, url, sitecfg))}`);
   }
-  if (sitecfg.mode === 'enforce' && !s && !isOpen(sitecfg, req)) {
-    t.outcome = 'wall';
-    const html = req.method === 'GET' && String(req.headers.accept || '').includes('text/html');
-    // A member signed in for other apps: sending them to sign in again would only loop.
-    if (html && memberOf(req)) {
-      return send(res, 403, passPage({ title: 'No access', error: `Your access doesn't include ${sitecfg.name}. Ask for it to be added.`,
-        origin: ORIGIN, back: `${ORIGIN}/` }), 'text/html; charset=utf-8', {
-        'content-security-policy': `default-src 'none'; style-src ${ORIGIN}; img-src ${ORIGIN}; base-uri 'none'; frame-ancestors 'none'`,
-      });
-    }
-    if (html) {
-      return redirect(res, `${ORIGIN}/login?rd=${encodeURIComponent(here)}`);
-    }
-    return json(res, 401, { error: 'Sign in at ' + ORIGIN });
-  }
+  if (sitecfg.mode === 'enforce' && !s && !isOpen(sitecfg, req)) return wall(req, res, host, sitecfg, t);
   // The edge may keep what everyone gets alike: a public site, or for someone not signed in
   // an sso site's page or a path the config lists as open. Never an answer made for a visitor
   // the site was told about (an open path too gets their assertion), and never a secret path
@@ -1741,8 +1742,12 @@ function site(req, res, url, host, sitecfg) {
   const edgeCache = sitecfg.mode === 'public' || (!s && (sitecfg.mode === 'sso' || (wp !== null && sitecfg.open.has(wp))));
   t.outcome = 'proxy';
   // An answer made for someone ends with their access too: an event stream or a download can last for hours.
-  if (s && sitecfg.mode !== 'public') holdOpen(res, stillAllowed(s, host), t);
-  proxyHttp(req, res, sitecfg.upstream, siteHeaders(req, sitecfg, s), (h) => siteResponse(h, edgeCache, t.traceId), t,
+  // One the site has not begun to answer gets the wall's answer instead of a dropped connection.
+  let take = () => false;
+  if (s && sitecfg.mode !== 'public') {
+    holdOpen(res, stillAllowed(s, host), t, () => { if (!take()) return false; wall(req, res, host, sitecfg, t); return true; });
+  }
+  take = proxyHttp(req, res, sitecfg.upstream, siteHeaders(req, sitecfg, s), (h) => siteResponse(h, edgeCache, t.traceId), t,
     (status) => siteDownPage(req, sitecfg, status, t.traceId));
 }
 

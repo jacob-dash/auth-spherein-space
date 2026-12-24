@@ -55,10 +55,11 @@ export async function relay(url) {
   return r;
 }
 
-// A site that keeps connections open: websockets (any path) and an endless answer at /stream.
+// A site that keeps connections open: websockets (any path) an endless answer at /stream, and none at all at /slow.
 export async function site() {
   const open = new Set();
   const server = http.createServer((req, res) => {
+    if (req.url === '/slow') { open.add(res); res.on('close', () => open.delete(res)); return; }
     if (req.url !== '/stream') return res.end('site');
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.write('data: hello\n\n');

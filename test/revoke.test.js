@@ -10,7 +10,7 @@ import { AUTH, ENF, PASS, PG, REDIS, SESSION, SSO, TWO, post, request, sha, slee
 const opts = { skip: !(PG && REDIS) && 'SPHERE_TEST_DATABASE_URL and SPHERE_TEST_REDIS_URL not set', timeout: 90e3 };
 const API = 'api.test.local', WRITE = '/v1/translate', SCOPE = 'translate';
 const now = Date.now(), DAY = 86400e3;
-const T = Object.fromEntries(['stolen', 'other', 'keep', 'sam', 'guest', 'guest2', 'brief', 'pg1', 'pg2', 'redis1', 'both1', 'both2', 'crash1', 'config1', 'kim', 'late', 'every', 'flood', 'lone', 'lone2'].map((k) => [k, token()]));
+const T = Object.fromEntries(['stolen', 'other', 'keep', 'sam', 'guest', 'guest2', 'brief', 'pg1', 'pg2', 'redis1', 'both1', 'both2', 'crash1', 'config1', 'kim', 'late', 'every', 'flood', 'lone', 'lone2', 'slow'].map((k) => [k, token()]));
 const session = (userId, amr = ['hwk'], more = {}) => ({ userId, login: 't', amr, createdAt: now, authAt: now, seenAt: now, expiresAt: now + DAY, ua: '', ...more });
 const pass = (id, more = {}) => ({ id, hosts: [ENF, SSO], label: '', userId: '1', createdAt: now, expiresAt: now + DAY, uses: 0, seenAt: now, ...more });
 const member = (id, hosts) => ({ id, name: id, hosts, owner: '1', webauthnId: 'AAAA', createdAt: now, expiresAt: null, seenAt: now });
@@ -22,7 +22,7 @@ before(async () => {
   if (opts.skip) return;
   w = await twoGateways({ rows: {
     users: { 1: { login: 't', webauthnId: 'AAAAAAAAAAAAAAAAAAAAAA' }, 2: { login: 'u', webauthnId: 'BBBBBBBBBBBBBBBBBBBBBB' } }, credentials: [],
-    sessions: Object.fromEntries([['stolen', '1'], ['other', '1'], ['keep', '2'], ['pg1', '1'], ['pg2', '1'], ['redis1', '1'], ['both1', '1'], ['both2', '1'], ['crash1', '1'], ['config1', '3'], ['flood', '2']]
+    sessions: Object.fromEntries([['stolen', '1'], ['other', '1'], ['keep', '2'], ['pg1', '1'], ['pg2', '1'], ['redis1', '1'], ['both1', '1'], ['both2', '1'], ['crash1', '1'], ['config1', '3'], ['flood', '2'], ['slow', '1']]
       .map(([k, u]) => [sha(T[k]), session(u)]).concat([[sha(T.sam), session('m:sam', ['passkey', 'member'])], [sha(T.kim), session('m:kim', ['passkey', 'member'])]])),
     passes: { [sha(T.guest)]: pass('g1'), [sha(T.guest2)]: pass('g2') },
     members: { sam: member('sam', [ENF, TWO]), kim: member('kim', [ENF, TWO]) },
@@ -43,6 +43,21 @@ test('signing one session out ends its open websockets and streams on both insta
   await until('the site\'s ends to close too', () => w.up.open.size === others.length);
   await alive(others, 'a connection of someone else was cut');
   for (const c of others) c.end();
+});
+
+test('a request the site is still working on when the session ends gets the sign-in answer, not a dropped connection', opts, async () => {
+  const ask = (g, host, more = {}) => request(g, host, '/slow', { ...more, headers: { cookie: as(T.slow), ...more.headers } }).catch((e) => ({ status: e.code }));
+  const waiting = both().flatMap((g) => [ask(g, ENF), ask(g, SSO), ask(g, ENF, { headers: { accept: 'text/html' } }), ask(g, ENF, { method: 'POST', body: 'x' })]);
+  const other = request(w.A, ENF, '/slow', { headers: { cookie: as(T.keep) } }).then((r) => r.status, () => 'cut');
+  await until('the site to have them all', () => w.up.open.size === waiting.length + 1);
+  assert.equal((await post(w.A, '/logout', {}, T.slow)).status, 200);
+  const got = await Promise.all(waiting);
+  assert.deepEqual(got.map((r) => r.status), [401, 401, 303, 401, 401, 401, 303, 401]);
+  assert.match(got[2].headers.location, /\/login\?rd=/);
+  await until('the site to be told that nobody waits for them', () => w.up.open.size === 1);
+  for (const o of w.up.open) o.end('late');
+  assert.equal(await other, 200, 'someone else\'s request was touched');
+  for (const g of both()) assert.equal((await request(g, SSO, '/')).status, 200);
 });
 
 test('turning a guest link off, and taking one app from a member, end exactly those connections', opts, async () => {
