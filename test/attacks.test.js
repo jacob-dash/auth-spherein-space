@@ -46,7 +46,8 @@ test('ordinary paths are left alone', () => {
 // for each comment added, so a URL of 200 characters could hold the thread for hours.
 test('no URL makes the classifier slow', () => {
   const timed = (url) => { const t0 = performance.now(); const kind = classifyUrl(url); return { kind, ms: performance.now() - t0 }; };
-  const long = 16000;
+  // Four times what a request line may hold, so time growing with the square of the length shows even here.
+  const long = 64000;
   const urls = {
     'comments after union, in the query': '/?q=union' + '/**/'.repeat(26),
     'comments after union, in the path': '/union' + '/**/'.repeat(26),
@@ -54,6 +55,7 @@ test('no URL makes the classifier slow', () => {
     'the same, encoded twice': '/?q=union' + '%252f%252a%252a%252f'.repeat(26),
     'a header-sized run of comments': '/?q=union' + '/**/'.repeat(long / 4),
     'unions inside a comment that never ends': '/?q=' + 'union/*'.repeat(long / 7),
+    'comments that never end': '/?q=union' + '/*'.repeat(long / 2),
     'a header-sized run of spaces after union': '/?q=union' + '+'.repeat(long),
     'spaces after a quote': "/?q='" + '+'.repeat(long),
     'digits after or': "/?q='or" + '1'.repeat(long),
@@ -68,7 +70,7 @@ test('no URL makes the classifier slow', () => {
     assert.ok(ms < 250, `${what}: ${Math.round(ms)} ms`);
   }
   // What the pattern is for still matches.
-  for (const url of ['/?q=1 union/**/select 1', '/?q=1%20UNION%20/*x*/%20ALL%20SELECT%201', '/?q=union/**//**/select', '/?q=union/*a*b*/select', '/?q=union/***/select']) {
+  for (const url of ['/?q=1 union/**/select 1', '/?q=1%20UNION%20/*x*/%20ALL%20SELECT%201', '/?q=union/**//**/select', '/?q=union/*a*b*/select', '/?q=union/***/select', '/?q=union/*/**/select', '/?q=/**/union/**/select/*', '/?q=1/*!50000union select*/', "/?q=/*'or 1=1*/"]) {
     assert.equal(classifyUrl(url), 'injection', url);
   }
 });
