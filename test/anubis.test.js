@@ -36,6 +36,7 @@ before(async () => {
       if (String(req.headers.cookie || '').includes('sphere-anubis-auth=good')) return res.end('ok');
       res.writeHead(401); return res.end();
     }
+    if (String(req.headers['user-agent'] || '').includes('page-gone')) return req.socket.destroy();   // the challenge page cannot be reached
     pages.push({ url: req.url, headers: req.headers });
     res.writeHead(200, { 'content-type': 'text/html', 'set-cookie': 'sphere-anubis-auth=good; Path=/; Secure; HttpOnly' });
     res.end('challenge page');
@@ -161,4 +162,21 @@ test('a broken or silent Anubis lets visitors through', async () => {
   assert.equal((await request(PUB, '/', { headers: { 'user-agent': 'slow' } })).status, 200);
   assert.ok(Date.now() - t0 < 6000);
   assert.match(output, /anubis: check answered 500; letting requests through/);
+});
+
+// With Anubis away the challenge page sends the visitor back to where they were going. That address comes
+// from the link (?redir=), so it must stay a path on this host: "//other.example" is another site to a browser.
+test('with Anubis away, the way back from the challenge page never leaves the host', async () => {
+  const back = async (redir) => {
+    const r = await request(PUB, '/.within.website/?redir=' + encodeURIComponent(redir), { headers: { 'user-agent': 'page-gone' } });
+    assert.equal(r.status, 307, redir);
+    return r.headers.location;
+  };
+  assert.equal(await back(`https://${PUB}/page?x=1`), '/page?x=1');
+  for (const redir of [`https://${PUB}//evil.example/x`, `https://${PUB}/.//evil.example/x`, '/.//evil.example', `https://${PUB}/\\evil.example`,
+    '//evil.example/x', 'https://evil.example/x', `https://${PUB}/%2e//evil.example`]) {
+    const to = await back(redir);
+    assert.match(to, /^\/(?![/\\])/, `${redir} -> ${to}`);
+    assert.equal(new URL(to, `https://${PUB}/`).host, PUB, `${redir} -> ${to}`);
+  }
 });

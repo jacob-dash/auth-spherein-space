@@ -66,7 +66,8 @@ secrets) are in the owner's private notes (SPHERE.md), not here.
   file there. An account lock must stay impossible for a stranger to cause (it needs a passed first step or a
   known key id), it holds back only sign-ins that start with GitHub or Discord (`ACCOUNT_HELD`; the key alone
   is never held by it), and the enrolment link must stay usable while anything is locked. A failure a browser
-  sent on behalf of another site's page (`crossSiteFetch`: Sec-Fetch-Dest other than a document) is logged with
+  sent on behalf of another site's page (`crossSiteFetch`: a GET or HEAD with Sec-Fetch-Dest other than a document;
+  never a POST, whose fetch metadata the client wrote itself) is logged with
   the flag `cross_site` and never counted, so no page can lock its visitors' addresses out; keep that true for
   new paths. An address has three counts (`classOf`): sign-in attempts lock; wrong links (guest links, invites,
   OAuth callbacks nothing started) and wrong enrolment links only slow down and alert, each in its own count, so
@@ -80,7 +81,13 @@ secrets) are in the owner's private notes (SPHERE.md), not here.
   (`src/live.js`), which asks again whether its session, link, member or key may still, and cuts it when not. A new kind
   of long connection made for someone must do the same; sites do not check again themselves.
 - What is taken away also goes to the other instance through Redis (`src/access-share.js`), for when PostgreSQL is away.
-  That path may only ever narrow access. `test/revoke.test.js` covers all of this with two instances.
+  Entries there are sealed, and may only ever narrow access. `test/revoke.test.js` covers all of this with two instances.
+
+## The shared store is not trusted for who someone is
+- With several instances the short-lived state (`src/shared.js`) is a Redis that other things may reach too. Nothing
+  read from it may by itself say who a visitor is: a device approval carries the gateway's seal (`src/approval.js`,
+  checked in `devicePoll`), and every other flow still ends in a key or passkey check. Anything new kept there that
+  turns into a session must be sealed the same way.
 
 ## Key check before sensitive changes
 - Portal changes that hand out or keep access (API keys made or edited, security keys added or removed,
@@ -101,7 +108,7 @@ secrets) are in the owner's private notes (SPHERE.md), not here.
   `scripts/apply-gateway.sh` in the k8s kit (sphere-server/k8s); see the owner's private notes.
 - Never start the old Windows `SphereAuth` task or `npm start` against the live data folder: it would
   replace the public signing key and every site would refuse sign-ins.
-- `.githooks/pre-push` runs `npm test` before a push (`SPHERE_CHECKS=off` skips it). Enable per clone:
+- `.githooks/pre-push` runs `npm run test:full` before a push (`SPHERE_CHECKS=off` skips it). Enable per clone:
   `git config privacy-guard.localhooks .githooks`.
 - A privacy guard checks every commit and push: no machine paths, names, emails or secret locations
   in the repo.

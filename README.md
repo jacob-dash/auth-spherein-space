@@ -200,7 +200,7 @@ phone passkey) so losing one doesn't lock you out. From then on GitHub alone is 
 | `upstream` | Where to proxy it, for example `http://127.0.0.1:8720`. |
 | `name`, `description`, `icon` | Shown on the portal's app list. `icon` is a path on the site, fetched through the gateway, or `builtin:<name>` for a drawing in `public/icons/`. |
 | `group` | The portal panel it sits in: `main`, `media`, `games`, `tools` or `system`. Without it `statusGroup` decides; anything else is Main. |
-| `mode` | `enforce`: nothing reaches the site without a session except open paths. `sso`: open to anyone, signed-in visitors get the header. `public`: no header, no wall. |
+| `mode` | `enforce`: nothing reaches the site without a session except open paths. `sso`: open to anyone, signed-in visitors get the header. `public`: no header, no wall. Left out: `enforce`. |
 | `open` | Exact paths that skip the wall on an `enforce` site. `/favicon.ico`, `/robots.txt`, `/manifest.json` and `/manifest.webmanifest` are always open. |
 | `openFile` | A JSON file `{"open": [...]}` outside the repo with secret open paths (for example a tunnel client's websocket path). `%VARS%` expand; the file is re-read when it changes. Paths from it are never cached at the edge and are hidden in the request log. |
 | `login` | The site's own sign-in paths. While signed out they are sent to the portal; with a session they pass through. |
@@ -483,6 +483,8 @@ Data folder contents: `github.json` and optional `discord.json` (OAuth app crede
 `signing.pub`, `state.db`, `requests/`, `ingress-backup.json` (from `tunnel:cutover`).
 
 - Any of the three settings above may be given as `NAME_FILE`, a file holding the value (how containers mount secrets).
+- A device approval in the shared store carries the gateway's own seal (`src/approval.js`, a MAC keyed from the signing
+  key), so whatever else can write to that Redis cannot approve a code for itself.
 - A challenge, an OAuth state and an approved device code are each taken from the store in one step, so a replayed
   answer gets nothing on whichever instance it lands.
 - If Redis is away, sign-in answers 503 (nothing half-made) and rate limits are counted per instance until it is
