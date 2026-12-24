@@ -37,13 +37,15 @@ const TRAVERSAL = /(^|[/\\])\.\.([/\\]|$)|\/etc\/(passwd|shadow|hosts)\b|\bwin\.
 function withoutComments(s) {
   let out = '', at = 0;
   for (;;) {
-    const from = s.indexOf('/*', at), to = from < 0 ? -1 : s.indexOf('*/', from + 2);
-    if (to < 0) return out + s.slice(at);   // one that never ends is left as it is
+    const from = s.indexOf('/*', at);
+    if (from < 0) return out + s.slice(at);
+    let to = from + 2;
+    if (s[to] === '!') { do to++; while (s[to] >= '0' && s[to] <= '9'); }   // MySQL runs what is in /*!50000 ... */
+    else if ((to = s.indexOf('*/', to) + 2) < 2) return out + s.slice(at);   // one that never ends is left as it is
     out += s.slice(at, from) + ' ';
-    at = to + 2;
+    at = to;
   }
 }
-// Looked for with and without the comments: MySQL runs what is inside /*!...*/.
 const UNION = /\bunion\s+(?:all\s+)?select\b/;
 const INJECTION = /<\s*script\b|javascript:|\bon(error|load)\s*=|\$\{jndi:|\bsleep\s*\(\s*\d|\bwaitfor\s+delay\b|\bbenchmark\s*\(|'\s*or\s*'?\d+'?\s*=\s*'?\d|\bor\s+1\s*=\s*1\b|;\s*(wget|curl|cat|bash|sh)\s|\|\s*(wget|curl|sh|bash)\b|\/bin\/(ba)?sh\b|\bcmd\.exe\b|\bxp_cmdshell\b/;
 const SECRETS = /(^|\/)\.(env|git|svn|hg|aws|ssh|docker|npmrc|pypirc|htpasswd|htaccess|ds_store|bash_history|vscode|idea)([/._-]|$)|(^|\/)(id_rsa|id_ed25519|credentials|secrets?)(\.\w+)?$|\/wp-config\.php|\.(sql|bak|old|swp|backup)$|\/(backup|dump|db)\.(zip|tar|tar\.gz|tgz|gz|sql)$|\/actuator(\/|$)|\/server-status\b|\/phpinfo|\/debug\.log$|\/\.well-known\/\.\w/;
@@ -60,7 +62,7 @@ export function classifyUrl(rawUrl) {
   const q = raw.indexOf('?');
   const p = decoded(q < 0 ? raw : raw.slice(0, q)), all = q < 0 ? p : `${p}?${decoded(raw.slice(q + 1))}`;
   if (TRAVERSAL.test(all)) return 'traversal';
-  if (INJECTION.test(all) || UNION.test(all) || UNION.test(withoutComments(all))) return 'injection';
+  if (INJECTION.test(all) || UNION.test(withoutComments(all).replaceAll('*/', ' '))) return 'injection';
   if (SECRETS.test(p)) return 'secrets';
   if (WORDPRESS.test(p)) return 'wordpress';
   if (EXPLOIT.test(p)) return 'exploit';
