@@ -110,7 +110,7 @@ function slowBackend(rows = []) {
     load: async () => [...table.values()].map(([k, key, v]) => [k, key, structuredClone(v)]),
     put: (k, key, v) => write(() => table.set(`${k} ${key}`, [k, key, structuredClone(v)])),
     del: (k, key) => write(() => table.delete(`${k} ${key}`)),
-    update: (k, key, v) => write(() => { if (!table.has(`${k} ${key}`)) return false; table.set(`${k} ${key}`, [k, key, structuredClone(v)]); return true; }),
+    update: (k, key, v) => write(() => { if (!table.has(`${k} ${key}`)) return false; const [, , old] = table.get(`${k} ${key}`); table.set(`${k} ${key}`, [k, key, { ...old, ...structuredClone(v) }]); return true; }),
     batch: async () => {},
     close: async () => {},
     land() { for (const w of waiting.splice(0)) w(); },

@@ -5,9 +5,10 @@
 // losing a change that matters (Review 09):
 //
 // - Merged: a put or update of a record that already has the same kind of write waiting (not yet
-//   started) replaces that write's value instead of queueing another. Each write carries the whole
-//   record, so the newer value includes the older change; both callers hear when it lands. A write of
-//   another kind to the same record (a delete, an insert) ends the merging, so order per record holds.
+//   started) joins that write instead of queueing another: a put carries the whole record, so the newer
+//   value replaces the older; an update carries only the fields it changes, so the two are put together.
+//   Both callers hear when it lands. A write of another kind to the same record (a delete, an insert)
+//   ends the merging, so order per record holds.
 // - Dropped while degraded (the head write is failing, or more than `soft` are waiting): writes marked
 //   `low` (last-seen and usage counters: State.touch*) that have nothing to merge into, and sign-in log
 //   writes beyond `signins` waiting. A dropped write answers as if it had landed: memory has the value,
@@ -15,6 +16,7 @@
 // - Refused at `max` waiting: a new write fails at once ("write queue full") instead of growing memory
 //   without end. State logs it and durable() reports false, so a sign-in is not promised. Merges and
 //   drops come first, so only an outage long and busy enough to fill it with real changes gets here.
+//   A delete is never refused: it takes access away, and there are never more of them than records.
 //
 // Security-relevant writes (credentials, sessions created or removed, users, members, invites, API keys
 // made or revoked, the insert/take one-time operations) are never dropped and never marked low.
@@ -67,7 +69,7 @@ export function writeQueue({ attempt = (run) => run(), limits = {}, log = () => 
     const id = rec && (op === 'put' || op === 'update') ? `${op} ${rec}` : null;
     const into = id && lastOp.get(rec)?.op === op ? open.get(id) : null;
     if (into) {
-      into.value = value;
+      into.value = op === 'update' ? { ...into.value, ...value } : value;
       stats.merged++;
       return new Promise((resolve, reject) => into.waiters.push({ resolve, reject }));
     }
@@ -75,7 +77,7 @@ export function writeQueue({ attempt = (run) => run(), limits = {}, log = () => 
       stats.dropped++; note();
       return Promise.resolve(op === 'update' ? true : undefined);
     }
-    if (q.length >= lim.max) {
+    if (q.length >= lim.max && op !== 'del') {
       stats.refused++; note();
       return Promise.reject(Object.assign(new Error('database write queue full'), { code: 'QUEUE_FULL' }));
     }

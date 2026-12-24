@@ -101,9 +101,11 @@ export const discord = () => oauthApp('discord.json');
 // batch([[kind, key, value|null]]), close(). put/del/batch may return a promise (a database
 // on another machine); it settles when the change is safely written. A backend shared by
 // several instances also takes `onChange(kind, key, value|null)` and `onReload(rows)`.
-// update(kind, key, value) changes a record only if it is still there and says whether it
-// was (true/false, or a promise of that): a "last seen" must never bring back a record
-// that was removed meanwhile.
+// update(kind, key, fields) sets just those fields, only if the record is still there, and says
+// whether it was (true/false, or a promise of that): a "last seen" must never bring back a record
+// that was removed meanwhile, nor undo a change to another field of it.
+// A shared backend also has delWhere(kind, field, value): removes every such record and resolves
+// their keys.
 // A backend shared by several instances may also offer insert(kind, key, value) (only if no
 // such record exists) and take(kind, key) (remove it), each resolving true only for the one
 // call that did it: the database, not each instance's memory, decides who gets a new
@@ -128,6 +130,7 @@ export async function openSqlite(dbFile) {
   db.exec('CREATE TABLE IF NOT EXISTS records (kind TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (kind, key)) WITHOUT ROWID');
   const put = db.prepare('INSERT INTO records (kind, key, value) VALUES (?, ?, ?) ON CONFLICT (kind, key) DO UPDATE SET value = excluded.value');
   const del = db.prepare('DELETE FROM records WHERE kind = ? AND key = ?');
+  const get = db.prepare('SELECT value FROM records WHERE kind = ? AND key = ?');
   const upd = db.prepare('UPDATE records SET value = ? WHERE kind = ? AND key = ?');
   const all = db.prepare('SELECT kind, key, value FROM records');
   return {
@@ -135,7 +138,10 @@ export async function openSqlite(dbFile) {
     load: () => all.all().map((r) => [r.kind, r.key, JSON.parse(r.value)]),
     put(kind, key, value) { put.run(kind, key, JSON.stringify(value)); },
     del(kind, key) { del.run(kind, key); },
-    update(kind, key, value) { return Number(upd.run(JSON.stringify(value), kind, key).changes) > 0; },
+    update(kind, key, fields) {
+      const r = get.get(kind, key);
+      return !!r && Number(upd.run(JSON.stringify({ ...JSON.parse(r.value), ...fields }), kind, key).changes) > 0;
+    },
     batch(ops) {
       db.exec('BEGIN IMMEDIATE');
       try {
@@ -170,6 +176,18 @@ function within(p, ms, what) {
 
 // Records as plain data, with the key each one is stored under.
 const KEY = new WeakMap();
+
+// The kinds that let someone in, and the fields of them that say how far.
+const ACCESS = new Set(['credentials', 'sessions', 'passes', 'members', 'invites', 'apikeys', 'enrolls']);
+const REACH = { members: ['hosts', 'expiresAt'], apikeys: ['scopes'] };
+// A record with no more reach than `fields` allow (never more than it had). null: removed.
+function narrowed(value, fields) {
+  if (!value || !fields) return null;
+  const v = { ...value };
+  for (const f of ['hosts', 'scopes']) if (Array.isArray(fields[f]) && Array.isArray(v[f])) v[f] = v[f].filter((x) => fields[f].includes(x));
+  if (Number(fields.expiresAt) > 0) v.expiresAt = v.expiresAt ? Math.min(v.expiresAt, fields.expiresAt) : fields.expiresAt;
+  return v;
+}
 
 export class State {
   // The store for this process: PostgreSQL when SPHERE_AUTH_DATABASE_URL is set, else state.db.
@@ -207,7 +225,11 @@ export class State {
     this.backend = backend;
     this.log = log;
     this.pending = new Set();
-    this.unconfirmed = new Map();   // "kind key" -> { kind, key, value|null }: written here, not yet confirmed by the database
+    this.marks = new Map();     // "kind key" -> this instance's changes the database has not confirmed yet, oldest first
+    this.foreign = new Map();   // "kind key" -> { kind, key, fields|null }: another instance's (src/access-share.js)
+    this.onTaken = null;        // set by src/access-share.js: something was added to `taken`
+    this.taken = new Map();     // "kind key" -> { kind, key, fields|null }: access taken away here, for the other instances
+    this.onAccess = () => {};   // called after any change to who may do what (src/live.js looks at open connections again)
     this.d = Object.fromEntries(KINDS.map((k) => [k, new Map()]));
     // credentials: id -> { id, publicKey, counter, transports, userId, login, name, createdAt, lastUsedAt }
     // sessions:    sha256(token) -> { userId, login, amr, createdAt, expiresAt, seenAt, ua, authAt? }
@@ -232,65 +254,147 @@ export class State {
     KEY.set(value, key);
     m.set(key, value);
   }
-  // A change of ours the database has not confirmed yet ("kind key" -> { op, kind, key, value }):
-  //   put   a new record: it lands later, so it stays whatever is read or heard meanwhile
-  //   del   a removal: the same, it stays removed
-  //   save  a change to a record that exists: it is written only if the record is still
-  //         there, so a removal by another instance always wins over it
+  // Whatever is read or heard is the database's view, which does not have this instance's changes that are
+  // still on their way. A mark is one of those: { op, kind, key, value|fields, at, low }
+  //   put    a new record (the live object): it lands later, so it stays whatever is read meanwhile
+  //   del    a removal: the same, it stays removed
+  //   patch  some fields of a record that exists: laid over what is read; nothing if it was removed
+  // Another instance's unconfirmed removals (`foreign`) come on top: they only ever take away.
+  #overlay(kind, key, value) {
+    const id = `${kind} ${key}`;
+    let v = value !== null && typeof value === 'object' ? value : null;
+    for (const m of this.marks.get(id) || []) {
+      if (m.op === 'put') v = m.value;
+      else if (m.op === 'del') v = null;
+      else if (v) Object.assign(v, m.fields);
+    }
+    const f = this.foreign.get(id);
+    return f && v ? narrowed(v, f.fields) : v;
+  }
   // The whole table, read again.
   reloaded(rows) {
     for (const m of Object.values(this.d)) m.clear();
     for (const [kind, key, value] of rows) this.#apply(kind, key, value);
-    for (const u of this.unconfirmed.values()) {
-      if (u.op === 'save' && !this.d[u.kind].has(u.key)) continue;
-      this.#apply(u.kind, u.key, u.value);
-    }
+    const own = [...this.marks.values()].map((l) => l[0]);
+    for (const { kind, key } of [...own, ...this.foreign.values()]) this.#apply(kind, key, this.#overlay(kind, key, this.d[kind].get(key) ?? null));
+    this.onAccess();
   }
   // Another instance changed a record.
   heard(kind, key, value) {
-    const u = this.unconfirmed.get(`${kind} ${key}`);
-    if (u && (u.op !== 'save' || value != null)) return;
-    this.#apply(kind, key, value);
+    if (!KINDS.includes(kind) || typeof key !== 'string') return;
+    this.#apply(kind, key, this.#overlay(kind, key, value));
+    if (ACCESS.has(kind)) this.onAccess();
   }
+  #pend(p) { this.pending.add(p); p.finally(() => this.pending.delete(p)); }
   // A write on its way to a database on another machine is remembered until it lands.
-  // `gone`: what to do when an update found the record removed.
-  #track(r, op, kind, key, value, gone) {
+  // `gone`: what to do when a patch found the record removed.
+  #track(r, mark, gone) {
     if (!r || typeof r.then !== 'function') { if (r === false) gone?.(); return; }
-    const id = `${kind} ${key}`, mark = { op, kind, key, value };
-    const before = this.unconfirmed.get(id);
-    // A change to a record whose creation is still on its way is part of that creation.
-    if (op === 'save' && before && before.op !== 'save') mark.op = before.op === 'del' ? 'del' : 'put';
-    if (mark.op === 'del') mark.value = null;
-    this.unconfirmed.set(id, mark);
-    const p = r.then((found) => { if (found === false) gone?.(); return true; },
-      (e) => { this.log(`store write failed (${kind}): ${e?.message || e}`); return false; });
-    this.pending.add(p);
-    p.finally(() => { this.pending.delete(p); if (this.unconfirmed.get(id) === mark) this.unconfirmed.delete(id); });
+    const id = `${mark.kind} ${mark.key}`, list = this.marks.get(id) || [];
+    mark.at = Date.now();
+    list.push(mark);
+    this.marks.set(id, list);
+    const drop = () => { const i = list.indexOf(mark); if (i >= 0) list.splice(i, 1); if (!list.length && this.marks.get(id) === list) this.marks.delete(id); };
+    this.#pend(r.then((found) => { drop(); if (found === false) gone?.(); return true; }, (e) => {
+      this.log(`store write failed (${mark.kind}): ${e?.message || e}`);
+      // A removal that failed stays one here, and durable() sends it again: asked a second time, the
+      // record is no longer in memory, and nothing else would ever remove it from the database.
+      if (mark.op === 'del') mark.failed = true; else drop();
+      return false;
+    }));
   }
   // The backend is asked first: when a local database refuses (disk full, locked), memory
   // is left as it was and the caller hears of it, instead of a change that a restart undoes.
   #put(kind, key, value) {
     const r = this.backend.put(kind, key, value);
     this.#apply(kind, key, value);
-    this.#track(r, 'put', kind, key, value);
+    this.#track(r, { op: 'put', kind, key, value });
   }
   #del(kind, key) {
     if (!this.d[kind].has(key)) return false;
-    const r = this.backend.del(kind, key);
-    this.d[kind].delete(key);
-    this.#track(r, 'del', kind, key, null);
+    this.#remove(kind, key);
     return true;
   }
-  // A change to a record already stored. If it was removed meanwhile (by another instance),
-  // it is dropped here too. low: only a last-seen time or a usage count changed, which the PostgreSQL
-  // backend may drop while the database is failing (src/write-queue.js); never for anything that
-  // grants or takes away access.
-  #save(kind, value, low = false) {
-    const key = KEY.get(value);
-    if (key === undefined || this.d[kind].get(key) !== value) return;
-    const gone = () => { if (this.d[kind].get(key) === value) this.d[kind].delete(key); };
-    this.#track(this.backend.update(kind, key, value, low ? { low } : undefined), 'save', kind, key, value, gone);
+  // ended: it was over anyway (past its date), so nobody needs telling.
+  #remove(kind, key, { ended = false } = {}) {
+    const r = this.backend.del(kind, key);
+    this.d[kind].delete(key);
+    this.#track(r, { op: 'del', kind, key });
+    if (!ACCESS.has(kind)) return;
+    if (!ended) this.#took(kind, key, null);
+    this.onAccess();
   }
+  #took(kind, key, fields) {
+    if (!this.onTaken) return;
+    this.taken.set(`${kind} ${key}`, { kind, key, fields });
+    this.onTaken();
+  }
+  // Every record of a kind whose field has this value. The ones known here go one by one (they stay
+  // removed whatever is read meanwhile); the database then finds those this instance has not heard of.
+  #delWhere(kind, field, value) {
+    for (const [k, v] of [...this.d[kind]]) if (v[field] === value) this.#del(kind, k);
+    if (!this.backend.delWhere) return;
+    this.#pend(this.backend.delWhere(kind, field, value).then((keys) => {
+      for (const k of keys) { this.d[kind].delete(k); this.#took(kind, k, null); }
+      if (keys.length) this.onAccess();
+      return true;
+    }, (e) => { this.log(`store write failed (${kind}): ${e?.message || e}`); return false; }));
+  }
+  // A change to some fields of a record already stored; only those are written, so a copy that is behind
+  // cannot undo what another instance changed in the others. If the record was removed meanwhile (by
+  // another instance), it is dropped here too. low: only a last-seen time or a usage count changed, which
+  // the PostgreSQL backend may drop while the database is failing (src/write-queue.js); never for anything
+  // that grants or takes away access.
+  #save(kind, value, fields, low = false) {
+    const key = KEY.get(value), cur = key === undefined ? undefined : this.d[kind].get(key);
+    if (!cur) return;
+    const r = this.backend.update(kind, key, fields, low ? { low } : undefined);
+    Object.assign(cur, fields);
+    if (value !== cur) Object.assign(value, fields);   // the caller's copy, if the record was read again since
+    const gone = () => { if (this.d[kind].get(key) === cur) { this.d[kind].delete(key); this.onAccess(); } };
+    this.#track(r, { op: 'patch', kind, key, fields, low }, gone);
+    const reach = (REACH[kind] || []).filter((f) => f in fields);
+    if (!reach.length) return;
+    this.#took(kind, key, Object.fromEntries((REACH[kind]).map((f) => [f, cur[f]])));
+    this.onAccess();
+  }
+
+  // ---------- access taken away, told to the other instances (src/access-share.js) ----------
+  // What was taken away here since the last call.
+  takeTaken() { const t = this.taken; this.taken = new Map(); return t; }
+  // Whether the database still has to confirm a removal or a change of reach of this record.
+  waiting(id) {
+    return (this.marks.get(id) || []).some((m) => m.op === 'del' || (m.op === 'patch' && (REACH[m.kind] || []).some((f) => f in m.fields)));
+  }
+  // What the other instances took away, all of it each time. pending: not in the database yet, so it is laid
+  // over whatever is read there until it is. done: the database has it, and this instance hears of it from
+  // there, unless it is deaf.
+  setForeign(pending, done = []) {
+    const valid = (e) => ACCESS.has(e.kind) && typeof e.key === 'string';
+    const old = this.foreign;
+    this.foreign = new Map([...pending].filter(([, e]) => valid(e)));
+    const same = (id, e) => JSON.stringify(old.get(id)?.fields) === JSON.stringify(e.fields);
+    let changed = false;
+    const apply = ({ kind, key, fields }) => {
+      const cur = this.d[kind].get(key), v = cur && narrowed(cur, fields);
+      if (!cur || JSON.stringify(v) === JSON.stringify(cur)) return;
+      this.#apply(kind, key, v);
+      changed = true;
+    };
+    for (const [id, e] of this.foreign) if (!old.has(id) || !same(id, e)) apply(e);
+    for (const e of done) if (valid(e) && (!e.fields || this.staleMs())) apply(e);
+    // No longer laid over, or not the same: what the database says now counts (it may allow more again).
+    for (const [id, e] of old) if (e.fields && !(this.foreign.has(id) && same(id, this.foreign.get(id)))) this.backend.refresh?.(e.kind, e.key);
+    if (changed) this.onAccess();
+  }
+  // Writes another instance's removal from here (it died, or its database connection did).
+  adopt({ kind, key, fields }) {
+    if (!ACCESS.has(kind)) return;
+    if (!fields) { this.#remove(kind, key); return; }
+    const cur = this.d[kind].get(key), v = cur && narrowed(cur, fields);
+    if (v) this.#save(kind, cur, Object.fromEntries((REACH[kind] || []).filter((f) => f in fields).map((f) => [f, v[f]])));
+  }
+
   // How long the feed of other instances' changes has been down, in ms (0: fine, or one instance).
   staleMs() { return this.backend.staleMs?.() || 0; }
   // Whether the database answers, as last seen (always true for SQLite). See src/readiness.js.
@@ -299,6 +403,9 @@ export class State {
   // the database has not confirmed within `ms`: the caller should not promise the visitor
   // anything that depends on it.
   async durable(ms = 5000) {
+    for (const list of [...this.marks.values()]) {
+      for (const m of list.filter((x) => x.failed)) { list.splice(list.indexOf(m), 1); this.#track(this.backend.del(m.kind, m.key), { op: 'del', kind: m.kind, key: m.key }); }
+    }
     if (!this.pending.size) return true;
     const all = Promise.all([...this.pending]).then((oks) => oks.every(Boolean));
     let t;
@@ -313,7 +420,7 @@ export class State {
     id = String(id);
     let u = this.d.users.get(id);
     if (!u) { u = { login, webauthnId: crypto.randomBytes(16).toString('base64url') }; this.#put('users', id, u); }
-    else if (login && u.login !== login) { u.login = login; this.#save('users', u); }
+    else if (login && u.login !== login) this.#save('users', u, { login });
     return u;
   }
   credentialsOf(userId) { const id = String(userId); return [...this.d.credentials.values()].filter((c) => c.userId === id); }
@@ -326,7 +433,7 @@ export class State {
     return true;
   }
   // After a sign-in with it: the authenticator's new counter.
-  usedCredential(c, counter) { c.counter = counter; c.lastUsedAt = Date.now(); this.#save('credentials', c); }
+  usedCredential(c, counter) { this.#save('credentials', c, { counter, lastUsedAt: Date.now() }); }
   removeCredential(userId, id) {
     const c = this.credential(id);
     return !!c && c.userId === String(userId) && this.#del('credentials', id);
@@ -334,7 +441,7 @@ export class State {
   renameCredential(userId, id, name) {
     const c = this.credential(id);
     if (!c || c.userId !== String(userId)) return false;
-    c.name = name; this.#save('credentials', c);
+    this.#save('credentials', c, { name });
     return true;
   }
 
@@ -351,20 +458,24 @@ export class State {
   // sensitive change, or a bootstrap session registering its first key).
   keyChecked(token) {
     const s = this.session(token);
-    if (s) { s.authAt = Date.now(); this.#save('sessions', s); }
+    if (s) this.#save('sessions', s, { authAt: Date.now() });
     return !!s;
   }
   session(token) {
     if (!token || typeof token !== 'string') return null;
-    const s = this.d.sessions.get(sha(token));
-    if (!s || s.expiresAt < Date.now()) return null;
-    if (Date.now() - s.seenAt > 3600e3) { s.seenAt = Date.now(); this.#save('sessions', s, true); }
+    const s = this.sessionByHash(sha(token));
+    if (s && Date.now() - s.seenAt > 3600e3) this.#save('sessions', s, { seenAt: Date.now() }, true);
     return s;
+  }
+  // The same by the token's hash, without counting as a visit.
+  sessionByHash(hash) {
+    const s = this.d.sessions.get(hash);
+    return s && s.expiresAt >= Date.now() ? s : null;
   }
   // A bootstrap (GitHub-only) session that has just registered a key.
   addAmr(token, method) {
     const s = this.session(token);
-    if (s && !s.amr.includes(method)) { s.amr = [...s.amr, method]; this.#save('sessions', s); }
+    if (s && !s.amr.includes(method)) this.#save('sessions', s, { amr: [...s.amr, method] });
   }
   // Sessions as the portal lists them: keyed by the first 16 hex of the token's hash.
   sessionsOf(userId) {
@@ -380,17 +491,14 @@ export class State {
   }
   hashOf(token) { return sha(token); }
   endSession(token) { return !!token && this.#del('sessions', sha(token)); }
-  endAllSessions(userId) {
-    const id = String(userId);
-    for (const [k, s] of [...this.d.sessions]) if (s.userId === id) this.#del('sessions', k);
-  }
+  endAllSessions(userId) { this.#delWhere('sessions', 'userId', String(userId)); }
   prune() {
     const now = Date.now();
-    for (const [k, s] of [...this.d.sessions]) if (s.expiresAt < now) this.#del('sessions', k);
-    for (const [k, p] of [...this.d.passes]) if (p.expiresAt < now) this.#del('passes', k);
-    for (const [k, i] of [...this.d.invites]) if (i.expiresAt < now || !this.d.members.has(i.member)) this.#del('invites', k);
-    for (const [k, a] of [...this.d.apikeys]) if (a.expiresAt && a.expiresAt < now) this.#del('apikeys', k);
-    for (const [k, e] of [...this.d.enrolls]) if (!(e.expiresAt > now)) this.#del('enrolls', k);
+    for (const [k, s] of [...this.d.sessions]) if (s.expiresAt < now) this.#remove('sessions', k, { ended: true });
+    for (const [k, p] of [...this.d.passes]) if (p.expiresAt < now) this.#remove('passes', k, { ended: true });
+    for (const [k, i] of [...this.d.invites]) if (i.expiresAt < now || !this.d.members.has(i.member)) this.#remove('invites', k, { ended: true });
+    for (const [k, a] of [...this.d.apikeys]) if (a.expiresAt && a.expiresAt < now) this.#remove('apikeys', k, { ended: true });
+    for (const [k, e] of [...this.d.enrolls]) if (!(e.expiresAt > now)) this.#remove('enrolls', k, { ended: true });
     for (const [k, e] of [...this.d.signins]) if (!(e.at > now - SIGNIN_DAYS * 86400e3)) this.#del('signins', k);
   }
 
@@ -415,12 +523,12 @@ export class State {
   signedInFrom(kind, id, address, now = Date.now()) {
     const rec = this.d[kind]?.get(String(id));
     if (!rec || !address) return false;
-    const ips = rec.ips && typeof rec.ips === 'object' ? rec.ips : (rec.ips = {});
+    let ips = { ...(rec.ips && typeof rec.ips === 'object' ? rec.ips : {}) };
     const fresh = !(address in ips) && Object.keys(ips).length > 0;
     ips[address] = now;
     const all = Object.entries(ips);
-    if (all.length > ADDRESSES_MAX) rec.ips = Object.fromEntries(all.sort((a, b) => b[1] - a[1]).slice(0, ADDRESSES_MAX));
-    this.#save(kind, rec);
+    if (all.length > ADDRESSES_MAX) ips = Object.fromEntries(all.sort((a, b) => b[1] - a[1]).slice(0, ADDRESSES_MAX));
+    this.#save(kind, rec, { ips });
     return fresh;
   }
   // When they last signed in from this address (0: never).
@@ -439,15 +547,18 @@ export class State {
   }
   pass(token) {
     if (!token || typeof token !== 'string') return null;
-    const p = this.d.passes.get(sha(token));
+    return this.passByHash(sha(token));
+  }
+  passByHash(hash) {
+    const p = this.d.passes.get(hash);
     return p && p.expiresAt > Date.now() ? p : null;
   }
   // Last seen, saved at most every ten minutes (a guest watching something makes many requests).
   touchPass(p, opened) {
     const now = Date.now(), stale = !p.seenAt || now - p.seenAt > 600e3;
-    if (opened) p.uses = (p.uses || 0) + 1;
     // A use is counted (a pass may be limited by it); a last-seen alone is low.
-    if (opened || stale) { p.seenAt = now; this.#save('passes', p, !opened); }
+    if (opened) this.#save('passes', p, { uses: (p.uses || 0) + 1, seenAt: now });
+    else if (stale) this.#save('passes', p, { seenAt: now }, true);
   }
   passesOf(userId) {
     const now = Date.now(), id = String(userId);
@@ -480,10 +591,8 @@ export class State {
   updateMember(owner, id, { name, hosts, ms }) {
     const m = this.d.members.get(id);
     if (!m || m.owner !== String(owner)) return null;
-    if (name !== undefined) m.name = name;
-    if (hosts !== undefined) m.hosts = hosts;
-    if (ms !== undefined) m.expiresAt = ms ? Date.now() + ms : null;
-    this.#save('members', m);
+    this.#save('members', m, { ...(name !== undefined ? { name } : {}), ...(hosts !== undefined ? { hosts } : {}),
+      ...(ms !== undefined ? { expiresAt: ms ? Date.now() + ms : null } : {}) });
     return m;
   }
   removeMember(owner, id) {
@@ -491,13 +600,13 @@ export class State {
     if (!m || m.owner !== String(owner)) return false;
     const uid = `m:${id}`;
     this.#del('members', id);
-    for (const [k, c] of [...this.d.credentials]) if (c.userId === uid) this.#del('credentials', k);
-    for (const [k, s] of [...this.d.sessions]) if (s.userId === uid) this.#del('sessions', k);
-    for (const [k, i] of [...this.d.invites]) if (i.member === id) this.#del('invites', k);
+    this.#delWhere('credentials', 'userId', uid);
+    this.#delWhere('sessions', 'userId', uid);
+    this.#delWhere('invites', 'member', id);
     return true;
   }
   touchMember(m) {
-    if (!m.seenAt || Date.now() - m.seenAt > 600e3) { m.seenAt = Date.now(); this.#save('members', m, true); }
+    if (!m.seenAt || Date.now() - m.seenAt > 600e3) this.#save('members', m, { seenAt: Date.now() }, true);
   }
   // One live invite per member: a new one replaces the last.
   newInvite(memberId, ms) {
@@ -566,7 +675,10 @@ export class State {
   }
   apiKey(token) {
     if (typeof token !== 'string' || !/^sph_[A-Za-z0-9_-]{43}$/.test(token)) return null;
-    const k = this.d.apikeys.get(sha(token));
+    return this.apiKeyByHash(sha(token));
+  }
+  apiKeyByHash(hash) {
+    const k = this.d.apikeys.get(hash);
     return k && (!k.expiresAt || k.expiresAt > Date.now()) ? k : null;
   }
   // Use counts (all calls, and per endpoint template such as /v1/music/playlists/{id}) are kept in
@@ -577,7 +689,7 @@ export class State {
       const u = k.usage || (k.usage = {});
       if (u[endpoint] || Object.keys(u).length < 100) u[endpoint] = (u[endpoint] || 0) + 1;
     }
-    if (!k.lastUsedAt || Date.now() - k.lastUsedAt > 60e3) { k.lastUsedAt = Date.now(); this.#save('apikeys', k, true); }
+    if (!k.lastUsedAt || Date.now() - k.lastUsedAt > 60e3) this.#save('apikeys', k, { lastUsedAt: Date.now(), uses: k.uses, ...(k.usage ? { usage: k.usage } : {}) }, true);
   }
   apiKeysOf(owner) {
     const now = Date.now(), id = String(owner);
@@ -588,9 +700,7 @@ export class State {
     const uid = String(owner), now = Date.now();
     const k = [...this.d.apikeys.values()].find((a) => a.id === id && a.owner === uid && (!a.expiresAt || a.expiresAt > now));
     if (!k) return null;
-    if (name !== undefined) k.name = name;
-    if (scopes !== undefined) k.scopes = scopes;
-    this.#save('apikeys', k);
+    this.#save('apikeys', k, { ...(name !== undefined ? { name } : {}), ...(scopes !== undefined ? { scopes } : {}) });
     return k;
   }
   endApiKey(owner, id) {
