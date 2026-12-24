@@ -47,6 +47,24 @@ test('a removal stands over another instance\'s change of the same record; of tw
   assert.deepEqual(at(map, 'apikeys k').f, { scopes: ['q'], reachAt: 2 });
 });
 
+test('the newer decision stands, also when the older one is told later', async () => {
+  const map = new Map(), a = instance('a', map), b = instance('b', map);
+  a.st.take('members m', { hosts: ['x'], reachAt: 9 });
+  await a.round(); await new Promise((r) => setTimeout(r, 5));
+  b.st.take('members m', { hosts: ['x', 'y'], reachAt: 4 });
+  for (let i = 0; i < 3; i++) { await b.round(); await a.round(); }
+  assert.equal(at(map, 'members m').f.reachAt, 9);
+  assert.equal(b.st.foreign.get('members m').fields.reachAt, 9);
+});
+
+test('an entry nobody can read (an older signing key) is taken out after a while', async () => {
+  const map = new Map(), b = instance('b', map), other = crypto.generateKeyPairSync('ed25519').privateKey;
+  dead(map, 'sessions old', { at: Date.now() - 2 * 3600e3, f: null }, other);
+  dead(map, 'sessions new', { at: Date.now(), f: null }, other);
+  await b.round();
+  assert.deepEqual([...map.keys()], ['sessions new']);
+});
+
 test('a change nobody finished is adopted once, and taken out when nothing is left to do', async () => {
   const map = new Map(), b = instance('b', map, { adoptMs: 10 });
   dead(map, 'sessions s', { at: Date.now() - 1000, f: null });

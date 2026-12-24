@@ -69,7 +69,9 @@ export function writeQueue({ attempt = (run) => run(), limits = {}, log = () => 
     const id = rec && (op === 'put' || op === 'update') ? `${op} ${rec}` : null;
     const into = id && lastOp.get(rec)?.op === op ? open.get(id) : null;
     if (into) {
-      into.value = op === 'update' ? { ...into.value, ...value } : value;
+      // An older decision of who may do what (reachAt, State.#save), sent again, goes under the newer one, not over it.
+      const old = op === 'update' && Number(value.reachAt) < Number(into.value.reachAt);
+      into.value = op !== 'update' ? value : old ? { ...value, ...into.value } : { ...into.value, ...value };
       stats.merged++;
       return new Promise((resolve, reject) => into.waiters.push({ resolve, reject }));
     }

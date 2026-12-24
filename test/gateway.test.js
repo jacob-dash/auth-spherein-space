@@ -1082,3 +1082,11 @@ test('an OAuth callback whose state has the right length in characters but not i
   assert.equal(bad.status, 400);
   await alive();
 });
+
+// Another subdomain can plant a cookie with the session's name on a narrower path; browsers send that one first.
+test('signing out ends the session that was recognised, whatever cookie comes before it', async () => {
+  const cookie = `__Secure-sphere=${'j'.repeat(43)}; __Secure-sphere=short; __Secure-sphere=${TOKENS.key}`;
+  assert.equal((await request(AUTH, '/api/me', { headers: { cookie } })).status, 200);
+  assert.equal((await request(AUTH, '/logout', { method: 'POST', body: '{}', headers: { origin: `https://${AUTH}`, 'content-type': 'application/json', cookie } })).status, 200);
+  assert.equal((await request(AUTH, '/api/me', { headers: { cookie: `__Secure-sphere=${TOKENS.key}` } })).status, 401);
+});

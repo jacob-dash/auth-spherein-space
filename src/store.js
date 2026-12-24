@@ -197,7 +197,7 @@ function narrowed(value, fields) {
 }
 
 const TOKEN = /^[A-Za-z0-9_-]{40,60}$/;
-const UNHEARD_MAX = 1000;   // writes waiting, past which an unknown session is not taken on
+const UNHEARD_MAX = 1000;   // writes waiting, or unknown sessions in a minute, past which one more is not taken on
 
 export class State {
   // The store for this process: PostgreSQL when SPHERE_AUTH_DATABASE_URL is set, else state.db.
@@ -237,6 +237,7 @@ export class State {
     this.pending = new Set();
     this.marks = new Map();     // "kind key" -> this instance's changes the database has not confirmed yet, oldest first
     this.foreign = new Map();   // "kind key" -> { kind, key, fields|null }: another instance's (src/access-share.js)
+    this.unheard = { minute: 0, n: 0 };   // unknown sessions ended this minute (#removeUnheard)
     this.onTaken = null;        // set by src/access-share.js: something was added to `taken`
     this.taken = new Map();     // "kind key" -> { kind, key, fields|null }: access taken away here, for the other instances
     this.onAccess = () => {};   // called after any change to who may do what (src/live.js looks at open connections again)
@@ -340,7 +341,9 @@ export class State {
   // False when too much is waiting already: anyone can send made-up tokens, and each one waits in memory.
   #removeUnheard(kind, key) {
     if (!this.backend.shared || !this.backend.take) return true;
-    if ((this.backend.queue?.().waiting || 0) >= UNHEARD_MAX) return false;
+    const minute = Math.floor(Date.now() / 60e3);
+    if (this.unheard.minute !== minute) this.unheard = { minute, n: 0 };
+    if ((this.backend.queue?.().waiting || 0) >= UNHEARD_MAX || ++this.unheard.n > UNHEARD_MAX) return false;
     let told = false;
     const tell = () => { if (!told) { told = true; this.#took(kind, key, null); } };
     const late = setTimeout(tell, 1000);

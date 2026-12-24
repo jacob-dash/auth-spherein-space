@@ -1360,6 +1360,7 @@ async function apiKeyApi(req, res, s, action) {
   return json(res, 404, { error: 'Not found' });
 }
 
+const UNKNOWN_ENDED_MAX = 40;   // sessions this instance does not know, "signed out" per address in ten minutes
 async function portal(req, res, url) {
   const p = url.pathname;
   if (STATIC[p]) {
@@ -1433,8 +1434,15 @@ async function portal(req, res, url) {
       : redirect(res, `/login?rd=${encodeURIComponent(`${ORIGIN}/link${url.search}`)}`);
   }
   if (p === '/logout' && req.method === 'POST') {
-    // Whether or not this instance knows the session: it may not have heard of it yet, and "signed out" must be true.
-    if (!state.endSession(cookies(req)[SESSION], { unheard: true })) throw new Busy('too many writes waiting to end a session');
+    // Every session the browser sent, not only the first (cookieValues), and also one this instance does not know: it
+    // may not have heard of it yet, and "signed out" must be true. Unknown ones are counted: anyone can make them up.
+    let refused = false;
+    for (const v of cookieValues(req, SESSION)) {
+      if (state.endSession(v)) continue;
+      if (await limits.hit(`unheard:${addrKey(req)}`, 600e3) > UNKNOWN_ENDED_MAX) refused = true;
+      else if (!state.endSession(v, { unheard: true })) throw new Busy('too many writes waiting to end a session');
+    }
+    if (refused && !s && !ms) return json(res, 429, { error: 'Too many tries from here. Wait a few minutes.' });
     if (s) log(`signed out ${s.login}`);
     if (ms) log(`member ${ms.member.id} signed out`);
     await settled('sign-out');
