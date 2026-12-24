@@ -1143,7 +1143,7 @@ function stillAllowed(v, host) {
 }
 // Keeps an answer (or an upgraded socket) only as long as `still()` says so. `t`: noted in the request log.
 function holdOpen(stream, still, t) {
-  stream.once('close', live.hold(still, () => { t.accessEnded = true; stream.destroy(); }));
+  live.holdStream(stream, still, () => { t.accessEnded = true; });
 }
 
 // A guest link for several apps opens here first: one button per app, each leaving that
@@ -1416,8 +1416,10 @@ async function portal(req, res, url) {
       : redirect(res, `/login?rd=${encodeURIComponent(`${ORIGIN}/link${url.search}`)}`);
   }
   if (p === '/logout' && req.method === 'POST') {
-    if (s) { state.endSession(s.token); log(`signed out ${s.login}`); }
-    if (ms) { state.endSession(ms.token); log(`member ${ms.member.id} signed out`); }
+    // Whether or not this instance knows the session: it may not have heard of it yet, and "signed out" must be true.
+    if (!state.endSession(cookies(req)[SESSION], { unheard: true })) throw new Busy('too many writes waiting to end a session');
+    if (s) log(`signed out ${s.login}`);
+    if (ms) log(`member ${ms.member.id} signed out`);
     await settled('sign-out');
     setCookie(res, SESSION, '', { maxAge: 0, domain: DOMAIN });
     return json(res, 200, { ok: true });
@@ -1885,8 +1887,10 @@ const server = http.createServer(async (req, res) => {
     if (host === AUTH) { t.outcome = 'portal'; return await portal(req, res, url); }
     if (api && host === API) {
       t.outcome = 'api';
-      // A call still being answered (a translation can take minutes) ends with its key.
-      t.onKey = (hash) => holdOpen(res, () => { const k = state.apiKeyByHash(hash); return !!k && C.allowed.has(k.owner); }, t);
+      // A call still being answered (a translation can take minutes) ends with its key, or with a scope it runs under.
+      const needs = new Set();
+      t.onScope = (scope) => needs.add(scope);
+      t.onKey = (hash) => holdOpen(res, () => { const k = state.apiKeyByHash(hash); return !!k && C.allowed.has(k.owner) && [...needs].every((x) => k.scopes.includes(x)); }, t);
       return await api.handle(req, res, url, t);
     }
     const sitecfg = cfg.sites.get(host);

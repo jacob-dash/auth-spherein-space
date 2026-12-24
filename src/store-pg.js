@@ -102,7 +102,11 @@ export async function openPostgres(url, { log = () => {}, onChange = () => {}, o
   // Only a record that is still there: a "last seen" must not bring back one another instance removed. And only the
   // fields that changed: this instance's copy of the rest may be older than what another one wrote meanwhile (a scope
   // or an app taken away), and writing it back would undo that.
-  const UPD = `WITH w AS (UPDATE sphere_state SET value = value || $3::jsonb, updated_at = now() WHERE kind = $1 AND key = $2 RETURNING 1)
+  // What someone may reach carries the time it was decided (`reachAt`, State.#save): a change that waited in a queue
+  // while another instance decided again leaves the newer decision alone.
+  const UPD = `WITH w AS (UPDATE sphere_state SET value = value || CASE
+      WHEN $3::jsonb ? 'reachAt' AND COALESCE((value->>'reachAt')::numeric, 0) > ($3::jsonb->>'reachAt')::numeric
+      THEN $3::jsonb - ARRAY['hosts', 'scopes', 'expiresAt', 'reachAt'] ELSE $3::jsonb END, updated_at = now() WHERE kind = $1 AND key = $2 RETURNING 1)
     SELECT (SELECT count(*) FROM w)::int AS n, CASE WHEN EXISTS (SELECT 1 FROM w) THEN pg_notify($4, $5) END`;
 
   // Only if no such record exists / only if it is still there: true for the one instance that did it.
@@ -113,7 +117,9 @@ export async function openPostgres(url, { log = () => {}, onChange = () => {}, o
     SELECT (SELECT count(*) FROM w)::int AS n, CASE WHEN EXISTS (SELECT 1 FROM w) THEN pg_notify($3, $4) END`;
 
   // Every record of a kind whose field has this value (all sessions of a user), known here or not. One notice per record.
-  const DELW = `WITH w AS (DELETE FROM sphere_state WHERE kind = $1 AND value->>($2::text) = $3 RETURNING key)
+  // $6: only those made until then (null: all). It may run long after it was asked for.
+  const DELW = `WITH w AS (DELETE FROM sphere_state WHERE kind = $1 AND value->>($2::text) = $3
+      AND ($6::numeric IS NULL OR COALESCE((value->>'createdAt')::numeric, 0) <= $6::numeric) RETURNING key)
     SELECT key, pg_notify($4, json_build_object('o', $5::text, 'k', $1::text, 'key', key)::text) FROM w`;
 
   // Reads that are running, each with the records our own writes changed meanwhile.
@@ -231,8 +237,8 @@ export async function openPostgres(url, { log = () => {}, onChange = () => {}, o
     put: (kind, key, value) => queued((v) => write(PUT, [kind, key, JSON.stringify(v), CHANNEL, note(kind, key)], kind, key),
       { op: 'put', kind, key, value }),
     del: (kind, key) => queued(() => write(DEL, [kind, key, CHANNEL, note(kind, key)], kind, key), { op: 'del', kind, key }),
-    delWhere: (kind, field, value) => queued(async () => {
-      const keys = (await pool.query(DELW, [kind, field, String(value), CHANNEL, origin])).rows.map((r) => r.key);
+    delWhere: (kind, field, value, until = null) => queued(async () => {
+      const keys = (await pool.query(DELW, [kind, field, String(value), CHANNEL, origin, until])).rows.map((r) => r.key);
       for (const key of keys) landed(kind, key);
       return keys;
     }, { op: 'del' }),

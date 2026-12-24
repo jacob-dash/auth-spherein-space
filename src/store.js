@@ -180,14 +180,24 @@ const KEY = new WeakMap();
 // The kinds that let someone in, and the fields of them that say how far.
 const ACCESS = new Set(['credentials', 'sessions', 'passes', 'members', 'invites', 'apikeys', 'enrolls']);
 const REACH = { members: ['hosts', 'expiresAt'], apikeys: ['scopes'] };
+// Every change of reach carries when it was decided (`reachAt`, always later than the one it replaces), so one that
+// arrives late (it waited in a queue, or in Redis) is known to be old and does not undo a newer decision.
+const isReach = (kind, fields) => (REACH[kind] || []).some((f) => f in fields);
+const older = (fields, value) => (Number(fields.reachAt) || 0) < (Number(value.reachAt) || 0);
+const withoutReach = (kind, fields) => Object.fromEntries(Object.entries(fields).filter(([f]) => f !== 'reachAt' && !REACH[kind].includes(f)));
 // A record with no more reach than `fields` allow (never more than it had). null: removed.
 function narrowed(value, fields) {
   if (!value || !fields) return null;
+  if (older(fields, value)) return value;
   const v = { ...value };
+  if (fields.reachAt) v.reachAt = fields.reachAt;
   for (const f of ['hosts', 'scopes']) if (Array.isArray(fields[f]) && Array.isArray(v[f])) v[f] = v[f].filter((x) => fields[f].includes(x));
   if (Number(fields.expiresAt) > 0) v.expiresAt = v.expiresAt ? Math.min(v.expiresAt, fields.expiresAt) : fields.expiresAt;
   return v;
 }
+
+const TOKEN = /^[A-Za-z0-9_-]{40,60}$/;
+const UNHEARD_MAX = 1000;   // writes waiting, past which an unknown session is not taken on
 
 export class State {
   // The store for this process: PostgreSQL when SPHERE_AUTH_DATABASE_URL is set, else state.db.
@@ -266,7 +276,7 @@ export class State {
     for (const m of this.marks.get(id) || []) {
       if (m.op === 'put') v = m.value;
       else if (m.op === 'del') v = null;
-      else if (v) Object.assign(v, m.fields);
+      else if (v) Object.assign(v, isReach(kind, m.fields) && older(m.fields, v) ? withoutReach(kind, m.fields) : m.fields);
     }
     const f = this.foreign.get(id);
     return f && v ? narrowed(v, f.fields) : v;
@@ -299,7 +309,8 @@ export class State {
       this.log(`store write failed (${mark.kind}): ${e?.message || e}`);
       // A removal that failed stays one here, and durable() sends it again: asked a second time, the
       // record is no longer in memory, and nothing else would ever remove it from the database.
-      if (mark.op === 'del') mark.failed = true; else drop();
+      // The same for a change of reach (a full queue refuses one).
+      if (mark.op === 'del' || (mark.op === 'patch' && isReach(mark.kind, mark.fields))) mark.failed = true; else drop();
       return false;
     }));
   }
@@ -324,6 +335,20 @@ export class State {
     if (!ended) this.#took(kind, key, null);
     this.onAccess();
   }
+  // Ends a record this instance does not know: it may only not have heard of it yet. Nobody is told unless there was
+  // one, or the database does not say soon (then the others hear it through Redis at once, and it is written later).
+  // False when too much is waiting already: anyone can send made-up tokens, and each one waits in memory.
+  #removeUnheard(kind, key) {
+    if (!this.backend.shared || !this.backend.take) return true;
+    if ((this.backend.queue?.().waiting || 0) >= UNHEARD_MAX) return false;
+    let told = false;
+    const tell = () => { if (!told) { told = true; this.#took(kind, key, null); } };
+    const late = setTimeout(tell, 1000);
+    late.unref();
+    if (this.staleMs()) tell();
+    this.#track(this.backend.take(kind, key).then((found) => { if (found) tell(); return true; }).finally(() => clearTimeout(late)), { op: 'del', kind, key });
+    return true;
+  }
   #took(kind, key, fields) {
     if (!this.onTaken) return;
     this.taken.set(`${kind} ${key}`, { kind, key, fields });
@@ -331,10 +356,11 @@ export class State {
   }
   // Every record of a kind whose field has this value. The ones known here go one by one (they stay
   // removed whatever is read meanwhile); the database then finds those this instance has not heard of.
-  #delWhere(kind, field, value) {
+  // until: only the ones made until then, for a removal that new ones may follow while it waits.
+  #delWhere(kind, field, value, until) {
     for (const [k, v] of [...this.d[kind]]) if (v[field] === value) this.#del(kind, k);
     if (!this.backend.delWhere) return;
-    this.#pend(this.backend.delWhere(kind, field, value).then((keys) => {
+    this.#pend(this.backend.delWhere(kind, field, value, until).then((keys) => {
       for (const k of keys) { this.d[kind].delete(k); this.#took(kind, k, null); }
       if (keys.length) this.onAccess();
       return true;
@@ -348,14 +374,14 @@ export class State {
   #save(kind, value, fields, low = false) {
     const key = KEY.get(value), cur = key === undefined ? undefined : this.d[kind].get(key);
     if (!cur) return;
+    if (isReach(kind, fields) && !fields.reachAt) fields = { ...fields, reachAt: Math.max(Date.now(), (Number(cur.reachAt) || 0) + 1) };
     const r = this.backend.update(kind, key, fields, low ? { low } : undefined);
     Object.assign(cur, fields);
     if (value !== cur) Object.assign(value, fields);   // the caller's copy, if the record was read again since
     const gone = () => { if (this.d[kind].get(key) === cur) { this.d[kind].delete(key); this.onAccess(); } };
     this.#track(r, { op: 'patch', kind, key, fields, low }, gone);
-    const reach = (REACH[kind] || []).filter((f) => f in fields);
-    if (!reach.length) return;
-    this.#took(kind, key, Object.fromEntries((REACH[kind]).map((f) => [f, cur[f]])));
+    if (!isReach(kind, fields)) return;
+    this.#took(kind, key, Object.fromEntries([...REACH[kind], 'reachAt'].map((f) => [f, cur[f]])));
     this.onAccess();
   }
 
@@ -364,7 +390,7 @@ export class State {
   takeTaken() { const t = this.taken; this.taken = new Map(); return t; }
   // Whether the database still has to confirm a removal or a change of reach of this record.
   waiting(id) {
-    return (this.marks.get(id) || []).some((m) => m.op === 'del' || (m.op === 'patch' && (REACH[m.kind] || []).some((f) => f in m.fields)));
+    return (this.marks.get(id) || []).some((m) => m.op === 'del' || (m.op === 'patch' && isReach(m.kind, m.fields)));
   }
   // What the other instances took away, all of it each time. pending: not in the database yet, so it is laid
   // over whatever is read there until it is. done: the database has it, and this instance hears of it from
@@ -387,12 +413,26 @@ export class State {
     for (const [id, e] of old) if (e.fields && !(this.foreign.has(id) && same(id, this.foreign.get(id)))) this.backend.refresh?.(e.kind, e.key);
     if (changed) this.onAccess();
   }
-  // Writes another instance's removal from here (it died, or its database connection did).
+  // Writes another instance's removal from here (it died, or its database connection did). True: it is this
+  // instance's own change from now on (told and written like one); false: there is nothing left to do.
   adopt({ kind, key, fields }) {
-    if (!ACCESS.has(kind)) return;
-    if (!fields) { this.#remove(kind, key); return; }
-    const cur = this.d[kind].get(key), v = cur && narrowed(cur, fields);
-    if (v) this.#save(kind, cur, Object.fromEntries((REACH[kind] || []).filter((f) => f in fields).map((f) => [f, v[f]])));
+    if (!ACCESS.has(kind)) return false;
+    if (!fields) { this.#remove(kind, key); return true; }
+    const cur = this.d[kind].get(key);
+    if (!cur || !REACH[kind] || older(fields, cur)) return false;
+    const v = narrowed(cur, fields);
+    this.#save(kind, cur, { ...Object.fromEntries(REACH[kind].filter((f) => f in fields).map((f) => [f, v[f]])), reachAt: Number(fields.reachAt) || Date.now() });
+    return true;
+  }
+  // What the database refused, asked again.
+  retryFailed() {
+    for (const list of [...this.marks.values()]) {
+      for (const m of list.filter((x) => x.failed)) {
+        list.splice(list.indexOf(m), 1);
+        const { op, kind, key, fields } = m;
+        this.#track(op === 'del' ? this.backend.del(kind, key) : this.backend.update(kind, key, fields), op === 'del' ? { op, kind, key } : { op, kind, key, fields });
+      }
+    }
   }
 
   // How long the feed of other instances' changes has been down, in ms (0: fine, or one instance).
@@ -403,9 +443,7 @@ export class State {
   // the database has not confirmed within `ms`: the caller should not promise the visitor
   // anything that depends on it.
   async durable(ms = 5000) {
-    for (const list of [...this.marks.values()]) {
-      for (const m of list.filter((x) => x.failed)) { list.splice(list.indexOf(m), 1); this.#track(this.backend.del(m.kind, m.key), { op: 'del', kind: m.kind, key: m.key }); }
-    }
+    this.retryFailed();
     if (!this.pending.size) return true;
     const all = Promise.all([...this.pending]).then((oks) => oks.every(Boolean));
     let t;
@@ -490,8 +528,14 @@ export class State {
     return false;
   }
   hashOf(token) { return sha(token); }
-  endSession(token) { return !!token && this.#del('sessions', sha(token)); }
-  endAllSessions(userId) { this.#delWhere('sessions', 'userId', String(userId)); }
+  // unheard: also one this instance does not know; then false means only "could not be taken on".
+  endSession(token, { unheard = false } = {}) {
+    if (unheard && !(typeof token === 'string' && TOKEN.test(token))) return true;   // never one of ours
+    if (!token) return false;
+    const key = sha(token);
+    return this.#del('sessions', key) || (unheard && this.#removeUnheard('sessions', key));
+  }
+  endAllSessions(userId) { this.#delWhere('sessions', 'userId', String(userId), Date.now()); }
   prune() {
     const now = Date.now();
     for (const [k, s] of [...this.d.sessions]) if (s.expiresAt < now) this.#remove('sessions', k, { ended: true });

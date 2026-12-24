@@ -31,6 +31,7 @@ from __future__ import annotations
 import datetime as _dt
 import gzip
 import json
+import math
 import os
 import re
 import sqlite3
@@ -165,7 +166,8 @@ def request_line(method, route, status, ms, traceparent=None) -> str:
     status = int(status) if isinstance(status, int) and 100 <= status <= 599 else "-"
     trace = _TRACE.match(str(traceparent or ""))
     tail = f" trace_id={trace.group(1)}" if trace and trace.group(1).strip("0") else ""
-    return f"request {method} {path or '-'} {status} {max(0, int(ms or 0))}ms{tail}"
+    ms = max(0, int(ms)) if isinstance(ms, (int, float)) and math.isfinite(ms) else 0
+    return f"request {method} {path or '-'} {status} {ms}ms{tail}"
 
 
 def now_ms() -> int:

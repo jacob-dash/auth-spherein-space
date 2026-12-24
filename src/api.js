@@ -566,13 +566,15 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
   // counted toward the key's limit (an MCP call counts once, however it is answered).
   // A write (route.method POST) also needs the "write" scope, and its body is read only once the key
   // has passed every check: `body` reads it (up to the route's maxBody) and run gets it as a Buffer.
-  async function execute(k, route, url, { counted = null, body = null } = {}) {
+  async function execute(k, route, url, trace, { counted = null, body = null } = {}) {
     if (route.scope && !k.scopes.includes(route.scope)) return { status: 403, error: ['missing_scope', `This key lacks the "${route.scope}" scope.`], headers: {} };
     const write = route.method === 'POST';
     if (write && (!body || counted)) return { status: 405, error: ['method_not_allowed', 'A change is made with POST, never through MCP.'], headers: {} };
     if (write && !k.scopes.includes('write')) {
       return { status: 403, error: ['not_write_key', `This key cannot make changes: it needs the "write" scope as well as "${route.scope}".`], headers: {} };
     }
+    if (route.scope) trace?.onScope?.(route.scope);
+    if (write) trace?.onScope?.('write');
     const extra = route.bucket || (route.web ? 'web' : null);
     const lim = counted || await rate(k, 'all'), wlim = extra ? await rate(k, extra) : null;
     const use = wlim && (wlim.over || wlim.remaining < lim.remaining) ? wlim : lim;
@@ -682,7 +684,7 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
         for (const [name, v] of Object.entries(args)) if (!t.path.includes(name) && v !== undefined && v !== null) u.searchParams.set(name, Array.isArray(v) ? v.join(',') : String(v));
         const route = resolve(u.pathname);
         if (!route) return json(res, 200, rpcError(msg.id, -32602, 'No such endpoint.'), rl);
-        const r = await execute(k, route, u, { counted: lim });
+        const r = await execute(k, route, u, trace, { counted: lim });
         const result = r.error
           ? { content: [{ type: 'text', text: JSON.stringify({ error: { code: r.error[0], message: r.error[1] } }) }], isError: true }
           : { content: [{ type: 'text', text: JSON.stringify(r.body) }], structuredContent: r.body };
@@ -705,7 +707,7 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
       }
       const a = await authorize(req, trace);
       if (a.error) return fail(res, a.error[0], a.error[1], a.error[2], a.error[3]);
-      return answer(req, res, url, await execute(a.k, w, url, { body: (max) => readBody(req, max) }));
+      return answer(req, res, url, await execute(a.k, w, url, trace, { body: (max) => readBody(req, max) }));
     }
     if (req.method !== 'GET' && req.method !== 'HEAD') return fail(res, 405, 'method_not_allowed', 'Only GET, and POST to /mcp and the few write endpoints.', { allow: 'GET, HEAD, POST, OPTIONS' });
     if (!resolve(p) && resolve(p, 'POST')) return fail(res, 405, 'method_not_allowed', 'This endpoint makes a change: POST, with a key that has the "write" scope.', { allow: 'POST, OPTIONS' });
@@ -721,7 +723,7 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
     if (!route) return fail(res, 404, 'not_found', 'No such endpoint. See /openapi.json.');
     const a = await authorize(req, trace);
     if (a.error) return fail(res, a.error[0], a.error[1], a.error[2], a.error[3]);
-    return answer(req, res, url, await execute(a.k, route, url));
+    return answer(req, res, url, await execute(a.k, route, url, trace));
   }
   function trafficFor(id) {
     const a = new Float64Array(WIDTH), from = Math.floor((Date.now() - DAY) / SLOT);

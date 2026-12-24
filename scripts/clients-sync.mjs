@@ -25,12 +25,12 @@ if ((mode !== '--check' && mode !== '--write') || (process.argv.length > 3 && !o
 const COMMENT = { '.py': '#', '.mjs': '//', '.js': '//', '.cjs': '//', '.rs': '//', '.css': ['/*', ' */'] };
 const lf = (s) => s.replace(/\r\n/g, '\n');
 
-export function vendored(file) {
+export function vendored(file, text = fs.readFileSync(path.join(clients, file), 'utf8')) {
   const c = COMMENT[path.extname(file)];
   if (!c) throw new Error(`no comment style for ${file}`);
   const [open, close = ''] = Array.isArray(c) ? c : [c];
   const header = `${open} Generated from auth-spherein-space/clients/${file}. Do not edit in place: change the canonical file and run npm run clients:sync there.${close}\n`;
-  return header + lf(fs.readFileSync(path.join(clients, file), 'utf8'));
+  return header + lf(text);
 }
 
 const { consumers: every } = JSON.parse(fs.readFileSync(path.join(clients, 'consumers.json'), 'utf8'));
@@ -41,6 +41,10 @@ const uncommitted = (file) => {
   const r = spawnSync('git', ['status', '--porcelain', '--', path.basename(file)], { cwd: path.dirname(file), encoding: 'utf8', windowsHide: true });
   return r.status === 0 && r.stdout.trim() !== '';
 };
+// What an earlier sync wrote (one of the canonical file's last versions), not yet committed there: nobody's work.
+const git = (...args) => spawnSync('git', args, { cwd: repo, encoding: 'utf8', windowsHide: true, maxBuffer: 1 << 26 }).stdout || '';
+const synced = (file, have) => git('log', '-n', '20', '--format=%H', '--', `clients/${file}`).split('\n').filter(Boolean)
+  .some((c) => vendored(file, git('show', `${c}:clients/${file}`)) === have);
 let drift = 0, busy = 0;
 for (const { file, dest } of consumers) {
   const want = vendored(file);
@@ -49,7 +53,7 @@ for (const { file, dest } of consumers) {
   try { have = lf(fs.readFileSync(target, 'utf8')); } catch { /* missing */ }
   if (have === want) continue;
   if (mode === '--write') {
-    if (have !== null && uncommitted(target)) { busy++; console.log(`left alone, it has uncommitted changes: ${dest}`); continue; }
+    if (have !== null && uncommitted(target) && !synced(file, have)) { busy++; console.log(`left alone, it has uncommitted changes: ${dest}`); continue; }
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, want);
     console.log(`wrote ${dest}`);
