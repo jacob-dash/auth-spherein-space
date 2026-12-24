@@ -55,6 +55,7 @@ test('no URL makes the classifier slow', () => {
     'the same, encoded twice': '/?q=union' + '%252f%252a%252a%252f'.repeat(26),
     'a header-sized run of comments': '/?q=union' + '/**/'.repeat(long / 4),
     'unions inside a comment that never ends': '/?q=' + 'union/*'.repeat(long / 7),
+    'MySQL comments that never end': '/?q=union' + '/*!1'.repeat(long / 4),
     'comments that never end': '/?q=union' + '/*'.repeat(long / 2),
     'a header-sized run of spaces after union': '/?q=union' + '+'.repeat(long),
     'spaces after a quote': "/?q='" + '+'.repeat(long),
@@ -70,7 +71,7 @@ test('no URL makes the classifier slow', () => {
     assert.ok(ms < 250, `${what}: ${Math.round(ms)} ms`);
   }
   // What the pattern is for still matches.
-  for (const url of ['/?q=1 union/**/select 1', '/?q=1%20UNION%20/*x*/%20ALL%20SELECT%201', '/?q=union/**//**/select', '/?q=union/*a*b*/select', '/?q=union/***/select', '/?q=union/*/**/select', '/?q=/**/union/**/select/*', '/?q=1/*!50000union select*/', "/?q=/*'or 1=1*/"]) {
+  for (const url of ['/?q=1 union/**/select 1', '/?q=1%20UNION%20/*x*/%20ALL%20SELECT%201', '/?q=union/**//**/select', '/?q=union/*a*b*/select', '/?q=union/***/select', '/?q=union/*/**/select', '/?q=/**/union/**/select/*', '/?q=1/*!50000union select*/', '/?q=1 union/*!50000select*/ 1', '/?q=/*!union*/ /*!select*/', "/?q=/*'or 1=1*/"]) {
     assert.equal(classifyUrl(url), 'injection', url);
   }
 });
