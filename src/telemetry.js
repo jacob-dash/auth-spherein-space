@@ -227,6 +227,7 @@ export function finish(req, { host, secret, device, websocket = false, status, b
     'sphere.websocket': websocket || undefined,
     // The attack pattern the full URL (query too) matches, by name only (src/threats.js); signed-out only.
     'sphere.threat': t.auth === 'none' ? classifyUrl(req.url) : undefined,
+    'sphere.access_ended': t.accessEnded,   // cut because the visitor's access ended (src/live.js)
     'error.type': t.error || (aborted ? 'client_abort' : undefined),
   };
   for (const fn of listeners) { try { fn(ev); } catch (e) { log(`request log listener: ${e.message}`); } }

@@ -70,6 +70,8 @@ import { SCOPES, createApi } from './api.js';
 import { createAnubis } from './anubis.js';
 import { createSecurity, crossSiteFetch, plain } from './security.js';
 import { buildConfig, describeDiff, diffConfig, revOf, watchConfig } from './config.js';
+import { createAccessShare } from './access-share.js';
+import { createLive } from './live.js';
 import { createPeerCheck } from './peers.js';
 import { createProbe } from './probe.js';
 import { portalReadiness, STALE_MS } from './readiness.js';
@@ -111,6 +113,12 @@ const errors = createErrors({ app: 'auth', store: state.backend.query ? pgStore(
 errors.start();
 // What lasts minutes (sign-in flows, device codes) and the rate-limit counters: src/shared.js.
 const { shared, limits } = await openShared({ log });
+// Open websockets, streams and downloads, cut when the access they were opened with ends (src/live.js).
+const live = createLive({ log });
+state.onAccess = live.kick;
+// What is taken away here, told to the other instances through Redis too (src/access-share.js).
+const accessShare = shared.remote ? createAccessShare({ state, shared, log, instance: crypto.randomBytes(8).toString('hex') }) : null;
+await accessShare?.round();   // what was taken away while this instance was not running
 // The store could not take or confirm something a sign-in depends on: the visitor gets a 503
 // and tries again, never a half-made sign-in.
 class Busy extends Error {
@@ -337,7 +345,7 @@ function memberOn(req, host, sitecfg) {
   const ms = memberOf(req);
   if (!ms || !ms.member.hosts.includes(host)) return null;
   state.touchMember(ms.member);
-  return { userId: ms.member.owner, login: 'guest', amr: ['guest', 'member'], member: ms.member.id };
+  return { userId: ms.member.owner, login: 'guest', amr: ['guest', 'member'], member: ms.member.id, token: ms.token };
 }
 // Sites a member may open right now (shareable, not hidden).
 const memberSites = (m) => m.hosts.map((h) => C.sites.get(h)).filter((x) => x && x.guests && !x.hidden);
@@ -1113,7 +1121,29 @@ function guestOf(req, host, sitecfg) {
   const p = state.pass(cookies(req)[PASS]);
   if (!p || !p.hosts.includes(host) || !C.allowed.has(p.userId)) return null;
   state.touchPass(p, false);
-  return { userId: p.userId, login: 'guest', amr: ['guest'], guest: p.id };
+  return { userId: p.userId, login: 'guest', amr: ['guest'], guest: p.id, token: cookies(req)[PASS] };
+}
+// Whether the visitor a request was let in as may still be on this site: the checks of sessionOf, memberOn,
+// guestOf and amrOk again, on the records and the config as they are now. A closure over the token's hash.
+function stillAllowed(v, host) {
+  const hash = state.hashOf(v.token), { member, guest } = v;
+  return () => {
+    const sitecfg = C.sites.get(host);
+    if (!sitecfg) return false;
+    if (guest) {
+      const p = state.passByHash(hash);
+      return !!p && !!sitecfg.guests && p.hosts.includes(host) && C.allowed.has(p.userId) && amrOk(sitecfg, { amr: ['guest'] });
+    }
+    const s = state.sessionByHash(hash);
+    if (!s) return false;
+    if (!member) return C.allowed.has(s.userId) && amrOk(sitecfg, s);
+    const m = s.userId === `m:${member}` ? state.member(member) : null;
+    return !!m && !!sitecfg.guests && m.hosts.includes(host) && C.allowed.has(m.owner) && amrOk(sitecfg, { amr: ['guest', 'member'] });
+  };
+}
+// Keeps an answer (or an upgraded socket) only as long as `still()` says so. `t`: noted in the request log.
+function holdOpen(stream, still, t) {
+  stream.once('close', live.hold(still, () => { t.accessEnded = true; stream.destroy(); }));
 }
 
 // A guest link for several apps opens here first: one button per app, each leaving that
@@ -1683,6 +1713,8 @@ function site(req, res, url, host, sitecfg) {
   const wp = wallPath(req);
   const edgeCache = sitecfg.mode === 'public' || (!s && (sitecfg.mode === 'sso' || (wp !== null && sitecfg.open.has(wp))));
   t.outcome = 'proxy';
+  // An answer made for someone ends with their access too: an event stream or a download can last for hours.
+  if (s && sitecfg.mode !== 'public') holdOpen(res, stillAllowed(s, host), t);
   proxyHttp(req, res, sitecfg.upstream, siteHeaders(req, sitecfg, s), (h) => siteResponse(h, edgeCache, t.traceId), t,
     (status) => siteDownPage(req, sitecfg, status, t.traceId));
 }
@@ -1805,6 +1837,7 @@ async function reloadOnce() {
   // The swap: nothing awaited from here to the end.
   C = next;
   commitApi?.();
+  live.kick();
   for (const h of [...d.changed, ...d.removed]) { probe.forget(h); icons.delete(h); }
   Object.assign(configState, { loadedAt: Date.now(), rev, error: null, needsRestart: next.needsRestart });
   for (const n of next.notes) log(n);
@@ -1850,7 +1883,12 @@ const server = http.createServer(async (req, res) => {
   try {
     if (cfg.anubis?.hosts.has(host) && await anubisGate(req, res, url, host, t, cfg)) return;
     if (host === AUTH) { t.outcome = 'portal'; return await portal(req, res, url); }
-    if (api && host === API) { t.outcome = 'api'; return await api.handle(req, res, url, t); }
+    if (api && host === API) {
+      t.outcome = 'api';
+      // A call still being answered (a translation can take minutes) ends with its key.
+      t.onKey = (hash) => holdOpen(res, () => { const k = state.apiKeyByHash(hash); return !!k && C.allowed.has(k.owner); }, t);
+      return await api.handle(req, res, url, t);
+    }
     const sitecfg = cfg.sites.get(host);
     if (sitecfg) return await site(req, res, url, host, sitecfg);
     t.outcome = 'unknown_host';
@@ -1913,6 +1951,8 @@ server.on('upgrade', async (req, socket, head) => {
       return;
     }
     t.outcome = 'proxy';
+    // From here on, so access that ends while the site is still answering the upgrade counts too.
+    if (s && sitecfg.mode !== 'public') holdOpen(socket, stillAllowed(s, host), t);
     proxyUpgrade(req, socket, head, sitecfg.upstream, siteHeaders(req, sitecfg, s), (h) => siteResponse(h, true, t.traceId), t);
   } catch (e) {
     t.error = 'gateway_error';
@@ -1968,9 +2008,12 @@ const drain = createDrain({ server, log, tunnels: openTunnels, closeTunnels,
   finish: async () => {
     configWatch.close();
     peers?.stop();
+    live.stop();
+    // Beside the rest: a Redis that is away must not use up the time the queued database writes need.
+    const told = Promise.resolve(accessShare?.stop()).catch(() => {});
     await api?.flush?.();
     await errors.close();
-    await Promise.allSettled([state.close(), shared.close()]);
+    await Promise.allSettled([state.close(), told.then(() => shared.close())]);
   } });
 for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => drain.start(sig));
 server.listen(C.port, BIND, () => log(`sphere-auth on ${BIND}:${C.port} (data: ${DATA_DIR}, store: ${state.backend.name}, shared: ${shared.remote ? 'redis' : 'memory'}, GitHub ${github() ? 'ready' : 'NOT set up'}, Discord ${discordReady() ? 'ready' : 'off'})`));

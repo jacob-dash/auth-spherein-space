@@ -81,6 +81,10 @@ export async function redisShared(url, { log = () => {}, prefix = 'sphere:' } = 
     async del(key) { await r.del(key); },
     async take(key) { const v = await r.getdel(key); return v == null ? null : JSON.parse(v); },
     async hit(key, windowMs) { return Number(await r.sphereHit(key, Math.ceil(windowMs))); },
+    // A map of small texts under one key (src/access-share.js).
+    async mapSet(key, field, text) { await r.hset(key, field, text); },
+    async mapDel(key, field) { await r.hdel(key, field); },
+    async mapAll(key) { return await r.hgetall(key); },
     async count(key) { return Number(await r.get(key)) || 0; },
     async left(key) { return Math.max(0, Number(await r.pttl(key)) || 0); },
     async reset(key) { await r.del(key); },

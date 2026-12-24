@@ -559,7 +559,7 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
       return { error: [401, token ? 'bad_key' : 'no_key', token ? 'That API key is not valid, has expired or was revoked.'
         : `Send an API key: Authorization: Bearer <key>. Keys are made at ${authOrigin}.`, { 'www-authenticate': 'Bearer realm="api"' }] };
     }
-    if (trace) trace.auth = 'apikey';
+    if (trace) { trace.auth = 'apikey'; trace.onKey?.(state.hashOf(token)); }
     return { k };
   }
   // Runs one route for a key: scope, rate limits, use count. `counted`: the request was already

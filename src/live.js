@@ -1,0 +1,36 @@
+// Connections that stay open (websockets, event streams, long downloads) and the access they were opened with.
+//
+// A request is checked when it arrives; a websocket is checked once and may then stay open for days. So every
+// connection made for someone (a session, a member, a guest link, an API key) is kept here with a question, "may they
+// still?", asked again from the records in memory:
+//   - after every change to who may do what, made here or heard from another instance, and after a config reload (kick);
+//   - every `everyMs`, for what ends by itself (a session, a link or a member past their date).
+// No: the connection is cut, both ends. A browser's page then connects again and is answered like anyone signed out.
+// The question reads memory only, so PostgreSQL or Redis being away never cuts a connection by itself.
+// Connections made for nobody (public sites, a site's open paths) are not kept here: there is nothing to take away.
+export function createLive({ log = () => {}, everyMs = 2000 } = {}) {
+  const open = new Set();   // { still, cut }
+  let queued = false;
+  function sweep() {
+    let n = 0;
+    for (const c of [...open]) {
+      let ok = false;
+      try { ok = !!c.still(); } catch (e) { log(`open connections: check failed (${e.message}), cutting it`); }
+      if (ok) continue;
+      open.delete(c); n++;
+      try { c.cut(); } catch (e) { log(`open connections: could not cut one (${e.message})`); }
+    }
+    if (n) log(`cut ${n} open connection${n === 1 ? '' : 's'}: the access behind ${n === 1 ? 'it' : 'them'} ended`);
+  }
+  const timer = setInterval(sweep, everyMs);
+  timer.unref();
+  return {
+    // Returns the function that forgets it (call it when the connection closes).
+    hold(still, cut) { const c = { still, cut }; open.add(c); return () => { open.delete(c); }; },
+    // Soon, once however often it is asked in one go: a removed member is several changes.
+    kick() { if (!queued) { queued = true; setImmediate(() => { queued = false; sweep(); }); } },
+    sweep,
+    size: () => open.size,
+    stop() { clearInterval(timer); },
+  };
+}

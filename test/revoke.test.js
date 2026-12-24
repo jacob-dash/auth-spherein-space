@@ -1,0 +1,190 @@
+// Taking access away ends what is already open, on both instances, and nothing written late brings it back.
+// Also what happens while PostgreSQL or Redis is away: access still ends, and connections that are still allowed stay.
+// Needs throwaway services: npm run test:full.
+import assert from 'node:assert/strict';
+import { after, before, test } from 'node:test';
+import { State } from '../src/store.js';
+import { ENF, PASS, PG, REDIS, SESSION, SSO, TWO, post, request, sha, sleep, socket, stream, token, twoGateways, until } from './two.mjs';
+
+const opts = { skip: !(PG && REDIS) && 'SPHERE_TEST_DATABASE_URL and SPHERE_TEST_REDIS_URL not set', timeout: 90e3 };
+const now = Date.now(), DAY = 86400e3;
+const T = Object.fromEntries(['stolen', 'other', 'keep', 'sam', 'guest', 'guest2', 'brief', 'pg1', 'pg2', 'redis1', 'both1', 'both2', 'crash1', 'config1', 'lone', 'lone2'].map((k) => [k, token()]));
+const session = (userId, amr = ['hwk'], more = {}) => ({ userId, login: 't', amr, createdAt: now, authAt: now, seenAt: now, expiresAt: now + DAY, ua: '', ...more });
+const pass = (id, more = {}) => ({ id, hosts: [ENF, SSO], label: '', userId: '1', createdAt: now, expiresAt: now + DAY, uses: 0, seenAt: now, ...more });
+const member = (id, hosts) => ({ id, name: id, hosts, owner: '1', webauthnId: 'AAAA', createdAt: now, expiresAt: null, seenAt: now });
+const as = (t) => `${SESSION}=${t}`, guest = (t) => `${PASS}=${t}`;
+const both = () => [w.A, w.B];
+
+let w;
+before(async () => {
+  if (opts.skip) return;
+  w = await twoGateways({ rows: {
+    users: { 1: { login: 't', webauthnId: 'AAAAAAAAAAAAAAAAAAAAAA' }, 2: { login: 'u', webauthnId: 'BBBBBBBBBBBBBBBBBBBBBB' } }, credentials: [],
+    sessions: Object.fromEntries([['stolen', '1'], ['other', '1'], ['keep', '2'], ['pg1', '1'], ['pg2', '1'], ['redis1', '1'], ['both1', '1'], ['both2', '1'], ['crash1', '1'], ['config1', '3']]
+      .map(([k, u]) => [sha(T[k]), session(u)]).concat([[sha(T.sam), session('m:sam', ['passkey', 'member'])]])),
+    passes: { [sha(T.guest)]: pass('g1'), [sha(T.guest2)]: pass('g2') },
+    members: { sam: member('sam', [ENF, TWO]) },
+  }, config: { allowedGithubIds: [1, 2, 3] } });
+});
+after(() => w?.close());
+const ended = (list, what, ms) => until(what, () => list.every((c) => c.closed), ms);
+async function alive(list, what) { for (const c of list) { assert.equal(c.closed, false, what); if (c.echo) assert.equal(await c.echo('ping'), true, what); } }
+
+test('signing one session out ends its open websockets and streams on both instances, and nobody else\'s', opts, async () => {
+  const mine = [], others = [];
+  for (const g of both()) {
+    mine.push(await socket(g, ENF, as(T.stolen)), await socket(g, SSO, as(T.stolen)), await stream(g, ENF, as(T.stolen)));
+    others.push(await socket(g, ENF, as(T.keep)), await socket(g, SSO), await socket(g, ENF, guest(T.guest)), await socket(g, ENF, as(T.other)), await stream(g, SSO));
+  }
+  assert.equal((await post(w.A, '/logout', {}, T.stolen)).status, 200);
+  await ended(mine, 'the ended session\'s connections to close');
+  await until('the site\'s ends to close too', () => w.up.open.size === others.length);
+  await alive(others, 'a connection of someone else was cut');
+  for (const c of others) c.end();
+});
+
+test('turning a guest link off, and taking one app from a member, end exactly those connections', opts, async () => {
+  const off = [], enf = [], stay = [];
+  for (const g of both()) {
+    off.push(await socket(g, ENF, guest(T.guest)), await stream(g, SSO, guest(T.guest)));
+    enf.push(await socket(g, ENF, as(T.sam)));
+    stay.push(await socket(g, TWO, as(T.sam)), await socket(g, ENF, guest(T.guest2)));
+  }
+  assert.equal((await post(w.B, '/api/passes/end', { id: 'g1' }, T.other)).status, 200);
+  await ended(off, 'the guest link\'s connections to close');
+  assert.equal((await post(w.A, '/api/members/update', { id: 'sam', hosts: [TWO] }, T.other)).status, 200);
+  await ended(enf, 'the member\'s connections to the removed app to close');
+  await alive(stay, 'the member\'s other app, or another guest link, was cut');
+  assert.equal((await post(w.A, '/api/members/remove', { id: 'sam' }, T.other)).status, 200);
+  await ended(stay.filter((_, i) => i % 2 === 0), 'the removed member\'s connections to close');
+  await alive(stay.filter((_, i) => i % 2 === 1), 'another guest link was cut');
+  for (const c of stay) c.end();
+});
+
+test('a session that runs out ends its connections', opts, async () => {
+  await w.db.query('INSERT INTO sphere_state (kind, key, value) VALUES ($1, $2, $3)', ['sessions', sha(T.brief), session('1', ['hwk'], { expiresAt: Date.now() + 4000 })]);
+  await w.db.query("SELECT pg_notify('sphere_state', $1)", [JSON.stringify({ o: 'test', k: 'sessions', key: sha(T.brief) })]);
+  await until('both to know the session', async () => (await request(w.A, ENF, '/', { headers: { cookie: as(T.brief) } })).status === 200
+    && (await request(w.B, ENF, '/', { headers: { cookie: as(T.brief) } })).status === 200, 3000);
+  const c = [await socket(w.A, ENF, as(T.brief)), await stream(w.B, ENF, as(T.brief))];
+  await ended(c, 'the expired session\'s connections to close', 9000);
+});
+
+test('a config change that takes access away ends those connections; one that does not, cuts nothing', opts, async () => {
+  const c = [await socket(w.A, ENF, as(T.config1)), await socket(w.B, ENF, as(T.config1))], stay = [await socket(w.A, ENF, as(T.keep)), await socket(w.B, SSO)];
+  const loads = (g) => g.output.split(' loaded (').length;
+  for (const g of both()) { const n = loads(g); g.configure((x) => { x.sessionDays = 13; }); await until('the reload', () => loads(g) > n); }
+  await sleep(300);
+  await alive([...c, ...stay], 'a harmless config change cut a connection');
+  for (const g of both()) g.configure((x) => { x.allowedGithubIds = [1, 2]; });
+  await ended(c, 'the removed owner\'s connections to close');
+  await alive(stay, 'someone else was cut');
+  for (const s of stay) s.end();
+});
+
+test('PostgreSQL away for one instance: a sign-out on the other still ends its connections there, and nothing else', opts, async () => {
+  const gone = await socket(w.B, ENF, as(T.pg1)), stay = [await socket(w.B, ENF, as(T.keep)), await socket(w.B, SSO)];
+  await w.B.pg.cut();
+  try {
+    assert.equal((await post(w.A, '/logout', {}, T.pg1)).status, 200);
+    await ended([gone], 'B to hear of the sign-out while its database is away', 8000);
+    assert.equal((await request(w.B, ENF, '/', { headers: { cookie: as(T.pg1) } })).status, 401);
+    await alive(stay, 'the outage cut a valid connection');
+  } finally { await w.B.pg.up(); }
+  await sleep(1500);
+  await alive(stay, 'the recovery cut a valid connection');
+  for (const s of stay) s.end();
+});
+
+test('PostgreSQL away for both: a sign-out is refused as not confirmed, holds on both at once, and lands later', opts, async () => {
+  const gone = [await socket(w.A, ENF, as(T.both1)), await socket(w.B, ENF, as(T.both1))], stay = [await socket(w.A, ENF, as(T.keep)), await socket(w.B, ENF, as(T.keep))];
+  await w.A.pg.cut(); await w.B.pg.cut();
+  try {
+    assert.equal((await post(w.A, '/logout', {}, T.both1)).status, 503, 'not promised');
+    await ended(gone, 'both instances to end it anyway', 8000);
+    assert.equal((await request(w.B, ENF, '/', { headers: { cookie: as(T.both1) } })).status, 401);
+    await alive(stay, 'the outage cut a valid connection');
+  } finally { await w.A.pg.up(); await w.B.pg.up(); }
+  await until('the removal to land', async () => await w.row('sessions', sha(T.both1)) === null, 20e3);
+  await sleep(1500);   // B reads the table again
+  assert.equal((await request(w.B, ENF, '/', { headers: { cookie: as(T.both1) } })).status, 401, 'and it stays out');
+  await alive(stay, 'the recovery cut a valid connection');
+  for (const s of stay) s.end();
+});
+
+test('Redis away: a sign-out still reaches the other instance, and valid connections stay', opts, async () => {
+  const gone = await socket(w.B, ENF, as(T.redis1)), stay = await socket(w.B, ENF, as(T.keep));
+  await w.A.redis.cut(); await w.B.redis.cut();
+  try {
+    assert.equal((await post(w.A, '/logout', {}, T.redis1)).status, 200);
+    await ended([gone], 'B to hear of the sign-out');
+    await sleep(2500);
+    await alive([stay], 'Redis being away cut a valid connection');
+  } finally { await w.A.redis.up(); await w.B.redis.up(); stay.end(); }
+});
+
+test('an instance that dies with a sign-out still waiting: the other one writes it', opts, async () => {
+  const gone = await socket(w.B, ENF, as(T.crash1));
+  await w.A.pg.cut();
+  try {
+    assert.equal((await post(w.A, '/logout', {}, T.crash1)).status, 503);
+    await ended([gone], 'B to end it', 8000);
+    await w.A.kill();
+  } finally { await w.A.pg.up(); }
+  await until('B to finish the removal', async () => await w.row('sessions', sha(T.crash1)) === null, 20e3);
+  await w.A.start();
+  assert.equal((await request(w.A, ENF, '/', { headers: { cookie: as(T.crash1) } })).status, 401);
+});
+
+test('"sign out everywhere" also ends a session this instance has not heard of yet', opts, async () => {
+  // Written by "another instance" without a word to these two.
+  await w.db.query('INSERT INTO sphere_state (kind, key, value) VALUES ($1, $2, $3)', ['sessions', sha(T.lone), session('1')]);
+  assert.equal((await post(w.A, '/logout-all', {}, T.other)).status, 200);
+  assert.equal(await w.row('sessions', sha(T.lone)), null);
+  assert.ok(await w.row('sessions', sha(T.keep)), 'another account\'s session stays');
+});
+
+// ---------- the store alone: late writes ----------
+async function states() {
+  const { openPostgres } = await import('../src/store-pg.js');
+  const { default: pg } = await import('pg');
+  const holder = new pg.Client({ connectionString: PG });
+  await holder.connect();
+  const open = async () => {
+    const st = new State(null);
+    st.backend = await openPostgres(PG, { onChange: (k, key, v) => st.heard(k, key, v), onReload: (rows) => st.reloaded(rows) });
+    st.reloaded(await st.backend.load());
+    return st;
+  };
+  return { a: await open(), b: await open(), holder };
+}
+
+test('a late "last used" cannot bring back a scope or an app that was taken away meanwhile', opts, async () => {
+  const { a, b, holder } = await states();
+  try {
+    const key = a.newApiKey('1', 'k', ['health', 'write'], 0), m = a.newMember('1', 'Sam', [ENF, TWO], 0);
+    a.user('holder', 'x');
+    await a.durable();
+    await until('b to know them', () => b.apiKey(key) && b.member(m.id) && b.d.users.has('holder'));
+    // B's writes wait behind one that is stuck, holding what it knew when they were made.
+    await holder.query('BEGIN');
+    await holder.query("SELECT 1 FROM sphere_state WHERE kind = 'users' AND key = 'holder' FOR UPDATE");
+    b.user('holder', 'y');
+    await sleep(100);
+    b.touchApiKey(b.apiKey(key), '/v1/me');
+    b.touchMember(b.member(m.id));
+    const id = a.apiKey(key).id;
+    a.editApiKey('1', id, { scopes: ['health'] });
+    a.updateMember('1', m.id, { hosts: [TWO] });
+    assert.equal(await a.durable(), true, 'reported as done');
+    await until('b to hear of it', () => b.apiKey(key).scopes.length === 1 && b.member(m.id).hosts.length === 1);
+    await holder.query('COMMIT');
+    assert.equal(await b.durable(), true);
+    const rows = Object.fromEntries((await a.backend.load()).map(([k, kk, v]) => [`${k} ${kk}`, v]));
+    assert.deepEqual(rows[`apikeys ${sha(key)}`].scopes, ['health'], 'in the database');
+    assert.deepEqual(rows[`members ${m.id}`].hosts, [TWO]);
+    assert.ok(rows[`apikeys ${sha(key)}`].lastUsedAt, 'the use itself is recorded');
+    await sleep(300);
+    for (const st of [a, b]) { assert.deepEqual(st.apiKey(key).scopes, ['health']); assert.deepEqual(st.member(m.id).hosts, [TWO]); }
+  } finally { await holder.end(); await a.close(); await b.close(); }
+});
