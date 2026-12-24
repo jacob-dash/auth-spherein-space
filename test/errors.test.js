@@ -106,6 +106,27 @@ test('silent while the database is down, then written once', async () => {
   assert.deepEqual(said, []);
 });
 
+test('flush during a write also covers what was reported since', async () => {
+  const s = memory();
+  const { setup } = s;
+  s.setup = async () => { await tick(20); return setup?.(); };
+  const e = make({ store: s, limits: { ...quick, firstWaitMs: 1e6 } }).start();
+  await tick(5);   // start() is making the table
+  e.report(boom());
+  assert.deepEqual(await Promise.all([e.flush(), e.flush()]), [true, true]);
+  assert.equal(s.rows.length, 1);
+  assert.equal(e.stats().waiting, 0);
+  const write = s.write;
+  s.write = async (rows) => { await tick(20); return write(rows); };
+  e.report(boom());
+  const first = e.flush();
+  e.report(boom());
+  assert.equal(await e.flush(), true);
+  await first;
+  assert.equal(s.rows.reduce((n, r) => n + r.count, 0), 3);
+  await e.close();
+});
+
 test('an error in the store is not reported again, sync throws included', async () => {
   const e = make({ store: { setup() { throw new RangeError('sync'); }, write() {}, prune() {} } });
   const seen = [];

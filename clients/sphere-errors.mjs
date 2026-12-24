@@ -238,6 +238,7 @@ export function createErrors({ app, store = null, build = null, messages = true,
   let ready = false;
   let timer = null;
   let running = null;
+  let next = null;
   let wait = L.retryMs;
   let minute = 0;
   let seen = 0;
@@ -297,9 +298,16 @@ export function createErrors({ app, store = null, build = null, messages = true,
       .finally(() => clearTimeout(t));
   };
 
-  // One write of everything waiting; false when it failed (the rows stay). One at a time.
+  // One write of everything waiting; false when it failed (the rows stay). One at a time: a write under way took its
+  // rows before this call, so another follows it.
   function flush() {
     if (!store) return Promise.resolve(true);
+    if (!running) return write();
+    next ??= running.then(() => { next = null; return write(); });
+    return next;
+  }
+
+  function write() {
     running ??= (async () => {
       const batch = waiting;
       waiting = new Map();
