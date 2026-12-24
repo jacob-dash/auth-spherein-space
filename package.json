@@ -8,6 +8,7 @@
   "scripts": {
     "start": "node --experimental-sqlite --disable-warning=ExperimentalWarning src/server.js",
     "test": "node --experimental-sqlite --disable-warning=ExperimentalWarning --test test/*.test.js",
+    "test:full": "node scripts/test-full.mjs",
     "enroll": "node scripts/enroll.mjs",
     "requests": "node scripts/requests.mjs",
     "signins": "node --experimental-sqlite --disable-warning=ExperimentalWarning scripts/signins.mjs",
@@ -39,5 +40,8 @@
   "optionalDependencies": {
     "ioredis": "^5.11.1",
     "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "embedded-postgres": "18.7.0-beta.19"
   }
 }
