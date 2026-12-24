@@ -72,7 +72,13 @@ const minutes = (ms) => {
 // Sec-Fetch-Site where from; browsers never let a page set or forge either. A top-level
 // navigation (a link clicked, a popup) and a client without fetch metadata (a script, a TV
 // browser) are the visitor's own doing and are not this.
+// Only for a GET or HEAD: that is all another site's page can make a browser send here that reaches
+// a sign-in check. Every POST has shown the portal's own Origin first (portal() in server.js), so
+// "cross-site" on one was written by the client itself, and believing it would let a script try
+// keys and codes without ever being counted, slowed, locked out or alerted about.
+const PAGE_LOADS = new Set(['GET', 'HEAD']);
 export function crossSiteFetch(req) {
+  if (!PAGE_LOADS.has(req?.method)) return false;
   const h = req?.headers || {};
   const site = h['sec-fetch-site'], dest = h['sec-fetch-dest'];
   return (site === 'cross-site' || site === 'same-site') && typeof dest === 'string' && dest !== 'document';

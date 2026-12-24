@@ -326,7 +326,7 @@ test('a key nobody registered counts against the address only, and tries slow do
 // ---------- two instances ----------
 const PG = process.env.SPHERE_TEST_DATABASE_URL, REDIS = process.env.SPHERE_TEST_REDIS_URL;
 const two = { skip: !(PG && REDIS) && 'SPHERE_TEST_DATABASE_URL and SPHERE_TEST_REDIS_URL not set' };
-let A, B, key2;
+let A, B, key2, redisPrefix;
 async function pair() {
   if (A) return;
   const { default: pg } = await import('pg');
@@ -339,7 +339,7 @@ async function pair() {
   fs.writeFileSync(keyFile, crypto.generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
   fs.writeFileSync(path.join(shared, 'state.json'), JSON.stringify(seed(key2)));
   const env = { SPHERE_AUTH_DATABASE_URL: PG, SPHERE_AUTH_REDIS_URL: REDIS, SPHERE_AUTH_SIGNING_KEY_FILE: keyFile,
-    SPHERE_AUTH_REDIS_PREFIX: `test-${crypto.randomBytes(4).toString('hex')}:` };
+    SPHERE_AUTH_REDIS_PREFIX: (redisPrefix = `test-${crypto.randomBytes(4).toString('hex')}:`) };
   const imp = spawnSync(process.execPath, [...SQLITE_FLAG, 'scripts/state.mjs', 'import', path.join(shared, 'state.json')],
     { cwd: ROOT, env: { ...process.env, ...env, SPHERE_AUTH_DATA: shared }, encoding: 'utf8' });
   assert.equal(imp.status, 0, imp.stderr + imp.stdout);
@@ -392,6 +392,38 @@ test('two instances: a device code started on one is approved and collected on t
   assert.equal((await post(B, '/api/device/approve', { code }, `${SESSION}=${token}`)).status, 200);
   const polls = await Promise.all([A, B].map((g) => request(g, AUTH, '/device/poll', { headers: { cookie: device }, ip: '203.0.113.60' })));
   assert.deepEqual(polls.map((r) => r.status).sort(), [200, 410], 'collected once across both');
+});
+
+// The shared store is not the gateway's alone (whatever else holds its password can write to it). An
+// approval put there by anything but a gateway instance must not become a session (src/approval.js).
+test('two instances: an approval written into the shared store by something else is refused', two, async () => {
+  await pair();
+  const { default: Redis } = await import('ioredis');
+  const r = new Redis(REDIS, { keyPrefix: redisPrefix });
+  try {
+    const start = async (ip) => {
+      const tv = await request(A, AUTH, '/device/start', { ip });
+      return { key: `dev:${JSON.parse(tv.body).code.replace('-', '')}`, device: `${DEVICE}=${cookieOf(tv, DEVICE)}`, ip, code: JSON.parse(tv.body).code };
+    };
+    const poll = (g, d) => request(g, AUTH, '/device/poll', { headers: { cookie: d.device }, ip: d.ip });
+    // Its own code, approved by writing to the store: no session.
+    const forged = await start('203.0.113.62');
+    const rec = JSON.parse(await r.get(forged.key));
+    await r.set(forged.key, JSON.stringify({ ...rec, approved: { userId: '1', login: 't', by: 'nobody' } }), 'PX', 60000);
+    const got = await poll(B, forged);
+    assert.equal(got.status, 410, got.body);
+    assert.equal(cookieOf(got, SESSION), null, 'no session for an approval no gateway made');
+    await until(() => /refused a device approval/.test(A.output + B.output), 'the refusal is logged');
+    // A real approval's seal copied onto another waiting code: no session either.
+    const { token } = await signIn(key2, B);
+    const real = await start('203.0.113.63'), other = await start('203.0.113.64');
+    assert.equal((await post(B, '/api/device/approve', { code: real.code }, `${SESSION}=${token}`)).status, 200);
+    const sealed = JSON.parse(await r.get(real.key)), waiting = JSON.parse(await r.get(other.key));
+    assert.equal(typeof sealed.seal, 'string', 'an approval carries the gateway\'s seal');
+    await r.set(other.key, JSON.stringify({ ...waiting, approved: sealed.approved, seal: sealed.seal, exp: sealed.exp }), 'PX', 60000);
+    assert.equal((await poll(A, other)).status, 410, 'a seal does not fit another code');
+    assert.equal((await poll(A, real)).status, 200, 'the approval the owner made still works');
+  } finally { r.disconnect(); }
 });
 
 test('two instances: limits are counted once, not per instance', two, async () => {

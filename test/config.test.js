@@ -37,6 +37,13 @@ test('buildConfig derives the site table', () => {
   assert.match(c.rev, /^[0-9a-f]{12}$/);
 });
 
+// A site entry that forgot its "mode" used to be served to anyone, with no wall at all.
+test('a site without a "mode" is private (enforce), and the log says so', () => {
+  const c = buildConfig(JSON.stringify(base({ sites: [{ host: ONE, name: 'One', upstream: 'http://127.0.0.1:1' }] })));
+  assert.equal(c.sites.get(ONE).mode, 'enforce');
+  assert.ok(c.notes.some((n) => n.includes(ONE) && n.includes('mode')), c.notes.join('; '));
+});
+
 test('buildConfig refuses what the gateway cannot run with', () => {
   const bad = [
     ['{"domain": ', /not valid JSON/],

@@ -105,6 +105,8 @@ export function buildConfig(text, { pinned = null } = {}) {
     // A copy: `raw` stays exactly as the file had it (diffs and the pinned fields compare it).
     const s = { ...entry };
     if (s.mode !== undefined && !MODES.has(s.mode)) throw new Error(`${host}: "mode" must be enforce, sso or public`);
+    // No mode is the private one: an entry that forgot it must not put a site on the internet with no wall.
+    if (s.mode === undefined) { s.mode = 'enforce'; notes.push(`${host}: no "mode", so it is private (enforce)`); }
     for (const k of ['open', 'login']) {
       if (s[k] !== undefined && !Array.isArray(s[k])) throw new Error(`${host}: "${k}" must be a list`);
     }
