@@ -2,8 +2,10 @@
 // With real services and two gateways: revoke.test.js.
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
-import { createAccessShare } from '../src/access-share.js';
+import crypto from 'node:crypto';
+import { createAccessShare, sealer } from '../src/access-share.js';
 
+const { privateKey } = crypto.generateKeyPairSync('ed25519');
 const shares = [];
 after(() => Promise.all(shares.map((s) => s.stop())));
 function instance(name, map, opts = {}) {
@@ -13,10 +15,11 @@ function instance(name, map, opts = {}) {
     adopt(e) { this.adopted.push(e); if (st.refuse) return false; st.take(`${e.kind} ${e.key}`, e.fields); return true; },
     take(id, fields) { this.taken.set(id, { fields }); this.pending.add(id); } };
   const shared = { mapSet: async (_m, k, v) => { map.set(k, v); }, mapDel: async (_m, k) => { map.delete(k); }, mapAll: async () => Object.fromEntries(map) };
-  const share = createAccessShare({ state: st, shared, instance: name, everyMs: 1e6, ...opts });
+  const share = createAccessShare({ state: st, shared, instance: name, privateKey, everyMs: 1e6, ...opts });
   shares.push(share);
   return { st, round: () => share.round() };
 }
+const dead = (map, id, e, key = privateKey) => map.set(id, sealer(key).write(id, { o: 'dead', done: false, ...e }));
 const at = (map, id) => JSON.parse(map.get(id) || 'null');
 
 test('Redis restarted empty: a removal still waiting is said again', async () => {
@@ -46,7 +49,7 @@ test('a removal stands over another instance\'s change of the same record; of tw
 
 test('a change nobody finished is adopted once, and taken out when nothing is left to do', async () => {
   const map = new Map(), b = instance('b', map, { adoptMs: 10 });
-  map.set('sessions s', JSON.stringify({ o: 'dead', at: Date.now() - 1000, f: null, done: false }));
+  dead(map, 'sessions s', { at: Date.now() - 1000, f: null });
   await b.round(); await b.round(); await b.round();
   assert.equal(b.st.adopted.length, 1);
   assert.equal(at(map, 'sessions s').o, 'b');
@@ -54,7 +57,25 @@ test('a change nobody finished is adopted once, and taken out when nothing is le
   await b.round();
   assert.equal(at(map, 'sessions s').done, true);
   b.st.refuse = true;
-  map.set('members old', JSON.stringify({ o: 'dead', at: 1, f: { hosts: [], reachAt: 1 }, done: false }));
+  dead(map, 'members old', { at: 1, f: { hosts: [], reachAt: 1 } });
   await b.round();
   assert.equal(map.has('members old'), false);
+});
+
+test('an entry no gateway instance wrote signs nobody out', async () => {
+  const map = new Map(), a = instance('a', map), b = instance('b', map, { adoptMs: 10 });
+  const other = crypto.generateKeyPairSync('ed25519').privateKey, old = Date.now() - 1000;
+  map.set('sessions plain', JSON.stringify({ o: 'x', at: old, f: null, done: false }));
+  dead(map, 'sessions otherkey', { at: old, f: null }, other);
+  a.st.take('sessions real', null);
+  await a.round();
+  map.set('sessions copied', map.get('sessions real'));   // a real seal on another record
+  map.set('sessions junk', '{"o":1}'); map.set('nonsense', 'x');
+  await b.round();
+  assert.deepEqual([...b.st.foreign.keys()], ['sessions real']);
+  assert.equal(b.st.adopted.length, 0);
+  // Written over: said again by the instance it belongs to.
+  map.set('sessions real', JSON.stringify({ o: 'a', at: 1, f: { hosts: [] }, done: true }));
+  await a.round(); await b.round();
+  assert.equal(b.st.foreign.get('sessions real').fields, null);
 });

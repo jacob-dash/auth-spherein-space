@@ -15,9 +15,32 @@
 //
 // The keys are hashes of tokens and record ids, as in the database. With Redis away as well, instances cannot reach
 // each other: the one that was asked applies it, tells the visitor it is not confirmed, and writes it when it can.
+//
+// Other things may be able to write to that Redis (whatever else holds its password), so an entry carries a seal made
+// with a key only the gateway instances have, over the record it is about and everything it says. One without a valid
+// seal is ignored: writing to Redis signs nobody out.
+import crypto from 'node:crypto';
+
 const MAP = 'access';
 
-export function createAccessShare({ state, shared, log = () => {}, everyMs = 1000, keepMs = 60e3, adoptMs = 15e3, instance }) {
+// `privateKey`: the Ed25519 signing key (a KeyObject), the same on every instance; the seal's key is made from it.
+export function sealer(privateKey) {
+  const key = crypto.createHmac('sha256', privateKey.export({ type: 'pkcs8', format: 'der' })).update('sphere-auth access share v1').digest();
+  const mac = (id, body) => crypto.createHmac('sha256', key).update(JSON.stringify([id, body])).digest();
+  return {
+    write(id, e) { const body = JSON.stringify(e); return JSON.stringify({ ...e, s: mac(id, body).toString('base64url') }); },
+    // The entry, or null when it is not one a gateway instance wrote for this record.
+    read(id, text) {
+      try {
+        const { s, ...e } = JSON.parse(text), given = Buffer.from(String(s), 'base64url'), want = mac(id, JSON.stringify(e));
+        return given.length === want.length && crypto.timingSafeEqual(given, want) ? e : null;
+      } catch { return null; }
+    },
+  };
+}
+
+export function createAccessShare({ state, shared, privateKey, log = () => {}, everyMs = 1000, keepMs = 60e3, adoptMs = 15e3, instance }) {
+  const seal = sealer(privateKey);
   const mine = new Map();   // id -> { fields, at, done, until, dirty }
   let running = null, again = false, lastLog = 0;
 
@@ -26,7 +49,7 @@ export function createAccessShare({ state, shared, log = () => {}, everyMs = 100
     for (const [id, e] of mine) {
       if (!e.done && !state.waiting(id)) { e.done = true; e.until = Date.now() + keepMs; e.dirty = true; }
       if (!e.dirty) continue;
-      await shared.mapSet(MAP, id, JSON.stringify({ o: instance, at: e.at, f: e.fields, done: e.done }));
+      await shared.mapSet(MAP, id, seal.write(id, { o: instance, at: e.at, f: e.fields, done: e.done }));
       e.dirty = false;
     }
   }
@@ -36,10 +59,9 @@ export function createAccessShare({ state, shared, log = () => {}, everyMs = 100
     // Ours, but not there: Redis was restarted and came back empty. Said again while it still matters.
     for (const [id, e] of mine) if (!Object.hasOwn(all, id)) { if (now > e.until) mine.delete(id); else { e.dirty = true; again = true; } }
     for (const [id, text] of Object.entries(all)) {
-      let e = null;
-      try { e = JSON.parse(text); } catch { /* not ours: dropped below */ }
-      const i = id.indexOf(' ');
-      if (!e || i <= 0 || typeof e.f !== 'object') { await shared.mapDel(MAP, id); continue; }
+      const e = seal.read(id, text), i = id.indexOf(' ');
+      // Not an instance's (or one with a newer signing key, so it is not taken out): written over if it hides ours.
+      if (!e || i <= 0) { if (mine.has(id)) { mine.get(id).dirty = true; again = true; } continue; }
       if (e.o === instance) {
         if (!mine.has(id) || now > mine.get(id).until) { mine.delete(id); await shared.mapDel(MAP, id); }
         continue;
