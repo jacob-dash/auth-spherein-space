@@ -30,11 +30,22 @@ function decoded(s) {
 }
 const TRAVERSAL = /(^|[/\\])\.\.([/\\]|$)|\/etc\/(passwd|shadow|hosts)\b|\bwin\.ini\b|\bboot\.ini\b|\/proc\/self\//;
 // Every pattern here must take time that grows with the URL's length and no faster: classifyUrl
-// runs for each signed-out request on the thread that serves every site. A comment is matched up
-// to its first "*/" and no further ("[^*]|\*(?!\/)", not ".*?"): with ".*?" a run of /**/ could
-// be split into comments in 2^n ways, all of them tried when no "select" follows
-// (test/attacks.test.js "no URL makes the classifier slow").
-const INJECTION = /\bunion(?:\s|\/\*(?:[^*]|\*(?!\/))*\*\/)+(?:all\s+)?select\b|<\s*script\b|javascript:|\bon(error|load)\s*=|\$\{jndi:|\bsleep\s*\(\s*\d|\bwaitfor\s+delay\b|\bbenchmark\s*\(|'\s*or\s*'?\d+'?\s*=\s*'?\d|\bor\s+1\s*=\s*1\b|;\s*(wget|curl|cat|bash|sh)\s|\|\s*(wget|curl|sh|bash)\b|\/bin\/(ba)?sh\b|\bcmd\.exe\b|\bxp_cmdshell\b/;
+// runs for each signed-out request on the thread that serves every site. SQL comments (the /**/ that
+// stands for a space in "union/**/select") are therefore taken out by hand, not matched by a pattern:
+// one tried splitting a run of them in 2^n ways, the next read to the end of the URL once for
+// every "union/*" (test/attacks.test.js "no URL makes the classifier slow").
+function withoutComments(s) {
+  let out = '', at = 0;
+  for (;;) {
+    const from = s.indexOf('/*', at), to = from < 0 ? -1 : s.indexOf('*/', from + 2);
+    if (to < 0) return out + s.slice(at);   // one that never ends is left as it is
+    out += s.slice(at, from) + ' ';
+    at = to + 2;
+  }
+}
+// Looked for with and without the comments: MySQL runs what is inside /*!...*/.
+const UNION = /\bunion\s+(?:all\s+)?select\b/;
+const INJECTION = /<\s*script\b|javascript:|\bon(error|load)\s*=|\$\{jndi:|\bsleep\s*\(\s*\d|\bwaitfor\s+delay\b|\bbenchmark\s*\(|'\s*or\s*'?\d+'?\s*=\s*'?\d|\bor\s+1\s*=\s*1\b|;\s*(wget|curl|cat|bash|sh)\s|\|\s*(wget|curl|sh|bash)\b|\/bin\/(ba)?sh\b|\bcmd\.exe\b|\bxp_cmdshell\b/;
 const SECRETS = /(^|\/)\.(env|git|svn|hg|aws|ssh|docker|npmrc|pypirc|htpasswd|htaccess|ds_store|bash_history|vscode|idea)([/._-]|$)|(^|\/)(id_rsa|id_ed25519|credentials|secrets?)(\.\w+)?$|\/wp-config\.php|\.(sql|bak|old|swp|backup)$|\/(backup|dump|db)\.(zip|tar|tar\.gz|tgz|gz|sql)$|\/actuator(\/|$)|\/server-status\b|\/phpinfo|\/debug\.log$|\/\.well-known\/\.\w/;
 const WORDPRESS = /\/wp-(admin|content|includes|login|json|cron)\b|\/xmlrpc\.php|\/wlwmanifest\.xml/;
 const EXPLOIT = /\/cgi-bin\/|\/boaform\/|\/hnap1\b|\/gponform\/|\/setup\.cgi|\/vendor\/phpunit\/|\/solr\/admin|\/manager\/html|\/remote\/fgt_lang|\/owa\/auth|\/\+cscoe\+\/|\/autodiscover\/|\/ecp\/|\/vpn\/index\.html|\/dana-na\/|\/goform\/|\/shell(\.\w+)?$|\.(asp|aspx|jsp|cgi|do|action)$/;
@@ -49,7 +60,7 @@ export function classifyUrl(rawUrl) {
   const q = raw.indexOf('?');
   const p = decoded(q < 0 ? raw : raw.slice(0, q)), all = q < 0 ? p : `${p}?${decoded(raw.slice(q + 1))}`;
   if (TRAVERSAL.test(all)) return 'traversal';
-  if (INJECTION.test(all)) return 'injection';
+  if (INJECTION.test(all) || UNION.test(all) || UNION.test(withoutComments(all))) return 'injection';
   if (SECRETS.test(p)) return 'secrets';
   if (WORDPRESS.test(p)) return 'wordpress';
   if (EXPLOIT.test(p)) return 'exploit';

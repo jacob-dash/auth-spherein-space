@@ -214,7 +214,10 @@ assert open(cf).read() == '{"a":1'
 assert len([n for n in os.listdir(cd) if '.bad-' in n]) == 1
 k.write_json(cf, {"a": 2})
 assert k.read_json_state(cf) == ('ok', {"a": 2}, None)
-b = k.build_info(os.path.dirname(sys.argv[1]))
+for _ in range(20):  # git gets one second in build_info, which a busy machine can exceed
+    k._builds.clear()
+    b = k.build_info(os.path.dirname(sys.argv[1]))
+    if b['source'] == 'git' and b['dirty'] is not None: break
 assert sorted(b) == ['built_at', 'commit', 'dirty', 'source'], b
 assert b['source'] == 'git' and len(b['commit']) == 40 and isinstance(b['dirty'], bool) and b['built_at'] is None, b
 b['commit'] = 'changed'
