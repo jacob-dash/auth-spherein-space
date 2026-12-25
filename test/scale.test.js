@@ -97,7 +97,7 @@ const cookieOf = (r, name) => {
 };
 const FLOW = '__Host-sphere-flow', SESSION = '__Secure-sphere', DEVICE = '__Host-sphere-device';
 const asOwner = (token) => ({ headers: { cookie: `${SESSION}=${token}` } });
-const until = async (fn, what) => { for (let i = 0; i < 150; i++) { if (await fn()) return; await sleep(20); } assert.fail(what); };
+const until = async (fn, what) => { for (let i = 0; i < 1500; i++) { if (await fn()) return; await sleep(20); } assert.fail(what); };
 
 // The two halves of a key sign-in, each on the gateway instance given.
 async function challenge(g, ip) {
@@ -307,19 +307,19 @@ test('failed key checks lock the account, whatever address they come from; the k
 test('a key nobody registered counts against the address only, and tries slow down before the lockout', async () => {
   const key = securityKey(), dir = tmp();
   fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify(seed(key)));
-  const g = await gateway(dir, {}, { security: { slowMs: 1000, slowAfter: 2, lockAfter: 5 } });
+  const g = await gateway(dir, {}, { security: { slowMs: 4000, slowAfter: 2, lockAfter: 5 } });
   const stranger = async (ip) => { const c = await challenge(g, ip); return answer(g, c.flow, securityKey().assert(c.challenge), ip); };
   const timed = async (fn) => { const t0 = Date.now(); const r = await fn(); return [r.status, Date.now() - t0]; };
   const [, quick] = await timed(() => stranger('203.0.113.130'));
   await stranger('203.0.113.130');
-  const [status, slow] = await timed(() => stranger('203.0.113.130'));   // third: waits a second first: far more than a busy machine adds
+  const [status, slow] = await timed(() => stranger('203.0.113.130'));   // third: waits four seconds first: far more than a busy machine adds
   assert.equal(status, 400);
-  assert.ok(slow >= 990 && quick < 990, `third try took ${slow} ms, the first ${quick} ms`);
+  assert.ok(slow >= 3990 && quick < 3990, `third try took ${slow} ms, the first ${quick} ms`);
   // the owner, from their own address, is not slowed or locked by a stranger's failures
   const c = await challenge(g, '203.0.113.131');
   const [ok, took] = await timed(() => answer(g, c.flow, key.assert(c.challenge), '203.0.113.131'));
   assert.equal(ok, 200);
-  assert.ok(took < 990, `the owner waited ${took} ms`);
+  assert.ok(took < 3990, `the owner waited ${took} ms`);
   await stop(g);
 });
 

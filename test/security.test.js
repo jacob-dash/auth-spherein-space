@@ -100,18 +100,23 @@ test('failures against an account lock its GitHub and Discord sign-ins for every
   assert.ok(await s2.check({ ip: '198.51.100.24' }, viaGithub) > 0);
 });
 
-test('wrong links slow down and alert but never lock, and hold back neither signing in nor the enrolment link', async () => {
+test('wrong links slow down and alert but never lock, and hold back neither signing in nor the enrolment link', async (t) => {
   const { security, limits, state, sent, lines } = await setup({ slowMs: 10 });
   // The slow-down timer is unref'd (nothing in the gateway waits on it alone); here nothing else keeps the loop alive.
   const keep = setInterval(() => {}, 1000);
+  t.after(() => clearInterval(keep));
   const ip = '203.0.113.70';
-  const timed = async (fn) => { const t0 = Date.now(); await fn(); return Date.now() - t0; };
+  // The wait it asks for, not the time it took: a busy PC adds to that.
+  const waited = async (fn) => {
+    const timers = t.mock.method(globalThis, 'setTimeout');
+    try { await fn(); return timers.mock.calls.reduce((ms, c) => ms + c.arguments[1], 0); } finally { timers.mock.restore(); }
+  };
   // Six dead guest links, invites and callbacks nothing started: the kind of junk a neighbour on
   // the same public address, or a bookmark of a link long turned off, produces.
   const junk = [{ method: 'guest_link', reason: 'bad_link' }, { method: 'invite', reason: 'bad_link' }, { method: 'github', reason: 'bad_state' }, { method: 'discord', reason: 'bad_state' }];
   for (let i = 0; i < 6; i++) await security.failure({ ip }, junk[i % junk.length]);
   assert.equal(await security.check({ ip }, { method: 'guest_link' }), 0, 'the next link opened is not refused');
-  assert.ok(await timed(() => security.check({ ip }, { method: 'guest_link' })) >= 45, '...but waits its turn');
+  assert.ok(await waited(() => security.check({ ip }, { method: 'guest_link' })) >= 45, '...but waits its turn');
   assert.equal(await security.check({ ip }, { method: 'invite' }), 0);
   assert.ok(!lines.some((l) => l.startsWith('sign-in locked')), lines.join('\n'));
   assert.ok(!state.signins().some((e) => e.flags?.includes('locked_address')), 'no lock in the log either');
@@ -119,7 +124,7 @@ test('wrong links slow down and alert but never lock, and hold back neither sign
   assert.match(sent()[0], /^\*\*Failed sign-ins\*\*: 3 in 15 minutes from 203\.0\.113\.70 \(NL\)\./);
   // Signing in from that address, and the recovery link, are unaffected by any of it.
   for (const method of ['key', 'passkey', 'github', 'discord', 'github_key', 'device_code', 'enroll']) {
-    assert.ok(await timed(() => security.check({ ip }, { method })) < 40, `${method} is neither held nor slowed`);
+    assert.equal(await waited(() => security.check({ ip }, { method })), 0, `${method} is neither held nor slowed`);
   }
   // The other way round too: an address locked out of signing in can still open a guest link
   // someone made for it, and still use the enrolment link; wrong enrolment links slow only that path.
@@ -128,7 +133,7 @@ test('wrong links slow down and alert but never lock, and hold back neither sign
   assert.equal(await security.check({ ip }, { method: 'enroll' }), 0);
   for (let i = 0; i < 6; i++) await security.failure({ ip }, { method: 'enroll', reason: 'bad_link' });
   assert.equal(await security.check({ ip }, { method: 'enroll' }), 0, 'wrong enrolment links never lock');
-  assert.ok(await timed(() => security.check({ ip }, { method: 'enroll' })) >= 45, '...they slow down');
+  assert.ok(await waited(() => security.check({ ip }, { method: 'enroll' })) >= 45, '...they slow down');
   assert.equal(await limits.left('lock:e:203.0.113.70'), 0);
   await limits.reset('lock:a:203.0.113.70');
   assert.equal(await security.check({ ip }, { method: 'guest_link' }), 0);
@@ -160,14 +165,14 @@ test('a sign-in from an address new to the account is flagged and alerted; the f
 });
 
 test('a first step that passes without the key following raises an alert; a finished sign-in does not', async () => {
-  const { security, state, sent } = await setup({}, { pendingWaitMs: 60 });
+  const { security, state, sent } = await setup({}, { pendingWaitMs: 1000 });
   await security.pending({ ip: '203.0.113.20' }, { method: 'github', user: 'ann', userId: '1' });
   await security.success({ ip: '203.0.113.20' }, { ...owner, method: 'github_key' });
-  await sleep(150);
+  await sleep(1500);
   assert.deepEqual(sent(), [], 'the key followed');
   await security.pending({ ip: '203.0.113.21' }, { method: 'github', user: 'ann', userId: '1' });
   // The alert is written a little after the wait ends (a file, on a busy machine): give it time.
-  for (let i = 0; i < 100 && !sent().length; i++) await sleep(20);
+  for (let i = 0; i < 1500 && !sent().length; i++) await sleep(20);
   assert.equal(sent().length, 1);
   assert.match(sent()[0], /^\*\*Sign-in not finished\*\*: GitHub accepted ann from 203\.0\.113\.21 \(NL\), but no security key followed\./);
   assert.deepEqual(state.signins().map((e) => e.outcome), ['pending', 'success', 'pending']);

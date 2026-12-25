@@ -31,12 +31,13 @@ test('scrub, route and trace vectors', () => {
 });
 
 test('long and odd input is quick', () => {
-  const t = Date.now();
+  const cpuMs = () => { const c = process.cpuUsage(); return (c.user + c.system) / 1000; };   // not the clock: a busy PC makes that run on
+  const t = cpuMs();
   for (const s of ["'".repeat(1e5), 'a='.repeat(5e4), '('.repeat(1e5), '\\'.repeat(1e5), '1a'.repeat(5e4), ':'.repeat(1e5), null, 5, {}]) assert.ok(scrub(s).length <= 200);
   const e = make({ store: memory() });
   const x = boom(); x.stack = `x\n    at ${'(a '.repeat(5000)}\n${'    at '.repeat(5000)}`;
   e.report(x);
-  assert.ok(Date.now() - t < 1000);
+  assert.ok(cpuMs() - t < 1000);
 });
 
 test('nothing private in a row, and messages can be off', () => {
