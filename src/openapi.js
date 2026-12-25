@@ -138,6 +138,15 @@ export function spec({ host, scopes, limits, dnsTypes, games = {}, boards = [] }
         [q('target', 'Language to translate into, such as English, Japanese, German or Chinese (Simplified).', { type: 'string', default: 'English', maxLength: 40 }),
           q('model', 'haiku, sonnet or local (a vision model on the owner\'s PC; Claude haiku answers if it fails). Default: the translator\'s backend setting, see /v1/translate/status.', { type: 'string', enum: ['haiku', 'sonnet', 'local'] })],
         { 400: err('Unknown target or model.'), 415: err('The body is not a PNG, JPEG, WebP or GIF image.') }),
+      '/v1/subdomains/scans': {
+        ...A('Subdomains', 'Earlier scans', 'Scans of the Subdomain Finder, newest first, with their address there and how many names they found. Private scans are left out.', 'subdomains', 'SubdomainScans', 'listSubdomainScans',
+          [q('q', 'Only domains containing this.', { type: 'string', maxLength: 253 }), limit(20, 100), q('offset', 'Skip this many.', { type: 'integer', default: 0, minimum: 0, maximum: 100000 })], bad),
+        ...W('Subdomains', 'Start a scan', 'Looks for the subdomains of a public domain in free public sources and checks each in DNS. Answers at once with the scan\'s `id` and `url`; read `/v1/subdomains/scans/{id}` until `status` is done or failed (usually one to two minutes). The same request within 10 minutes gives the earlier scan (`reused`) unless `fresh` is true.', 'subdomains', 'SubdomainScanStarted', 'startSubdomainScan',
+          { 'application/json': { schema: { type: 'object', required: ['domain'], properties: { domain: str('A registrable domain, such as example.com', { example: 'example.com' }), private: { type: 'boolean', default: false, description: 'Not listed, deleted a day after it finished' },
+            wordlist: { type: 'boolean', default: false, description: 'Also try about 280 common names in DNS' }, fresh: { type: 'boolean', default: false } } } } }, 4096, limits.subdomains, undefined, bad) },
+      '/v1/subdomains/scans/{id}': A('Subdomains', 'One scan', 'A scan and its names: addresses, whether each goes through Cloudflare, which source knew it, and how every source did (a failed one means names may be missing). `progress` while it runs.', 'subdomains', 'SubdomainScan', 'getSubdomainScan',
+        [{ name: 'id', in: 'path', required: true, description: 'Scan id.', schema: { type: 'integer' } }, q('resolving', 'Only names with an address.', { type: 'boolean', default: false }), limit(500, 20000),
+          q('offset', 'Skip this many names.', { type: 'integer', default: 0, minimum: 0, maximum: 20000 })], { ...bad, 404: err('No scan with that id.') }),
       '/v1/crm/summary': A('CRM', 'Pipeline', 'Deals and their value (cents) per stage, open and won totals, and how many companies, contacts, queued calls, calls and emails in 7 days and callbacks due. Counts only: never a contact, call or email.', 'crm', 'CrmSummary', 'getCrmSummary'),
       '/v1/crm/today': A('CRM', 'Due today', 'Callbacks due (now, and in the next 7 days) and open deals with no activity for 14 days, by company name; sequence emails due in 24 hours; registry files about to run out; replies, bounces, complaints and unsubscribes of 7 days and the call queue as counts. Never a phone, note, person or email address.', 'crm', 'CrmToday', 'getCrmToday'),
       '/v1/crm/report': A('CRM', 'Outreach by week', 'Rolling 7-day weeks ending now, newest first: emails sent (and recorded only, while sending is off), replies, calls logged, reached someone, ended interested, deals won and their value. The CRM logs no meetings; `interested` is the nearest.', 'crm', 'CrmReport', 'getCrmReport',
@@ -183,7 +192,7 @@ export function spec({ host, scopes, limits, dnsTypes, games = {}, boards = [] }
         + '**Authentication.** Every `/v1` endpoint needs an API key, made in the portal under *API keys*. '
         + 'Send it as `Authorization: Bearer <key>` (or `X-API-Key: <key>`), never in the URL.\n\n'
         + `**Scopes.** ${Object.entries(scopes).map(([k, v]) => `\`${k}\`: ${v}.`).join(' ')}\n\n`
-        + `**Limits.** ${limits.all} requests a minute per key, ${limits.web} of them for web tools, ${limits.stays} hotel and car searches an hour, ${limits.translate} translations an hour and ${limits.captcha} captcha skips an hour. `
+        + `**Limits.** ${limits.all} requests a minute per key, ${limits.web} of them for web tools, ${limits.stays} hotel and car searches an hour, ${limits.translate} translations an hour, ${limits.captcha} captcha skips an hour and ${limits.subdomains} subdomain scans an hour. `
         + 'Every answer carries `RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset` and an `X-Request-Id`.\n\n'
         + '**Errors** are JSON: `{ "error": { "code": "...", "message": "..." } }`.\n\n'
         + '**Format.** Compact JSON (add `?pretty=1` to indent). Names are snake_case; times are ISO 8601 UTC ending in `_at` (or `time` for "as of"); units are in the name (`_seconds`, `_ms`, `_mb`, `_bytes`, `_kbps`, `_percent`); unknown values are `null`; lists that can be cut carry `total`.\n\n'
@@ -266,7 +275,7 @@ export function spec({ host, scopes, limits, dnsTypes, games = {}, boards = [] }
             created_at: time('Made'), expires_at: time('Stops working (null: never)'), last_used_at: time('Last used'),
             calls: num('Calls made with this key'), calls_by_endpoint: { type: 'object', additionalProperties: { type: 'integer' }, description: 'Calls per endpoint template' } } },
           rate_limit: { type: 'object', properties: { limit: num('Requests a minute'), remaining: num('Left this minute'), reset_seconds: num('Seconds until the minute resets'), web_limit: num('Web tool requests a minute'), stays_limit_per_hour: num('Hotel and car searches an hour'),
-            per_hour: { type: 'object', description: 'Hourly limits of the slow or costly routes, by bucket (stays, translate, captcha).', additionalProperties: { type: 'integer' } } } } } },
+            per_hour: { type: 'object', description: 'Hourly limits of the slow or costly routes, by bucket (stays, translate, captcha, subdomains).', additionalProperties: { type: 'integer' } } } } } },
         Status: { type: 'object', properties: { status: str('Overall', { enum: ['up', 'degraded', 'down'] }), up: num('Services answering'), down: num('Services not answering'),
           total: num('Services checked'), time: time('Now'), gateway: { type: 'object', properties: { uptime_seconds: num('Seconds since the gateway started'), history_since: time('Uptime history starts here') } } } },
         Overview: { type: 'object', properties: { status: str('Overall', { enum: ['up', 'degraded', 'down'] }), up: num(''), down: num(''), total: num(''), time: time('Now'),
@@ -457,6 +466,18 @@ export function spec({ host, scopes, limits, dnsTypes, games = {}, boards = [] }
           sites: { type: 'array', items: { type: 'object', properties: { site: str(''), open: num(''), oldest_waiting_seconds: num('') } } },
           items: { type: 'array', items: { type: 'object', properties: { id: num('For skip'), site: str(''), kind: str('Turnstile, reCAPTCHA, hCaptcha, human check, ...'),
             state: str('', { enum: ['waiting', 'checking'] }), waiting_seconds: num(''), expires_at: time('') } } } } },
+        SubdomainScanBrief: { type: 'object', properties: { id: num(''), domain: str(''), status: str('', { enum: ['waiting', 'running', 'done', 'failed'] }), url: str('Its page'), started_at: time(''), finished_at: time(''),
+          private: { type: 'boolean' }, wordlist: { type: 'boolean' }, error: { type: ['string', 'null'] } } },
+        SubdomainScanStarted: { allOf: [ref('SubdomainScanBrief'), { type: 'object', properties: { reused: { type: 'boolean', description: 'An earlier scan, not a new one' } } }] },
+        SubdomainScans: { type: 'object', properties: { time: time('Now'), total: num(''), offset: num(''), items: { type: 'array', items: { allOf: [ref('SubdomainScanBrief'), { type: 'object', properties: { found: num('Null until done'), resolving: num('Names with an address') } }] } } } },
+        SubdomainScan: { allOf: [ref('SubdomainScanBrief'), { type: 'object', properties: { time: time('Now'),
+          progress: { type: ['object', 'null'], properties: { step: str('waiting, sources, dns or saving'), names: num(''), looked_up: num(''), to_look_up: num('') } },
+          counts: { type: ['object', 'null'], properties: { found: num(''), resolving: num(''), unique_ips: num(''), cloudflare_on: num(''), cloudflare_off: num(''), wildcard_names: num('') } },
+          wildcard_dns: { type: 'array', items: str('Any name under it gets an answer') }, wildcard_certificates: { type: 'array', items: str('A certificate covers every name under it') },
+          sources: { type: 'array', items: { type: 'object', properties: { id: str(''), name: str(''), state: str('', { enum: ['ok', 'partial', 'limited', 'failed'] }), names: num(''), note: { type: ['string', 'null'] } } } },
+          notes: { type: 'array', items: str('') }, total: num('Names, before offset and limit'), offset: num(''),
+          subdomains: { type: 'array', items: { type: 'object', properties: { name: str(''), state: str('', { enum: ['up', 'none', 'failed', 'unchecked'] }), ips: { type: 'array', items: str('') }, cloudflare: { type: ['boolean', 'null'] },
+            alias_of: { type: ['string', 'null'] }, wildcard: { type: 'boolean', description: 'Any made-up name there gets the same answer' }, sources: { type: 'array', items: str('Source id') } } } } } }] },
         JobsState: { type: 'object', properties: { time: time('Now'),
           feeds: { type: 'object', properties: { enabled: num('Feeds switched on'), failing: num('Switched on and erroring'), last_run_at: time('Latest run of any feed') } },
           last_pass: { type: ['object', 'null'], properties: { started_at: time(''), finished_at: time(''), sources_run: num('Feeds that pass ran') } },

@@ -59,6 +59,7 @@ export const APP_SCOPES = {
   crm: 'CRM: pipeline counts and values, what is due today, weekly outreach numbers (never contacts, calls or emails)',
   relays: 'Discord relays: accounts connected, rules and relay counts (never messages, members or tokens)',
   translate: "Image translation: status and today's count; translating an image needs a write key",
+  subdomains: 'Subdomain Finder: scans and what they found; starting a scan needs a write key',
   jobs: 'Job search: feeds polled, new postings and the application pipeline (never the profile or answers)',
   eve: 'EVE intel (donut): sightings in the last hour and day, where the clients are, one system, wormholes, gate jumps and the launcher version (never pilot, corporation or alliance names)',
 };
@@ -68,6 +69,7 @@ export const APP_BUCKETS = {
   stays: { limit: 12, windowMs: 3600e3, what: 'Hotel and car searches' },
   translate: { limit: 30, windowMs: 3600e3, what: 'Translations' },
   captcha: { limit: 20, windowMs: 3600e3, what: 'Captcha skips' },
+  subdomains: { limit: 20, windowMs: 3600e3, what: 'Subdomain scans' },
 };
 // The largest body a write route may take unless it says otherwise (translate sets its own, 12 MB).
 export const WRITE_MAX_BODY = 64 * 1024;
@@ -444,6 +446,42 @@ export function createApps({ sites, assertFor, sources = {}, log = () => {}, fre
     if (b.length > 12 && b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP') return 'image/webp';
     return null;
   };
+  // ---------- Subdomain Finder (subdomainfinder.<domain>) ----------
+  // The app lets the API through on GET /api/scans and /api/jobs/{id} (amr ["api"]) and POST /api/scans (amr ["api",
+  // "write"]). The app checks the domain itself (public registrable domains only); here only its shape.
+  const SCAN_STATES = ['waiting', 'running', 'done', 'failed'];
+  const SCAN_BODY = 24 * 1024 * 1024;   // 20,000 names, the app's most
+  const scanHead = (s) => ({ id: int(s.id), domain: text(s.domain), status: SCAN_STATES.includes(s.status) ? s.status : 'failed', url: text(s.url),
+    started_at: when(s.started_at), finished_at: when(s.finished_at), private: s.private === true, wordlist: s.wordlist === true, error: text(s.error) });
+  const scanStart = async (k, body) => {
+    let b;
+    try { b = JSON.parse(Buffer.from(body || '').toString('utf8')); } catch { b = null; }
+    if (!b || typeof b !== 'object' || Array.isArray(b)) throw new WebError('bad_body', 'Send a JSON object such as {"domain":"example.com"}.', 400);
+    if (typeof b.domain !== 'string' || !b.domain.trim() || b.domain.length > 253) throw new WebError('bad_param', 'domain is a registrable domain, such as example.com.', 400);
+    for (const n of ['private', 'wordlist', 'fresh']) if (b[n] !== undefined && typeof b[n] !== 'boolean') throw new WebError('bad_param', `${n} is true or false.`, 400);
+    const ask = { domain: b.domain.trim(), private: b.private === true, wordlist: b.wordlist === true, fresh: b.fresh === true };
+    let r;
+    try { r = await send('subdomainfinder', '/api/scans', k, JSON.stringify(ask)); } catch (e) {
+      if (e.code === 'bad_param') throw new WebError('bad_param', 'domain must be a public registrable domain, such as example.com: no subdomain, address or path.', 400);
+      throw e;
+    }
+    return { ...scanHead(r), reused: r.reused === true };
+  };
+  const scanOne = async (k, u, id) => {
+    const limit = intParam(u, 'limit', 500, 1, 20000), offset = intParam(u, 'offset', 0, 0, 20000), up = boolParam(u, 'resolving');
+    const r = await call('subdomainfinder', `/api/jobs/${id}`, k, fresh, { maxBody: SCAN_BODY });
+    const st = r.stats, p = r.progress, all = objs(r.results).filter((x) => !up || x.state === 'up');
+    return { time: iso(Date.now()), ...scanHead(r),
+      progress: p ? { step: text(p.step), names: int(p.names) ?? 0, looked_up: int(p.looked_up) ?? 0, to_look_up: int(p.to_look_up) ?? 0 } : null,
+      counts: st ? { found: int(st.found) ?? 0, resolving: int(st.up) ?? 0, unique_ips: int(st.unique_ips) ?? 0, cloudflare_on: int(st.cloudflare_on) ?? 0, cloudflare_off: int(st.cloudflare_off) ?? 0,
+        wildcard_names: int(st.wildcard_names) ?? 0 } : null,
+      wildcard_dns: st ? (st.wildcard_dns || []).map(String) : [], wildcard_certificates: st ? (st.wildcard_certificates || []).map(String) : [],
+      sources: objs(r.sources).map((s) => ({ id: text(s.id), name: text(s.label), state: text(s.state), names: int(s.names) ?? 0, note: text(s.note) })),
+      notes: (Array.isArray(r.notes) ? r.notes : []).map(String),
+      total: all.length, offset, subdomains: all.slice(offset, offset + limit).map((x) => ({ name: text(x.name), state: text(x.state), ips: (x.ips || []).map(String),
+        cloudflare: typeof x.cloudflare === 'boolean' ? x.cloudflare : null, alias_of: text(x.cname), wildcard: x.wildcard === true, sources: (x.sources || []).map(String) })) };
+  };
+
   const TRANSLATE_TARGET = /^[A-Za-z][A-Za-z ()]{1,39}$/;
   const TRANSLATE_TIMEOUT = 170e3;   // the app's own limits: 150 s for a local model, 180 s for Claude
   const translateImage = async (k, u, body) => {
@@ -925,6 +963,16 @@ export function createApps({ sites, assertFor, sources = {}, log = () => {}, fre
     '/v1/translate/status': { scope: 'translate', run: (k) => translateStatus(k) },
     'POST /v1/translate': { scope: 'translate', bucket: 'translate', maxBody: 12 * 1048576, run: (k, u, _lim, body) => translateImage(k, u, body) },
 
+    // ---- Subdomain Finder (/v1/subdomains/scans/{id} is matched in match()) ----
+    '/v1/subdomains/scans': { scope: 'subdomains', run: async (k, u) => {
+      const limit = intParam(u, 'limit', 20, 1, 100), offset = intParam(u, 'offset', 0, 0, 100000);
+      const q = String(u.searchParams.get('q') || '').trim();
+      if (q.length > 253) throw new WebError('bad_param', 'q is part of a domain.', 400);
+      const r = await call('subdomainfinder', `/api/scans?${new URLSearchParams({ q, limit: String(limit), offset: String(offset) })}`, k);
+      return { time: iso(Date.now()), total: int(r.total) ?? 0, offset, items: objs(r.scans).map((s) => ({ ...scanHead(s), found: int(s.found), resolving: int(s.up) })) };
+    } },
+    'POST /v1/subdomains/scans': { scope: 'subdomains', bucket: 'subdomains', maxBody: 4096, run: (k, _u, _lim, body) => scanStart(k, body) },
+
     // ---- CRM (reads only; never contacts, calls, emails or the lists) ----
     '/v1/crm/summary': { scope: 'crm', run: (k) => crmSummary(k) },
     '/v1/crm/today': { scope: 'crm', run: (k) => crmToday(k) },
@@ -1046,6 +1094,8 @@ export function createApps({ sites, assertFor, sources = {}, log = () => {}, fre
     } };
     const jp = /^\/v1\/jobs\/postings\/(\d{1,9})$/.exec(p);
     if (jp) return { name: '/v1/jobs/postings/{id}', scope: 'jobs', method: 'GET', run: (k) => jobOne(k, Number(jp[1])) };
+    const sd = /^\/v1\/subdomains\/scans\/(\d{1,12})$/.exec(p);
+    if (sd) return { name: '/v1/subdomains/scans/{id}', scope: 'subdomains', method: 'GET', run: (k, u) => scanOne(k, u, Number(sd[1])) };
     const es = /^\/v1\/eve\/systems\/([^/]{1,192})$/.exec(p);
     if (es) return { name: '/v1/eve/systems/{name}', scope: 'eve', run: async (k) => {
       let name;
