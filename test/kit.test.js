@@ -1,6 +1,7 @@
 // The canonical sphere-kit helpers (Node here; the Python copy is exercised through a child interpreter when one is found).
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import childProcess, { spawnSync } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -42,8 +43,8 @@ test('writeAtomicAsync retries without blocking and succeeds once the target is 
   fs.mkdirSync(target, { recursive: true });
   fs.writeFileSync(path.join(target, 'inside'), '1');
   let ticks = 0;
-  const timer = setInterval(() => ticks++, 5);
-  setTimeout(() => fs.rmSync(target, { recursive: true, force: true }), 120);
+  // The target is freed by the event loop itself, so the write can only succeed when that ran meanwhile.
+  const timer = setInterval(() => { if (++ticks === 5) fs.rmSync(target, { recursive: true, force: true }); }, 5);
   try {
     await kit.writeJsonAsync(target, { a: 1 });
   } finally { clearInterval(timer); }
@@ -129,7 +130,12 @@ test('a plain file written after its .gz is appended, never over it', async () =
   assert.equal(await gzipFile(fresh, { force: true }), true);
 });
 
-test('buildInfo: git in a repo, none outside one, env first', () => {
+test('buildInfo: git in a repo, none outside one, env first', (t) => {
+  // buildInfo gives git one second, which a busy PC can exceed. That limit is not what this test is about.
+  const real = childProcess.spawnSync;
+  childProcess.spawnSync = (cmd, args, o) => real(cmd, args, { ...o, timeout: 60e3 });
+  syncBuiltinESMExports();
+  t.after(() => { childProcess.spawnSync = real; syncBuiltinESMExports(); });
   const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const b = buildInfo(repo);
   assert.deepEqual(Object.keys(b).sort(), ['built_at', 'commit', 'dirty', 'source']);
@@ -168,6 +174,12 @@ test('requestLine: the route, status, time and trace id, and nothing of the visi
   for (const ms of [NaN, Infinity, -5, 'x']) assert.equal(kit.requestLine('GET', '/a', 200, ms), 'request GET /a 200 0ms');
 });
 
+// Goes in front of the Python scripts: git gets a minute in place of build_info's one second, which a busy PC can exceed.
+const PATIENT = `
+import subprocess
+_run = subprocess.run
+subprocess.run = lambda *a, **kw: _run(*a, **{**kw, 'timeout': 60})
+`;
 const PY = [process.env.SPHERE_PYTHON, path.join(process.env.LOCALAPPDATA || '', 'Programs/Python/Python313/python.exe')].filter(Boolean).find((p) => fs.existsSync(p));
 test('sphere_kit.py matches', { skip: !PY && 'no Python 3.13 found' }, () => {
   const clients = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'clients');
@@ -214,10 +226,7 @@ assert open(cf).read() == '{"a":1'
 assert len([n for n in os.listdir(cd) if '.bad-' in n]) == 1
 k.write_json(cf, {"a": 2})
 assert k.read_json_state(cf) == ('ok', {"a": 2}, None)
-for _ in range(20):  # git gets one second in build_info, which a busy machine can exceed
-    k._builds.clear()
-    b = k.build_info(os.path.dirname(sys.argv[1]))
-    if b['source'] == 'git' and b['dirty'] is not None: break
+b = k.build_info(os.path.dirname(sys.argv[1]))
 assert sorted(b) == ['built_at', 'commit', 'dirty', 'source'], b
 assert b['source'] == 'git' and len(b['commit']) == 40 and isinstance(b['dirty'], bool) and b['built_at'] is None, b
 b['commit'] = 'changed'
@@ -231,14 +240,14 @@ for ms in (float('nan'), float('inf'), -5, 'x'):
     assert k.request_line('GET', '/a', 200, ms) == 'request GET /a 200 0ms'
 print('ok')
 `;
-  const r = spawnSync(PY, ['-I', '-c', script, clients, dir], { encoding: 'utf8' });
+  const r = spawnSync(PY, ['-I', '-c', PATIENT + script, clients, dir], { encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stdout.trim(), 'ok');
 });
 
 test('sphere_kit.py build_info reads SPHERE_BUILD first', { skip: !PY && 'no Python 3.13 found' }, () => {
   const clients = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'clients');
-  const script = 'import sys, json; sys.path.insert(0, sys.argv[1]); import sphere_kit as k; print(json.dumps(k.build_info(sys.argv[1])))';
+  const script = PATIENT + 'import sys, json; sys.path.insert(0, sys.argv[1]); import sphere_kit as k; print(json.dumps(k.build_info(sys.argv[1])))';
   const run = (value) => {
     const r = spawnSync(PY, ['-I', '-c', script, clients], { encoding: 'utf8', env: { ...process.env, SPHERE_BUILD: value } });
     assert.equal(r.status, 0, r.stderr);
