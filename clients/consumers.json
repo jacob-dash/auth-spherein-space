@@ -108,6 +108,14 @@
     { "file": "sphere-errors.mjs", "dest": "NewsMap/server/sphere-errors.js" },
     { "file": "rust/sphere_errors.rs", "dest": "music-spherein-space/src/sphere_errors.rs" },
     { "file": "rust/sphere_errors.rs", "dest": "relays-spherein-space/src/sphere_errors.rs" },
-    { "file": "rust/sphere_errors.rs", "dest": "Flights/rust/app/src/sphere_errors.rs" }
+    { "file": "rust/sphere_errors.rs", "dest": "Flights/rust/app/src/sphere_errors.rs" },
+    { "file": "rust/sphere_proc.rs", "dest": "Hytale-V/meridian/orbi/src/sphere_proc.rs" },
+    { "file": "rust/sphere_proc.rs", "dest": "Zenith/panel/src/sphere_proc.rs" },
+    { "file": "rust/sphere_supervisor.rs", "dest": "Hytale-V/meridian/orbi/src/sphere_supervisor.rs" },
+    { "file": "rust/sphere_supervisor.rs", "dest": "Zenith/panel/src/sphere_supervisor.rs" },
+    { "file": "rust/sphere_fleet.rs", "dest": "Hytale-V/meridian/orbi/src/sphere_fleet.rs" },
+    { "file": "rust/sphere_fleet.rs", "dest": "Zenith/panel/src/sphere_fleet.rs" },
+    { "file": "rust/sphere_history.rs", "dest": "Hytale-V/meridian/orbi/src/sphere_history.rs" },
+    { "file": "rust/sphere_history.rs", "dest": "Zenith/panel/src/sphere_history.rs" }
   ]
 }
