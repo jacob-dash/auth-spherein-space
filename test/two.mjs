@@ -114,17 +114,21 @@ export async function twoGateways({ rows, env = {}, config = {} }) {
     await g.start();
     return g;
   }
-  const A = await gateway(), B = await gateway();
-  assert.match(A.output, /store: postgres, shared: redis/);
-  return { A, B, up, db,
-    row: async (kind, key) => (await db.query('SELECT value FROM sphere_state WHERE kind = $1 AND key = $2', [kind, key])).rows[0]?.value ?? null,
-    async close() {
-      for (const p of procs) if (p.exitCode === null && p.signalCode === null) await new Promise((ok) => { p.once('exit', ok); p.kill('SIGKILL'); });
-      for (const r of relays) await r.cut();
-      up.close();
-      await db.end();
-      for (const d of dirs) fs.rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-    } };
+  async function close() {
+    for (const p of procs) if (p.exitCode === null && p.signalCode === null) await new Promise((ok) => { p.once('exit', ok); p.kill('SIGKILL'); });
+    for (const r of relays) await r.cut();
+    up.close();
+    await db.end();
+    for (const d of dirs) fs.rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+  let A, B;
+  // A start that failed is cleaned up here: the caller has nothing to close yet, and the file would hang for minutes.
+  try {
+    A = await gateway(); B = await gateway();
+    assert.match(A.output, /store: postgres, shared: redis/);
+  } catch (e) { await close(); throw e; }
+  return { A, B, up, db, close,
+    row: async (kind, key) => (await db.query('SELECT value FROM sphere_state WHERE kind = $1 AND key = $2', [kind, key])).rows[0]?.value ?? null };
 }
 
 export function request(g, host, p, { method = 'GET', headers = {}, body } = {}) {
