@@ -452,14 +452,15 @@ export function createApps({ sites, assertFor, sources = {}, log = () => {}, fre
   const SCAN_STATES = ['waiting', 'running', 'done', 'failed'];
   const SCAN_BODY = 24 * 1024 * 1024;   // 20,000 names, the app's most
   const scanHead = (s) => ({ id: int(s.id), domain: text(s.domain), status: SCAN_STATES.includes(s.status) ? s.status : 'failed', url: text(s.url),
-    started_at: when(s.started_at), finished_at: when(s.finished_at), private: s.private === true, wordlist: s.wordlist === true, error: text(s.error) });
+    started_at: when(s.started_at), finished_at: when(s.finished_at), error: text(s.error) });
   const scanStart = async (k, body) => {
     let b;
     try { b = JSON.parse(Buffer.from(body || '').toString('utf8')); } catch { b = null; }
     if (!b || typeof b !== 'object' || Array.isArray(b)) throw new WebError('bad_body', 'Send a JSON object such as {"domain":"example.com"}.', 400);
     if (typeof b.domain !== 'string' || !b.domain.trim() || b.domain.length > 253) throw new WebError('bad_param', 'domain is a registrable domain, such as example.com.', 400);
-    for (const n of ['private', 'wordlist', 'fresh']) if (b[n] !== undefined && typeof b[n] !== 'boolean') throw new WebError('bad_param', `${n} is true or false.`, 400);
-    const ask = { domain: b.domain.trim(), private: b.private === true, wordlist: b.wordlist === true, fresh: b.fresh === true };
+    if (b.fresh !== undefined && typeof b.fresh !== 'boolean') throw new WebError('bad_param', 'fresh is true or false.', 400);
+    if (b.private) throw new WebError('bad_param', 'There are no private scans any more.', 400);
+    const ask = { domain: b.domain.trim(), fresh: b.fresh === true };
     let r;
     try { r = await send('subdomainfinder', '/api/scans', k, JSON.stringify(ask)); } catch (e) {
       if (e.code === 'bad_param') throw new WebError('bad_param', 'domain must be a public registrable domain, such as example.com: no subdomain, address or path.', 400);

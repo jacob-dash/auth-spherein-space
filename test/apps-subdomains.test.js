@@ -60,8 +60,8 @@ test('a scan is started with a write key, as amr write, with checked fields only
   seen.length = 0;
   const r = await req('/v1/subdomains/scans', { body: JSON.stringify({ domain: ' example.com ', wordlist: true, extra: 'x' }) });
   assert.equal(r.status, 200, JSON.stringify(r.json));
-  assert.deepEqual(r.json, { id: 7, domain: 'example.com', status: 'waiting', url: HEAD.url, started_at: HEAD.started_at, finished_at: null, private: false, wordlist: false, error: null, reused: false });
-  assert.deepEqual(seen.map((s) => [s.method, s.path, s.auth, JSON.parse(s.body)]), [['POST', '/api/scans', 'write.subdomainfinder.test.42', { domain: 'example.com', private: false, wordlist: true, fresh: false }]]);
+  assert.deepEqual(r.json, { id: 7, domain: 'example.com', status: 'waiting', url: HEAD.url, started_at: HEAD.started_at, finished_at: null, error: null, reused: false });
+  assert.deepEqual(seen.map((s) => [s.method, s.path, s.auth, JSON.parse(s.body)]), [['POST', '/api/scans', 'write.subdomainfinder.test.42', { domain: 'example.com', fresh: false }]]);
   seen.length = 0;
   for (const body of ['', '[]', '5', '{', '{}', '{"domain":5}', '{"domain":""}', '{"domain":"example.com","private":"yes"}']) assert.equal((await req('/v1/subdomains/scans', { body })).status, 400, body);
   assert.equal((await req('/v1/subdomains/scans', { key: 'sph_read', body: '{"domain":"example.com"}' })).json.error.code, 'not_write_key');
