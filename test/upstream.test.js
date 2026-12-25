@@ -13,7 +13,13 @@ afterEach(() => { Object.assign(UPSTREAM, DEFAULTS); resetUpstreams(); });
 after(() => { for (const s of servers) { s.closeAllConnections?.(); s.close(); } });
 
 const listen = (s) => new Promise((r) => { servers.push(s); s.listen(0, '127.0.0.1', () => r(s.address().port)); });
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Waits for something to happen, however long a busy PC takes; only what never happens reaches the limit.
+async function until(what, cond) {
+  for (const end = performance.now() + 60e3; !cond();) {
+    assert.ok(performance.now() < end, `never happened: ${what}`);
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
 
 // A gateway stand-in: every request goes to `upstream()` through proxyHttp.
 async function front(upstream, obsList = []) {
@@ -21,7 +27,7 @@ async function front(upstream, obsList = []) {
   s.on('upgrade', (req, socket, head) => proxyUpgrade(req, socket, head, upstream(), {}, null, {}));
   return listen(s);
 }
-function get(port, p = '/', { method = 'GET', body, agent = false, timeout = 5000 } = {}) {
+function get(port, p = '/', { method = 'GET', body, agent = false, timeout = 60e3 } = {}) {
   return new Promise((resolve, reject) => {
     const rq = http.request({ host: '127.0.0.1', port, path: p, method, agent, headers: body ? { 'content-length': Buffer.byteLength(body) } : {} }, (r) => {
       let b = ''; r.on('data', (c) => { b += c; }); r.on('end', () => resolve({ status: r.statusCode, headers: r.headers, body: b }));
@@ -72,40 +78,45 @@ test('kept-alive connections to a site are dropped before the site\'s usual 5 s'
 
 test('one hung site: a capped number wait for it, the rest are refused at once, other sites unaffected', async () => {
   UPSTREAM.maxWaiting = 2;
-  const hung = http.createServer(() => {});   // never answers
+  let held = 0;
+  const hung = http.createServer(() => { held++; });   // never answers
   const hungPort = await listen(hung);
   const fine = http.createServer((_q, r) => r.end('fine'));
   const finePort = await listen(fine);
   let to = hungPort;
   const gw = await front(() => `http://127.0.0.1:${to}`);
-  const waiting = [get(gw, '/', { timeout: 60e3 }).catch(() => null), get(gw, '/', { timeout: 60e3 }).catch(() => null)];
-  await sleep(150);
-  const t0 = Date.now();
+  UPSTREAM.answerMs = 600e3;   // the two go on waiting for the whole test
+  const waiting = [get(gw, '/', { timeout: 0 }).catch(() => null), get(gw, '/', { timeout: 0 }).catch(() => null)];
+  await until('both requests wait at the hung site', () => held === 2);
   const third = await get(gw);
   assert.equal(third.status, 503);
   assert.ok(third.headers['retry-after']);
-  assert.ok(Date.now() - t0 < 1000, 'refused at once');
+  assert.match(third.body, /is busy/, 'refused at once: the gateway answered while the two still wait');
+  assert.equal(held, 2, 'not sent to the site');
   to = finePort;
   assert.equal((await get(gw)).body, 'fine', 'another upstream still answers');
   hung.closeAllConnections();
   await Promise.all(waiting);
 });
 
-test('the breaker opens after failures in a row, answers 503 at once, and closes when a trial succeeds', async () => {
-  UPSTREAM.failures = 3; UPSTREAM.openMs = 300; UPSTREAM.answerMs = 200;
+test('the breaker opens after failures in a row, answers 503 at once, and closes when a trial succeeds', async (t) => {
+  // The breaker reads the time from Date: it stands still here and is moved by hand.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  UPSTREAM.failures = 3; UPSTREAM.openMs = 300; UPSTREAM.answerMs = 500;
   let answer = false, seen = 0;
   const site = http.createServer((_q, r) => { seen++; if (answer) r.end('back'); });
   const port = await listen(site);
   const gw = await front(() => `http://127.0.0.1:${port}`);
   for (let i = 0; i < 3; i++) assert.equal((await get(gw)).status, 504);
-  assert.equal(seen, 3);
-  const t0 = Date.now();
+  await until('the site saw all three', () => seen === 3);
+  UPSTREAM.answerMs = DEFAULTS.answerMs;
+  answer = true;
+  t.mock.timers.tick(299);
   const r = await get(gw);
   assert.equal(r.status, 503);
-  assert.ok(Date.now() - t0 < 150, 'not sent to the site');
-  assert.equal(seen, 3);
-  await sleep(350);
-  answer = true;
+  assert.match(r.body, /upstream_open/);
+  assert.equal(seen, 3, 'not sent to the site');
+  t.mock.timers.tick(1);
   assert.equal((await get(gw)).body, 'back', 'the trial request goes through');
   assert.equal((await get(gw)).body, 'back', 'closed again');
   assert.equal(seen, 5);
@@ -126,17 +137,18 @@ test('a refused connection counts as a failure too', async () => {
 });
 
 test('a websocket handshake the visitor leaves does not leave the site\'s socket open', async () => {
+  UPSTREAM.upgradeMs = 600e3;   // so that only the visitor leaving can close the site's socket
   const open = new Set();
+  let came = 0;
   const site = http.createServer();
   site.on('upgrade', (_req, sock) => {
-    open.add(sock);
+    open.add(sock); came++;
     // A real site reads its socket and closes it when the other side ends it.
     sock.resume();
     sock.on('end', () => sock.end());
     sock.on('close', () => open.delete(sock));
     sock.on('error', () => {});
-    // The site is slow to accept (before: its socket stayed open until the 15 s handshake limit).
-    setTimeout(() => { if (!sock.destroyed) sock.write('HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: websocket\r\n\r\n'); }, 5000).unref();
+    // The site never accepts (before: its socket stayed open until the 15 s handshake limit).
   });
   const port = await listen(site);
   const gw = await front(() => `http://127.0.0.1:${port}`);
@@ -144,9 +156,8 @@ test('a websocket handshake the visitor leaves does not leave the site\'s socket
   c.on('error', () => {});
   await new Promise((r) => c.once('connect', r));
   c.write('GET /ws HTTP/1.1\r\nhost: x\r\nconnection: Upgrade\r\nupgrade: websocket\r\n\r\n');
-  await sleep(100);
+  await until('the handshake reached the site', () => came === 1);
   assert.equal(open.size, 1);
   c.destroy();   // the visitor leaves before the site answered
-  await sleep(600);
-  assert.equal(open.size, 0, 'the site\'s side was closed');
+  await until('the site\'s side was closed', () => open.size === 0);
 });
