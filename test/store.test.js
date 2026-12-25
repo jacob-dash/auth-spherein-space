@@ -215,12 +215,13 @@ async function sharedContract(s) {
   assert.equal(await s.get('z'), null, 'no time left: not kept');
   const key = `c${crypto.randomBytes(4).toString('hex')}`;
   assert.equal(await s.count(key), 0);
-  assert.equal(await s.hit(key, 150), 1);
-  assert.equal(await s.hit(key, 150), 2);
+  assert.equal(await s.hit(key, 60e3), 1);
+  assert.equal(await s.hit(key, 60e3), 2);
   assert.equal(await s.count(key), 2);
+  assert.equal(await s.hit(`${key}-short`, 150), 1);
   await sleep(260);
-  assert.equal(await s.count(key), 0, 'the window ends');
-  assert.equal(await s.hit(key, 150), 1);
+  assert.equal(await s.count(`${key}-short`), 0, 'the window ends');
+  assert.equal(await s.hit(`${key}-short`, 150), 1);
   // one value, many takers at once: exactly one gets it
   await s.set('prize', 'p', 5000);
   const got = await Promise.all(Array.from({ length: 20 }, () => s.take('prize')));
@@ -260,7 +261,7 @@ test('PostgreSQL: two instances hold the same records', { skip: !PG && 'SPHERE_T
     return st;
   };
   const a = await open(), b = await open();
-  const until = async (fn, what) => { for (let i = 0; i < 100; i++) { if (fn()) return; await sleep(20); } assert.fail(what); };
+  const until = async (fn, what) => { for (let i = 0; i < 1500; i++) { if (fn()) return; await sleep(20); } assert.fail(what); };
   try {
     const token = a.newSession('77', 'owner', ['hwk'], 1, '');
     assert.equal(await a.durable(), true);
@@ -378,7 +379,7 @@ test('PostgreSQL: a link made by scripts/enroll.mjs reaches every instance and i
     return st;
   };
   const a = await open(), b = await open();
-  const until = async (fn, what) => { for (let i = 0; i < 150; i++) { if (fn()) return; await sleep(20); } assert.fail(what); };
+  const until = async (fn, what) => { for (let i = 0; i < 1500; i++) { if (fn()) return; await sleep(20); } assert.fail(what); };
   try {
     const d = tmp(), cfg = path.join(d, 'config.json');
     fs.writeFileSync(cfg, JSON.stringify({ authHost: 'auth.test.local', allowedGithubIds: [77] }));

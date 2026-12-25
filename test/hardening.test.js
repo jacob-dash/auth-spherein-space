@@ -15,6 +15,9 @@ const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'sphere-hard
 after(() => { for (const d of dirs) fs.rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });
 const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
 
+// Milliseconds of processor time this process has used: a busy PC makes the clock run on, not this.
+const cpuMs = () => { const c = process.cpuUsage(); return (c.user + c.system) / 1000; };
+
 test('reading a page takes time in step with its size, whatever it holds', () => {
   const base = new URL('https://example.com/');
   const SIZE = 400 * 1024;
@@ -39,9 +42,9 @@ test('reading a page takes time in step with its size, whatever it holds', () =>
     'nested hidden': fill('<head><svg><noscript>'),
   };
   for (const [name, html] of Object.entries(hostile)) {
-    const t0 = performance.now();
+    const t0 = cpuMs();
     readHtml(html, base);
-    const ms = performance.now() - t0;
+    const ms = cpuMs() - t0;
     // A linear pass over 400 KB takes a few ms; the quadratic ones took 8 to 30 s.
     assert.ok(ms < 1500, `${name}: ${Math.round(ms)} ms`);
   }

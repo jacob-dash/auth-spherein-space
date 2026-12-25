@@ -97,23 +97,34 @@ test('diffConfig names sites by host', () => {
   assert.equal(describeDiff(d), `added ${FLIP}; removed ${TWO}; changed ${ONE}`);
 });
 
-test('watchConfig sees a rename-over and settles before calling', async () => {
+test('watchConfig sees a rename-over and settles before calling', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sphere-cfgwatch-'));
   const f = path.join(dir, 'c.json');
   fs.writeFileSync(f, '{}');
-  let calls = 0;
-  const w = watchConfig(f, () => { calls++; }, { pollMs: 100, debounceMs: 150 });
+  // The settling time is counted by hand, so a busy PC cannot stretch the gaps between the writes past it.
+  const realTimeout = setTimeout, pause = (ms) => new Promise((r) => realTimeout(r, ms));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const seen = [];
+  const w = watchConfig(f, () => { seen.push(fs.readFileSync(f, 'utf8')); }, { pollMs: 100, debounceMs: 150 });
+  // Lets the settling time pass again and again until the caller was told; only a write nobody sees reaches the limit.
+  const settle = async (what, done) => {
+    for (const end = performance.now() + 60e3; ;) {
+      t.mock.timers.tick(150);
+      if (done()) return;
+      assert.ok(performance.now() < end, what);
+      await pause(20);
+    }
+  };
   try {
-    await sleep(150);
-    for (let i = 0; i < 4; i++) { writeAtomic(f, `{"n": ${i}}`); await sleep(20); }
-    await sleep(500);
-    // One for the burst; the stat check may see the last write's times settle once more on
-    // Windows. The caller compares content, so an extra call costs one read.
-    assert.ok(calls >= 1 && calls <= 2, `${calls} calls for a burst of 4 writes`);
-    const was = calls;
+    await pause(150);
+    for (let i = 0; i < 4; i++) { writeAtomic(f, `{"n": ${i}}`); await pause(20); }
+    await pause(500);
+    t.mock.timers.tick(149);
+    assert.equal(seen.length, 0, 'not before it settled');
+    await settle('the burst is seen', () => seen.length);
+    assert.deepEqual(seen, ['{"n": 3}'], 'one call for a burst of 4 writes');
     fs.writeFileSync(f, '{"n": 99}');
-    await sleep(500);
-    assert.ok(calls > was, 'a later write is seen');
+    await settle('a later write is seen', () => seen.at(-1) === '{"n": 99}');
   } finally { w.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -175,7 +186,7 @@ function request(host, p) {
   });
 }
 const healthz = async () => JSON.parse((await request(AUTH, '/healthz')).body);
-async function until(what, check, ms = 5000) {
+async function until(what, check, ms = 60e3) {
   const end = Date.now() + ms;
   for (;;) {
     if (await check()) return;
@@ -268,12 +279,14 @@ test('requests see the whole old config or the whole new one', async () => {
     }
   })();
   try {
+    await until('an answer under v1', () => seen.get('200 one'));
     for (let i = 0; i < 6; i++) {
       writeConfig(JSON.stringify(i % 2 ? v1 : v2));
       await sleep(350);
     }
     writeConfig(JSON.stringify(v2));
     await until('v2', async () => (await request(FLIP, '/')).status === 401);
+    await until('an answer under v2', () => seen.get('401 '));
   } finally {
     stop = true;
     await hammer;

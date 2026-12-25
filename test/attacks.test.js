@@ -41,11 +41,14 @@ test('ordinary paths are left alone', () => {
   }
 });
 
+// Milliseconds of processor time this process has used: a busy PC makes the clock run on, not this.
+const cpuMs = () => { const c = process.cpuUsage(); return (c.user + c.system) / 1000; };
+
 // classifyUrl runs on every signed-out request, on the one thread that serves every site: a URL
 // must never be able to make it slow. "union" followed by /**/ comments once took twice as long
 // for each comment added, so a URL of 200 characters could hold the thread for hours.
 test('no URL makes the classifier slow', () => {
-  const timed = (url) => { const t0 = performance.now(); const kind = classifyUrl(url); return { kind, ms: performance.now() - t0 }; };
+  const timed = (url) => { const t0 = cpuMs(); const kind = classifyUrl(url); return { kind, ms: cpuMs() - t0 }; };
   // Four times what a request line may hold, so time growing with the square of the length shows even here.
   const long = 64000;
   const urls = {
@@ -239,7 +242,7 @@ test('portal: probes and walls from outside show up live; inside traffic does no
   await request(`private.${RP}`, '/', visitor);
   await request(`private.${RP}`, '/inside');   // no CF header: the test's own 127.0.0.1
   let v;
-  const end = Date.now() + 5000;
+  const end = Date.now() + 60e3;
   do {
     v = (await request(AUTH, '/api/attacks', as(TOKENS.key))).json;
     if (v?.events?.length >= 3) break;
@@ -256,7 +259,7 @@ test('portal: probes and walls from outside show up live; inside traffic does no
   assert.ok(!JSON.stringify(v).includes('union'));
   // The request log on disk has the pattern's name and not the query.
   const day = new Date().toISOString().slice(0, 10);
-  const until = Date.now() + 3000;
+  const until = Date.now() + 60e3;
   let text = '';
   while (Date.now() < until && !text.includes('"sphere.threat":"injection"')) {
     try { text = fs.readFileSync(path.join(dir, 'requests', `${day}.jsonl`), 'utf8'); } catch { /* not yet */ }

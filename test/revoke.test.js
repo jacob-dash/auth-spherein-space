@@ -94,12 +94,12 @@ test('an app taken from a member and given back works again on both instances, a
 });
 
 test('a session that runs out ends its connections', opts, async () => {
-  await w.db.query('INSERT INTO sphere_state (kind, key, value) VALUES ($1, $2, $3)', ['sessions', sha(T.brief), session('1', ['hwk'], { expiresAt: Date.now() + 4000 })]);
+  await w.db.query('INSERT INTO sphere_state (kind, key, value) VALUES ($1, $2, $3)', ['sessions', sha(T.brief), session('1', ['hwk'], { expiresAt: Date.now() + 10e3 })]);
   await w.db.query("SELECT pg_notify('sphere_state', $1)", [JSON.stringify({ o: 'test', k: 'sessions', key: sha(T.brief) })]);
   await until('both to know the session', async () => (await request(w.A, ENF, '/', { headers: { cookie: as(T.brief) } })).status === 200
-    && (await request(w.B, ENF, '/', { headers: { cookie: as(T.brief) } })).status === 200, 3000);
+    && (await request(w.B, ENF, '/', { headers: { cookie: as(T.brief) } })).status === 200, 9000);
   const c = [await socket(w.A, ENF, as(T.brief)), await stream(w.B, ENF, as(T.brief))];
-  await ended(c, 'the expired session\'s connections to close', 9000);
+  await ended(c, 'the expired session\'s connections to close', 20e3);
 });
 
 test('a config change that takes access away ends those connections; one that does not, cuts nothing', opts, async () => {
@@ -183,10 +183,10 @@ test('signing out on an instance that has not heard of the session still ends it
     await sleep(500);
     await w.db.query('INSERT INTO sphere_state (kind, key, value) VALUES ($1, $2, $3)', ['sessions', sha(T.late), session('1')]);
     await w.db.query("SELECT pg_notify('sphere_state', $1)", [JSON.stringify({ o: 'test', k: 'sessions', key: sha(T.late) })]);
-    await until('A to know the session', () => known(w.A), 3000);
+    await until('A to know the session', () => known(w.A), 15e3);
     const c = await socket(w.A, ENF, as(T.late));
     assert.equal((await post(w.B, '/logout', {}, T.late)).status, 503, 'not promised: B cannot reach the database');
-    await ended([c], 'the session\'s connection on A to close', 3000);
+    await ended([c], 'the session\'s connection on A to close', 15e3);
     assert.equal(await known(w.A), false);
   } finally { await w.B.pg.up(); }
   await until('the session to be gone from the database', async () => !(await w.row('sessions', sha(T.late))), 15e3);
@@ -213,13 +213,13 @@ test('an API call still running ends when its key is revoked or loses a scope th
   const c1 = await call(w.B, one.key), c2 = await call(w.B, two.key), c3 = await call(w.A, two.key);
   assert.deepEqual([c1.got, c2.got, c3.got], [undefined, undefined, undefined], 'still running');
   assert.equal((await post(w.A, '/api/apikeys/revoke', { id: one.id }, T.keep)).status, 200);
-  await ended([c1], 'the revoked key\'s call to end', 3000);
+  await ended([c1], 'the revoked key\'s call to end', 10e3);
   await alive([c2, c3], 'another key\'s call was cut');
   assert.equal((await post(w.A, '/api/apikeys/edit', { id: two.id, scopes: [SCOPE, 'write'] }, T.keep)).status, 200);
   await sleep(1500);
   await alive([c2, c3], 'the call does not need the scope that went');
   assert.equal((await post(w.A, '/api/apikeys/edit', { id: two.id, scopes: ['health'] }, T.keep)).status, 200);
-  await ended([c2, c3], 'the narrowed key\'s calls to end', 3000);
+  await ended([c2, c3], 'the narrowed key\'s calls to end', 10e3);
 });
 
 test('made-up sessions "signed out" in a flood are turned away, and real sign-outs still work', opts, async () => {
@@ -235,11 +235,11 @@ test('made-up sessions "signed out" in a flood are turned away, and real sign-ou
 test('"sign out everywhere" ends open connections on both instances', opts, async () => {
   await w.db.query('INSERT INTO sphere_state (kind, key, value) VALUES ($1, $2, $3)', ['sessions', sha(T.every), session('2')]);
   await w.db.query("SELECT pg_notify('sphere_state', $1)", [JSON.stringify({ o: 'test', k: 'sessions', key: sha(T.every) })]);
-  await sleep(500);
+  for (const g of both()) await until('both to know the session', async () => (await request(g, ENF, '/', { headers: { cookie: as(T.every) } })).status === 200, 15e3);
   const c = [];
   for (const g of both()) c.push(await socket(g, ENF, as(T.every)), await stream(g, ENF, as(T.every)));
   assert.equal((await post(w.A, '/logout-all', {}, T.every)).status, 200);
-  await ended(c, 'the connections to close', 5000);
+  await ended(c, 'the connections to close', 15e3);
 });
 
 // ---------- the store alone: late writes ----------
