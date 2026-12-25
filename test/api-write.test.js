@@ -151,7 +151,7 @@ test("a write counts in its app's hourly bucket, with a message that says so", a
   assert.match(over.json.error.message, /^Translations are limited to 30 an hour per key\./);
   assert.ok(Number(over.headers['retry-after']) > 0);
   const me = await req('/v1/me', { key: 'sph_full' });
-  assert.deepEqual(me.json.rate_limit.per_hour, { stays: 12, translate: 30, captcha: 20 });
+  assert.deepEqual(me.json.rate_limit.per_hour, { stays: 12, translate: 30, captcha: 20, subdomains: 20 });
 });
 
 test('MCP never offers a write: not from the real spec, not from a POST, not from an x-write GET', async () => {
@@ -161,7 +161,7 @@ test('MCP never offers a write: not from the real spec, not from a POST, not fro
     '/v1/c': { get: { operationId: 'getC', summary: 'C', 'x-write': true } },
   } };
   assert.deepEqual(mcpTools(doc).map((t) => t.def.name), ['getA']);
-  const real = spec({ host: 'api.test', scopes: SCOPES, limits: { all: 120, web: 30, stays: 12, translate: 30, captcha: 20 }, dnsTypes: [], games: {}, boards: [] });
+  const real = spec({ host: 'api.test', scopes: SCOPES, limits: { all: 120, web: 30, stays: 12, translate: 30, captcha: 20, subdomains: 20 }, dnsTypes: [], games: {}, boards: [] });
   const names = new Set(mcpTools(real).map((t) => t.def.name));
   for (const [p, item] of Object.entries(real.paths)) {
     for (const [method, op] of Object.entries(item)) {
@@ -192,7 +192,7 @@ test('the write scope is offered in the portal list and described; it is not an 
   const { APP_SCOPES } = await import('../src/apps.js');
   assert.ok(SCOPES.write && /never offered on MCP/i.test(SCOPES.write));
   assert.equal(APP_SCOPES.write, undefined);
-  const doc = spec({ host: 'api.test', scopes: SCOPES, limits: { all: 120, web: 30, stays: 12, translate: 30, captcha: 20 }, dnsTypes: [], games: {}, boards: [] });
+  const doc = spec({ host: 'api.test', scopes: SCOPES, limits: { all: 120, web: 30, stays: 12, translate: 30, captcha: 20, subdomains: 20 }, dnsTypes: [], games: {}, boards: [] });
   assert.match(doc.info.description, /\*\*Writes\.\*\*/);
-  assert.match(doc.info.description, /30 translations an hour and 20 captcha skips an hour/);
+  assert.match(doc.info.description, /30 translations an hour, 20 captcha skips an hour and 20 subdomain scans an hour/);
 });

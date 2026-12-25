@@ -409,7 +409,7 @@ test('threads: no Discord ids; find is a web call with a checked board', async (
 
 test('connector scopes: one per app, each described; the slow or costly ones have an hourly bucket', async () => {
   const { APP_SCOPES, APP_BUCKETS } = await import('../src/apps.js');
-  for (const s of ['nova', 'captcha', 'crm', 'relays', 'translate', 'jobs', 'eve']) {
+  for (const s of ['nova', 'captcha', 'crm', 'relays', 'translate', 'subdomains', 'jobs', 'eve']) {
     assert.ok(typeof APP_SCOPES[s] === 'string' && APP_SCOPES[s].length > 20, `scope ${s}`);
   }
   // What each app's connector must never hand out is said in its scope, so a key's owner sees it.
@@ -425,11 +425,12 @@ test('connector scopes: one per app, each described; the slow or costly ones hav
 });
 
 test('every connector route is a GET until a write is added on purpose; POST finds none of them', () => {
+  const both = new Set(['/v1/subdomains/scans']);  // a write that shares its address with a read, on purpose
   for (const p of apps.paths) {
     if (p.startsWith('POST ')) continue;
     const r = apps.route(p);
     assert.equal(r.method, 'GET', p);
-    assert.equal(apps.route(p, 'POST'), null, `${p} must not take POST`);
+    if (!both.has(p)) assert.equal(apps.route(p, 'POST'), null, `${p} must not take POST`);
   }
   assert.equal(apps.route('/v1/music/playlists/7', 'POST'), null, 'id paths too');
   assert.equal(apps.route('/v1/news/events/ev_a', 'POST'), null);

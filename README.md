@@ -365,7 +365,7 @@ payments status: counts and company names, never contacts, calls or emails), plu
 public name and a v2 assertion for the key's owner with `amr: ["api"]` (never `hwk` or `guest`), and keep only
 listed fields. Sources that are not sites can be pointed elsewhere with `"apiSources"` in the config. They are
 only useful with matching apps; `/openapi.json` on a running gateway lists every path with its parameters.
-Further scopes `nova`, `captcha`, `relays`, `translate`, `jobs` and `eve` are reserved for the connectors
+Further scopes `nova`, `captcha`, `relays`, `translate`, `subdomains`, `jobs` and `eve` are reserved for the connectors
 being added app by app; each reads nothing until its routes land.
 
 A site lets those calls in route by route: the verifiers in `clients/` have `amrAllows` (Python `amr_allows`,
@@ -374,9 +374,9 @@ Rust `amr_allows`, and a Go copy in the donut hub), which takes an `apiRoutes` l
 only for an `amr` that also has `write`, `*` is one segment of letters, digits, `_` or `-`, and anything not listed
 still needs a security key (`hwk`, and no `api`).
 
-Writes: the owner allowed a few changes through the API (translating an image, skipping a captcha check). A write
+Writes: the owner allowed a few changes through the API (translating an image, skipping a captcha check, starting a subdomain scan). A write
 route is a `POST`, needs the `write` scope as well as the app's own, counts in its app's hourly bucket (translate 30,
-captcha 20), reads its body only after every check (64 KB unless the route says more), calls the app once with
+captcha 20, subdomains 20), reads its body only after every check (64 KB unless the route says more), calls the app once with
 `amr: ["api", "write"]`, is never shared, cached or retried, and is never an MCP tool.
 
 Nothing is served after a failed read: calls within 5 s share one upstream read (searches: 1 minute), an app that
