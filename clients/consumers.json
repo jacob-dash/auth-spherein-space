@@ -26,6 +26,7 @@
     { "file": "tv.js", "dest": "Flights/public/tv.js" },
     { "file": "tv.js", "dest": "Hytale-V/meridian/orbi/web/tv.js" },
     { "file": "tv.js", "dest": "manga-spherein-space/web/tv.js" },
+    { "file": "tv.js", "dest": "music-spherein-space/web/tv.js" },
     { "file": "tv.js", "dest": "NewsMap/public/tv.js" },
     { "file": "tv.js", "dest": "waifu/web/tv.js" },
     { "file": "tv.js", "dest": "west-spherein-space/web/tv.js" },
