@@ -11,6 +11,9 @@ if [ "${SPHERE_CHECKS:-on}" = "off" ]; then
   exit 0
 fi
 cd "$(git rev-parse --show-toplevel)" || exit 1
+# In a linked worktree git sets GIT_DIR for its hooks. The tests make repositories of their own, and with it they would
+# commit to this one and change its config (core.bare) instead.
+unset $(git rev-parse --local-env-vars)
 log=$(mktemp) || exit 1
 start=$(date +%s)
 if ! npm run test:full >"$log" 2>&1 </dev/null; then
