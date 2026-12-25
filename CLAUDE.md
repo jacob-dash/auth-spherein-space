@@ -91,7 +91,7 @@ secrets) are in the owner's private notes (SPHERE.md), not here.
 
 ## Key check before sensitive changes
 - Portal changes that hand out or keep access (API keys made or edited, security keys added or removed,
-  People made, changed or re-invited, guest links, device approval) call `needKey(res, s)` after their
+  People made, changed or re-invited, guest links made or extended, device approval) call `needKey(res, s)` after their
   `canApprove` check: the key must have been shown in this session within `security.keyCheckMinutes`
   (session field `authAt`, `keyCheckedAt()` in `src/store.js`). A new change of that kind must call it too.
   Taking access away never does. The portal's `post()` answers the 403 (`keyCheck: true`) with a key touch

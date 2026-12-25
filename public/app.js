@@ -332,7 +332,46 @@
     });
   }
 
+  // ---------- who used a link or an account ----------
+  // The browser's full user agent, one line until it is pressed.
+  const uaLine = (ua) => (ua ? `<button type="button" class="ua" title="${esc(ua)}">${esc(ua)}</button>` : '');
+  document.addEventListener('click', (e) => { const b = e.target.closest?.('.ua'); if (b) b.classList.toggle('open'); });
+  async function seenDialog(title, query) {
+    const ul = $('seen');
+    $('seen-title').textContent = title;
+    ul.innerHTML = '<li class="empty">Loading…</li>';
+    $('seen-dialog').showModal();
+    const r = await getJson('/api/visitors?' + new URLSearchParams(query)).catch(() => null);
+    const empty = (text) => { ul.innerHTML = `<li class="empty">${esc(text)}</li>`; };
+    if (!r?.ok) return empty(r?.data.error || 'Could not load this. Try again.');
+    const when = (t) => new Date(t).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+    if (r.data.visitors) {
+      if (!r.data.visitors.length) return empty('Nobody recorded yet.');
+      ul.innerHTML = r.data.visitors.map((v) => `<li><span class="row-text"><b>${esc([v.ip || 'Unknown address', v.country].filter(Boolean).join(' '))}</b>
+        <span>${[v.device, 'first ' + when(v.firstAt), 'active ' + ago(v.at)].filter(Boolean).map(esc).join(' · ')}</span>${uaLine(v.ua)}</span></li>`).join('');
+    } else {
+      if (!r.data.signins.length) return empty('No sign-ins in the last 90 days.');
+      ul.innerHTML = r.data.signins.map((e) => `<li><span class="row-text"><b>${esc([e.ip || 'Unknown address', e.country].filter(Boolean).join(' '))}${e.outcome === 'success' ? '' : ` <span class="chip bad">${esc(e.what)}</span>`}</b>
+        <span>${[e.method, e.device, when(e.at)].filter(Boolean).map(esc).join(' · ')}</span>${uaLine(e.ua)}</span></li>`).join('');
+    }
+  }
+
   // ---------- guest links ----------
+  function extendDialog(p) {
+    const d = $('extend-dialog'), okb = $('extend-ok'), msg = $('extend-msg');
+    $('extend-text').textContent = `${p.site}${p.label ? ` (${p.label})` : ''}: ${left(p.expiresAt)}. The link stays the same.`;
+    msg.hidden = true;
+    $('extend-cancel').onclick = () => d.close();
+    $('extend-form').onsubmit = async (e) => {
+      e.preventDefault();
+      msg.hidden = true; busy(okb, true);
+      const r = await post('/api/passes/extend', { id: p.id, hours: Number($('extend-hours').value) });
+      busy(okb, false);
+      if (!r.ok) { msg.textContent = r.data.error || 'Could not extend the link.'; msg.hidden = false; return; }
+      d.close(); toast(`Link extended: ${left(r.data.pass.expiresAt)}`); load();
+    };
+    d.showModal();
+  }
   function left(t) {
     const s = (t - Date.now()) / 1000;
     if (s < 3600) return `${Math.max(1, Math.round(s / 60))} min left`;
@@ -351,8 +390,14 @@
     ul.innerHTML = me.passes.map((p) => `<li>
       <span class="row-icon">${I.link}</span>
       <span class="row-text"><b>${esc(p.site)}${p.label ? ` <span class="chip">${esc(p.label)}</span>` : ''}</b>
-        <span>${esc(left(p.expiresAt))} · ${p.uses ? `opened ${p.uses}×, active ${esc(ago(p.seenAt))}` : 'not opened yet'}</span></span>
-      <button class="btn sm ghost quiet" data-pass="${esc(p.id)}">Turn off</button></li>`).join('');
+        <span>${esc(left(p.expiresAt))} · ${p.uses ? `opened ${p.uses}×${p.visitors > 1 ? ` by ${p.visitors} browsers` : ''}, active ${esc(ago(p.seenAt))}` : 'not opened yet'}</span></span>
+      <span class="row-actions">
+        <button class="btn ghost icon" data-seen="${esc(p.id)}" title="Who used it" aria-label="Who used the link for ${esc(p.label || p.site)}">${I.person}</button>
+        <button class="btn sm ghost" data-extend="${esc(p.id)}">Extend</button>
+        <button class="btn sm ghost quiet" data-pass="${esc(p.id)}">Turn off</button></span></li>`).join('');
+    const passOf = (id) => me.passes.find((p) => p.id === id);
+    ul.querySelectorAll('[data-seen]').forEach((b) => { b.onclick = () => { const p = passOf(b.dataset.seen); seenDialog(`Who used ${p.label || p.site}`, { pass: p.id }); }; });
+    ul.querySelectorAll('[data-extend]').forEach((b) => { b.onclick = () => extendDialog(passOf(b.dataset.extend)); });
     ul.querySelectorAll('[data-pass]').forEach((b) => {
       b.onclick = async () => {
         busy(b, true);
@@ -422,6 +467,7 @@
         <span class="row-text"><b>${esc(m.name)} ${state}</b>
           <span>${esc(m.sites.join(', ') || 'No apps')} · ${when} · ${m.seenAt ? 'active ' + esc(ago(m.seenAt)) : 'not signed in yet'}</span></span>
         <span class="row-actions">
+          <button class="btn ghost icon" data-seen title="Sign-ins" aria-label="Sign-ins of ${esc(m.name)}">${I.clock}</button>
           <button class="btn ghost icon" data-invite title="New invite link" aria-label="New invite link for ${esc(m.name)}">${I.link}</button>
           <button class="btn ghost icon" data-edit title="Edit" aria-label="Edit ${esc(m.name)}">${I.pencil}</button>
           <button class="btn ghost icon quiet" data-remove title="Remove" aria-label="Remove ${esc(m.name)}">${I.trash}</button>
@@ -429,6 +475,7 @@
     }).join('');
     ul.querySelectorAll('li[data-id]').forEach((li) => {
       const m = me.members.find((x) => x.id === li.dataset.id);
+      li.querySelector('[data-seen]').onclick = () => seenDialog(`Sign-ins of ${m.name}`, { member: m.id });
       li.querySelector('[data-edit]').onclick = () => personDialog(m);
       li.querySelector('[data-invite]').onclick = () => ask({
         title: `New invite for ${m.name}?`, ok: 'Make link',
@@ -651,7 +698,7 @@
       const detail = [e.method, e.user, e.device, where, e.site && 'for ' + (names[e.site] || e.site), ago(e.at)].filter(Boolean);
       return `<li><span class="row-icon${bad ? ' bad' : ''}">${icon}</span>
         <span class="row-text"><b>${esc(e.what)}${bad && e.reason ? ': ' + esc(e.reason) : ''} ${chips}</b>
-          <span>${detail.map(esc).join(' · ')}</span></span></li>`;
+          <span>${detail.map(esc).join(' · ')}</span>${uaLine(e.ua)}</span></li>`;
     }).join('');
   }
 

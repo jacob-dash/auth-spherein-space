@@ -101,6 +101,7 @@ test('a session whose key was shown long ago must show it again before a sensiti
   const asks = [
     ['/api/apikeys/create', { name: 'x', scopes: ['health'], days: 30 }],
     ['/api/passes/create', { hosts: [SITE], hours: 1 }],
+    ['/api/passes/extend', { id: 'nope', hours: 1 }],
     ['/api/members/create', { name: 'Sam', hosts: [SITE], days: 7 }],
     ['/api/keys/delete', { id: key.id }],
     ['/webauthn/register/options', {}],

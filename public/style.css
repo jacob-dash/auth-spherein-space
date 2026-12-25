@@ -277,7 +277,9 @@ body.login {
 .row-text { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.35; }
 .row-text b { display: flex; align-items: center; gap: 8px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row-text span { color: var(--text-2); font-size: 13px; }
-.row-actions { display: flex; gap: 2px; flex: none; }
+.row-actions { display: flex; align-items: center; gap: 2px; flex: none; }
+.ua { display: block; width: 100%; margin: 2px 0 0; padding: 0; border: 0; background: none; color: var(--muted); font: 12px/1.4 var(--mono); text-align: left; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ua.open { white-space: normal; overflow-wrap: anywhere; }
 .row-icon.bad { background: color-mix(in srgb, var(--bad) 13%, transparent); color: var(--bad); }
 .rows.scroll { max-height: 440px; overflow-y: auto; }
 .sec-head .muted.bad { color: var(--bad); }

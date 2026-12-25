@@ -389,6 +389,29 @@ export function portalPage() {
     </form>
   </dialog>
 
+  <dialog id="extend-dialog" class="dialog">
+    <form method="dialog" id="extend-form">
+      <h3>Extend guest link</h3>
+      <p class="muted" id="extend-text"></p>
+      <label class="field"><span>Add</span><select id="extend-hours">
+        <option value="1">1 hour</option><option value="24" selected>1 day</option>
+        <option value="168">1 week</option><option value="720">30 days</option></select></label>
+      <p class="alert" id="extend-msg" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button class="btn ghost" type="button" id="extend-cancel" data-tv-close>Cancel</button>
+        <button class="btn primary" id="extend-ok"><span>Extend</span></button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="seen-dialog" class="dialog">
+    <form method="dialog">
+      <h3 id="seen-title"></h3>
+      <ul class="rows scroll" id="seen"></ul>
+      <div class="dialog-actions"><button class="btn" data-tv-close>Close</button></div>
+    </form>
+  </dialog>
+
   <dialog id="person-dialog" class="dialog">
     <form method="dialog" id="person-form">
       <h3 id="person-title">Add a person</h3>

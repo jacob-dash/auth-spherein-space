@@ -168,6 +168,10 @@ const PASS = '__Host-sphere-pass';
 const PASS_PATH = '/.sphere/pass/';
 const PASS_HOURS = [1, 24, 24 * 7, 24 * 30];
 const PASSES_MAX = 50;
+const PASS_AHEAD = 90 * 86400e3;                 // a link can be extended to at most this far from now
+// The cookie outlives the link on purpose (400 days is the most a browser keeps one): the record decides when
+// access ends, so a link that is extended goes on working for whoever already opened it.
+const PASS_COOKIE = 400 * 86400;
 // People (members) and their invites; API keys.
 const MEMBER_DAYS = [0, 7, 30, 90, 365];         // 0: no end date
 const MEMBERS_MAX = 50;
@@ -405,15 +409,19 @@ async function endFlow(req, res) {
 // Failed sign-ins: logged, slowed down, then locked out, per address and per account, with
 // alerts (src/security.js; "security" in the config).
 const IP_SHAPE = /^[0-9A-Fa-f:.]{2,45}$/;
+// The visitor's address, country and browser, cleaned up for keeping.
+function visitorInfo(req) {
+  const ip = clientIp(req).replace(/%.*$/, '').replace(/^::ffff:(?=\d+\.)/i, ''), country = String(req.headers['cf-ipcountry'] || '');
+  return { ip: IP_SHAPE.test(ip) ? ip : '', country: /^[A-Z0-9]{2}$/.test(country) ? country : '',
+    // eslint-disable-next-line no-control-regex
+    ua: String(req.headers['user-agent'] || '').replace(/[\x00-\x1f\x7f]/g, '').slice(0, 200) };
+}
 const security = createSecurity({ state, limits, log, settings: () => C.security,
   outbox: process.env.SPHERE_AUTH_ALERT_OUTBOX || '',
   pendingWaitMs: Number(process.env.SPHERE_AUTH_PENDING_WAIT_MS) || FLOW_TTL + 5000,
   who: (req) => {
-    const ip = clientIp(req).replace(/%.*$/, '').replace(/^::ffff:(?=\d+\.)/i, ''), ua = String(req.headers['user-agent'] || '');
-    const country = String(req.headers['cf-ipcountry'] || '');
-    return { ip: IP_SHAPE.test(ip) ? ip : '', addr: addrKey(req), country: /^[A-Z0-9]{2}$/.test(country) ? country : '',
-      // eslint-disable-next-line no-control-regex
-      ua: ua.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 200), device: ua ? device(ua) : '', rid: req[TRACE]?.traceId };
+    const ua = String(req.headers['user-agent'] || '');
+    return { ...visitorInfo(req), addr: addrKey(req), device: ua ? device(ua) : '', rid: req[TRACE]?.traceId };
   } });
 // True when this address (or the account in `about`) is locked out; else it has waited its turn.
 async function limited(req, about) {
@@ -1086,8 +1094,21 @@ async function me(s) {
 }
 
 // ---------- guest links ----------
-function publicPass({ id, hosts, label, createdAt, expiresAt, uses, seenAt }) {
-  return { id, hosts, site: hosts.map((h) => C.sites.get(h)?.name || h).join(', '), label, createdAt, expiresAt, uses: uses || 0, seenAt };
+function publicPass({ id, hosts, label, createdAt, expiresAt, uses, seenAt, visitors }) {
+  return { id, hosts, site: hosts.map((h) => C.sites.get(h)?.name || h).join(', '), label, createdAt, expiresAt, uses: uses || 0, seenAt,
+    visitors: visitors?.length || 0 };
+}
+// Who used a guest link (?pass=<id>), or a person's sign-ins (?member=<id>): address, country, browser, newest first.
+function visitorsApi(res, s, url) {
+  if (!canApprove(s)) return json(res, 403, { error: WEAK });
+  const pass = url.searchParams.get('pass'), member = url.searchParams.get('member');
+  if (pass) {
+    const p = state.passesOf(s.userId).find((x) => x.id === pass);
+    if (!p) return json(res, 404, { error: 'No such link.' });
+    return json(res, 200, { visitors: (p.visitors || []).map(({ ip, country, ua, firstAt, at }) => ({ ip, country, ua, device: ua ? device(ua) : '', firstAt, at })) });
+  }
+  if (!member || !state.membersOf(s.userId).some((m) => m.id === member)) return json(res, 404, { error: 'No such person.' });
+  return json(res, 200, { signins: security.list(s.userId, { limit: 100, about: `m:${member}` }) });
 }
 // The apps a request names (hosts: [...], or the older host: "..."), each shareable, no repeats. Null: not usable.
 function shareableHosts(body) {
@@ -1113,6 +1134,20 @@ async function passCreate(req, res, s) {
   json(res, 200, { ok: true, url: hosts.length === 1 ? `https://${hosts[0]}${PASS_PATH}${token}` : `${ORIGIN}/pass/${token}` });
 }
 
+// More time on a link that still works; the link itself stays the same.
+async function passExtend(req, res, s) {
+  if (!canApprove(s)) return json(res, 403, { error: WEAK });
+  if (needKey(res, s)) return;
+  const { id, hours } = await readJson(req).catch(() => ({}));
+  if (!PASS_HOURS.includes(Number(hours))) return json(res, 400, { error: 'Pick how much longer the link works.' });
+  const p = state.extendPass(s.userId, String(id || ''), Number(hours) * 3600e3, PASS_AHEAD);
+  if (p === null) return json(res, 404, { error: 'That link has expired or was turned off. Make a new one.' });
+  if (p === false) return json(res, 400, { error: `A link can work for at most ${PASS_AHEAD / 86400e3} days from now.` });
+  await settled('extending a guest link');
+  log(`${s.login} extended a guest link by ${hours} h`);
+  json(res, 200, { ok: true, pass: publicPass(p) });
+}
+
 // Opening a guest link on the site it names: leave the cookie and go to the front page.
 async function passRedeem(req, res, host, sitecfg) {
   const token = req.url.slice(PASS_PATH.length).split('?')[0];
@@ -1125,8 +1160,8 @@ async function passRedeem(req, res, host, sitecfg) {
     await failed(req, { method: 'guest_link', reason: 'bad_link', site: host });
     return page(410, 'This link has expired or was turned off. Ask for a new one.');
   }
-  state.touchPass(p, true);
-  setCookie(res, PASS, token, { maxAge: Math.floor((p.expiresAt - Date.now()) / 1000) });
+  state.touchPass(p, true, visitorInfo(req));
+  setCookie(res, PASS, token, { maxAge: PASS_COOKIE });
   log(`guest link for ${host}${p.label ? ` (${p.label})` : ''} opened from ${clientIp(req)} (${device(req.headers['user-agent'])})`);
   await security.success(req, { method: 'guest_link', user: p.label ? `guest (${p.label})` : 'guest', userId: p.userId, site: host });
   redirect(res, `https://${host}/`);
@@ -1137,7 +1172,7 @@ function guestOf(req, host, sitecfg) {
   if (!sitecfg?.guests) return null;
   const p = state.pass(cookies(req)[PASS]);
   if (!p || !p.hosts.includes(host) || !C.allowed.has(p.userId)) return null;
-  state.touchPass(p, false);
+  state.touchPass(p, false, visitorInfo(req));
   return { userId: p.userId, login: 'guest', amr: ['guest'], guest: p.id, token: cookies(req)[PASS] };
 }
 // Whether the visitor a request was let in as may still be on this site: the checks of sessionOf, memberOn,
@@ -1488,6 +1523,8 @@ async function portal(req, res, url) {
     return json(res, ok ? 200 : 404, ok ? { ok } : { error: 'No such session.' });
   }
   if (p === '/api/passes/create' && req.method === 'POST') return passCreate(req, res, s);
+  if (p === '/api/passes/extend' && req.method === 'POST') return passExtend(req, res, s);
+  if (p === '/api/visitors' && req.method === 'GET') return visitorsApi(res, s, url);
   if (p === '/api/passes/end' && req.method === 'POST') {
     if (!canApprove(s)) return json(res, 403, { error: WEAK });
     const { id } = await readJson(req).catch(() => ({}));
