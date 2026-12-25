@@ -316,6 +316,7 @@ test('a removal that waited in a queue does not undo what was allowed after it',
     assert.ok(!rows[`sessions ${sha(old)}`], 'the earlier one is gone');
     assert.deepEqual(rows[`members ${m.id}`].hosts, [ENF, TWO]);
     assert.deepEqual(rows[`apikeys ${sha(key)}`].scopes, ['health', 'write']);
+    await until('both to hear of the later sign-in', () => a.session(fresh) && b.session(fresh));   // slower on a full PC
     for (const st of [a, b]) {
       assert.ok(st.session(fresh)); assert.equal(st.session(old), null);
       assert.deepEqual(st.member(m.id).hosts, [ENF, TWO]); assert.deepEqual(st.apiKey(key).scopes, ['health', 'write']);
