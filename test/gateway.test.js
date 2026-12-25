@@ -313,6 +313,42 @@ test('a guest link opens one site only, until it is turned off', async () => {
   assert.equal((await request(ENF, url.pathname)).status, 410);
 });
 
+test('a guest link can be extended, and says who used it', async () => {
+  const owner = { cookie: `__Secure-sphere=${TOKENS.key}` };
+  const made = await post('/api/passes/create', { host: ENF, label: 'Longer', hours: 1 }, TOKENS.key);
+  const url = new URL(JSON.parse(made.body).url);
+  const listed = async () => JSON.parse((await request(AUTH, '/api/me', { headers: owner })).body).passes.find((p) => p.label === 'Longer');
+  const from = (ip, ua) => ({ 'cf-connecting-ip': ip, 'cf-ipcountry': 'NL', 'user-agent': ua });
+  const phone = 'Mozilla/5.0 (iPhone) Safari/604.1', pc = 'Mozilla/5.0 (Windows NT 10.0) Firefox/140.0';
+  const set = (await request(ENF, url.pathname, { headers: from('203.0.113.80', phone) })).headers['set-cookie'].find((c) => c.startsWith('__Host-sphere-pass='));
+  // The browser keeps the cookie past the link's first end date: only the record ends the access.
+  assert.ok(Number(/max-age=(\d+)/i.exec(set)[1]) > 90 * 86400, set);
+  const cookie = set.split(';')[0];
+  for (let i = 0; i < 3; i++) assert.equal((await request(ENF, '/secret', { headers: { ...from('203.0.113.81', pc), cookie } })).status, 200);
+
+  const before = await listed();
+  assert.equal(before.visitors, 2);
+  assert.equal((await post('/api/passes/extend', { id: before.id, hours: 24 }, TOKENS.device)).status, 403);
+  assert.equal((await post('/api/passes/extend', { id: before.id, hours: 5 }, TOKENS.key)).status, 400);
+  assert.equal((await post('/api/passes/extend', { id: 'nope', hours: 24 }, TOKENS.key)).status, 404);
+  assert.equal((await post('/api/passes/extend', { id: before.id, hours: 24 }, TOKENS.key)).status, 200);
+  assert.equal((await listed()).expiresAt, before.expiresAt + 24 * 3600e3);
+  for (let i = 0; i < 2; i++) assert.equal((await post('/api/passes/extend', { id: before.id, hours: 720 }, TOKENS.key)).status, 200);
+  assert.equal((await post('/api/passes/extend', { id: before.id, hours: 720 }, TOKENS.key)).status, 400, '90 days ahead at most');
+
+  const seen = (id, token) => request(AUTH, `/api/visitors?pass=${id}`, { headers: { cookie: `__Secure-sphere=${token}` } });
+  assert.equal((await seen(before.id, TOKENS.device)).status, 403);
+  assert.equal((await seen('nope', TOKENS.key)).status, 404);
+  assert.equal((await request(AUTH, `/api/visitors?pass=${before.id}`, { headers: { cookie } })).status, 401, 'not for the guest');
+  const { visitors } = JSON.parse((await seen(before.id, TOKENS.key)).body);
+  assert.deepEqual(visitors.map((v) => [v.ip, v.country, v.ua, v.device]).sort(),
+    [['203.0.113.80', 'NL', phone, 'Safari on iOS'], ['203.0.113.81', 'NL', pc, 'Firefox on Windows']]);
+
+  assert.equal((await post('/api/passes/end', { id: before.id }, TOKENS.key)).status, 200);
+  assert.equal((await post('/api/passes/extend', { id: before.id, hours: 24 }, TOKENS.key)).status, 404, 'a link turned off stays off');
+  assert.equal((await request(ENF, '/secret', { headers: { cookie } })).status, 401);
+});
+
 test('guest links only for sites that allow them', async () => {
   assert.equal((await post('/api/passes/create', { host: PANEL, hours: 24 }, TOKENS.key)).status, 400);
   const me = JSON.parse((await request(AUTH, '/api/me', { headers: { cookie: `__Secure-sphere=${TOKENS.key}` } })).body);
@@ -1018,7 +1054,7 @@ test('an open path is edge-cacheable only for someone signed out, a secret open 
 test('a JSON body that is not an object is turned away like any bad request', async () => {
   for (const body of ['null', '[]', '42', '"x"', 'true', '{', '']) {
     for (const p of ['/webauthn/login/options', '/webauthn/login/verify', '/api/keys/rename', '/api/sessions/end', '/api/passes/create',
-      '/api/passes/end', '/api/device/check', '/api/device/approve', '/api/keys/delete']) {
+      '/api/passes/end', '/api/passes/extend', '/api/device/check', '/api/device/approve', '/api/keys/delete']) {
       const r = await request(AUTH, p, { method: 'POST', body,
         headers: { origin: `https://${AUTH}`, 'content-type': 'application/json', cookie: `__Secure-sphere=${TOKENS.key}` } });
       assert.ok(r.status < 500, `${p} with ${body || '(nothing)'}: ${r.status}`);

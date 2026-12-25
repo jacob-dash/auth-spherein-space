@@ -252,7 +252,8 @@ To let someone use one app with `"guests": true` without an account: right-click
 `https://<site>/.sphere/pass/<token>`. Opening it leaves a host-only `__Host-sphere-pass` cookie on that site,
 so it opens that site and nothing else: no portal, no other app. The link works on any number of devices until
 it expires or you press **Turn off** in the portal, which stops it on the next request. It is shown once; only its
-hash is stored.
+hash is stored. **Extend** adds time to a link that still works (up to 90 days from now) without changing it, and
+the person button next to it lists who used it: address, country and browser, the newest 50, kept until the link ends.
 
 A link can cover several apps. It then opens on the portal, `https://<authHost>/pass/<token>`, a page with one
 button per app, each going to that app's own `/.sphere/pass/<token>`.
@@ -270,7 +271,7 @@ device. After that they sign in on the normal sign-in page.
 To the sites a person is a guest with `amr: ["guest", "member"]`, so every site that already limits guests
 limits them the same way. Their sessions use the user id `m:<id>`, which no owner check accepts: the portal
 shows them only their apps and a sign-out button. Removing someone (or their end date passing) stops their
-passkeys and sessions on the next request.
+passkeys and sessions on the next request. The clock button next to a person lists their sign-ins with address and browser.
 
 Making or ending guest links, People and API keys needs a session that used a security key.
 

@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
-import { State, legacyRows, openSqlite } from '../src/store.js';
+import { State, VISITORS_MAX, legacyRows, openSqlite } from '../src/store.js';
 import { failover, memoryShared, redisShared } from '../src/shared.js';
 
 const dirs = [];
@@ -13,6 +13,21 @@ const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'sphere-stor
 after(() => { for (const d of dirs) fs.rmSync(d, { recursive: true, force: true }); });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
+
+test('a guest link remembers a bounded number of visitors, without a write for each request', async () => {
+  const st = await State.open({ dataDir: tmp() });
+  const p = st.pass(st.newPass('1', ['a.test'], '', 3600e3));
+  let writes = 0;
+  const update = st.backend.update;
+  st.backend.update = (...a) => { writes++; return update(...a); };
+  for (let i = 0; i < 200; i++) st.touchPass(p, false, { ip: '203.0.113.1', country: 'NL', ua: `browser ${i}` });
+  assert.equal(p.visitors.length, VISITORS_MAX);
+  assert.equal(writes, VISITORS_MAX);
+  st.touchPass(p, true, { ip: '203.0.113.2', country: '', ua: 'opened' });   // an opening is always kept
+  assert.equal(p.visitors.length, VISITORS_MAX);
+  assert.ok(p.visitors.some((v) => v.ua === 'opened'));
+  await st.close();
+});
 
 test('every change is one row, and survives a restart', async () => {
   const dir = tmp();

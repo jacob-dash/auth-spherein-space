@@ -234,15 +234,17 @@ export function createSecurity({ state, limits, who, settings, log = () => {}, o
 
   // ---------- reading it ----------
   // What the portal shows an owner: their own attempts, their members', and those that named
-  // no known account. `ua` and the request id stay out of the list (the CLI prints them).
-  function list(ownerId, { limit = 50 } = {}) {
+  // no known account. The request id stays out of the list (the CLI prints it). `about`: only
+  // the attempts of this user id.
+  function list(ownerId, { limit = 50, about = null } = {}) {
     const id = String(ownerId), mine = new Set(state.membersOf(id).map((m) => `m:${m.id}`));
     const out = [];
     for (const e of state.signins()) {
       if (e.userId && e.userId !== id && !mine.has(e.userId)) continue;
+      if (about && e.userId !== about) continue;
       out.push({ at: e.at, outcome: e.outcome, what: OUTCOMES[e.outcome] || e.outcome, method: METHODS[e.method] || e.method,
         reason: e.reason ? (REASONS[e.reason] || e.reason) : null, user: e.user || null, ip: e.ip || null, country: e.country || null,
-        device: e.device || null, site: e.site || null, flags: e.flags || [] });
+        device: e.device || null, ua: e.ua || null, site: e.site || null, flags: e.flags || [] });
       if (out.length >= limit) break;
     }
     return out;
