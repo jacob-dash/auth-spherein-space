@@ -81,8 +81,8 @@ test('a change nobody finished is adopted once, and taken out when nothing is le
 });
 
 test('an entry no gateway instance wrote signs nobody out', async () => {
-  const map = new Map(), a = instance('a', map), b = instance('b', map, { adoptMs: 10 });
-  const other = crypto.generateKeyPairSync('ed25519').privateKey, old = Date.now() - 1000;
+  const map = new Map(), a = instance('a', map), b = instance('b', map, { adoptMs: 30e3 });
+  const other = crypto.generateKeyPairSync('ed25519').privateKey, old = Date.now() - 60e3;   // far enough from adoptMs that a slow PC changes nothing
   map.set('sessions plain', JSON.stringify({ o: 'x', at: old, f: null, done: false }));
   dead(map, 'sessions otherkey', { at: old, f: null }, other);
   a.st.take('sessions real', null);
