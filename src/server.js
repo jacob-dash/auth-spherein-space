@@ -1138,12 +1138,16 @@ async function passCreate(req, res, s) {
 async function passExtend(req, res, s) {
   if (!canApprove(s)) return json(res, 403, { error: WEAK });
   if (needKey(res, s)) return;
-  const { id, hours } = await readJson(req).catch(() => ({}));
-  if (!PASS_HOURS.includes(Number(hours))) return json(res, 400, { error: 'Pick how much longer the link works.' });
-  const p = state.extendPass(s.userId, String(id || ''), Number(hours) * 3600e3, PASS_AHEAD);
-  if (p === null) return json(res, 404, { error: 'That link has expired or was turned off. Make a new one.' });
-  if (p === false) return json(res, 400, { error: `A link can work for at most ${PASS_AHEAD / 86400e3} days from now.` });
+  const body = await readJson(req).catch(() => ({})), id = String(body.id || ''), hours = Number(body.hours);
+  const gone = () => json(res, 404, { error: 'That link has expired or was turned off. Make a new one.' });
+  if (!PASS_HOURS.includes(hours)) return json(res, 400, { error: 'Pick how much longer the link works.' });
+  // `from`: the end date the portal showed.
+  const p = state.extendPass(s.userId, id, Number(body.from), hours * 3600e3, PASS_AHEAD);
+  if (p === null) return gone();
+  if (p === 'changed') return json(res, 409, { error: 'The link ends at another time by now. Close this and try again.' });
+  if (p === 'max') return json(res, 400, { error: `A link can work for at most ${PASS_AHEAD / 86400e3} days from now.` });
   await settled('extending a guest link');
+  if (!state.passesOf(s.userId).some((x) => x.id === id)) return gone();   // turned off on another instance meanwhile
   log(`${s.login} extended a guest link by ${hours} h`);
   json(res, 200, { ok: true, pass: publicPass(p) });
 }

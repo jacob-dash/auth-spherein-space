@@ -116,6 +116,9 @@ export const SIGNIN_DAYS = 90;
 export const SIGNINS_MAX = 2000;
 // Addresses remembered per owner or member, to tell a sign-in from a new one.
 const ADDRESSES_MAX = 50;
+// How long an ended guest link's record stays (it lets nobody in): another instance may have extended the link and
+// this one not heard yet, and removing it at once would end it for everyone.
+const PASS_KEEP = 86400e3;
 // Address and browser pairs remembered per guest link.
 export const VISITORS_MAX = 50;
 
@@ -544,7 +547,7 @@ export class State {
   prune() {
     const now = Date.now();
     for (const [k, s] of [...this.d.sessions]) if (s.expiresAt < now) this.#remove('sessions', k, { ended: true });
-    for (const [k, p] of [...this.d.passes]) if (p.expiresAt < now) this.#remove('passes', k, { ended: true });
+    for (const [k, p] of [...this.d.passes]) if (p.expiresAt < now - PASS_KEEP) this.#remove('passes', k, { ended: true });
     for (const [k, i] of [...this.d.invites]) if (i.expiresAt < now || !this.d.members.has(i.member)) this.#remove('invites', k, { ended: true });
     for (const [k, a] of [...this.d.apikeys]) if (a.expiresAt && a.expiresAt < now) this.#remove('apikeys', k, { ended: true });
     for (const [k, e] of [...this.d.enrolls]) if (!(e.expiresAt > now)) this.#remove('enrolls', k, { ended: true });
@@ -606,7 +609,7 @@ export class State {
   // `from`: { ip, country, ua } of the visitor, kept with the link (the newest VISITORS_MAX of them).
   touchPass(p, opened, from = null) {
     const now = Date.now(), stale = !p.seenAt || now - p.seenAt > 600e3;
-    const visitors = from && this.#visitors(p, opened, from, now);
+    const visitors = from && this.#visitors(p, from, now);
     const seen = { seenAt: now, ...(visitors ? { visitors } : {}) };
     // A use is counted (a pass may be limited by it); a last-seen alone is low.
     if (opened) this.#save('passes', p, { uses: (p.uses || 0) + 1, ...seen });
@@ -614,12 +617,12 @@ export class State {
   }
   // The link's visitors with this one in it, or null when there is nothing to write. Once the list is full a
   // newcomer waits up to a minute for a place, so a guest who changes their browser's name on every request
-  // does not cost a write each time.
-  #visitors(p, opened, { ip = '', country = '', ua = '' }, now) {
+  // neither costs a write each time nor pushes everyone else off the list.
+  #visitors(p, { ip = '', country = '', ua = '' }, now) {
     const list = Array.isArray(p.visitors) ? p.visitors : [];
     const known = list.find((v) => v.ip === ip && v.ua === ua);
-    if (known ? !opened && now - known.at <= 600e3
-      : !opened && list.length >= VISITORS_MAX && now - Math.max(...list.map((v) => v.at)) < 60e3) return null;
+    if (known ? now - known.at <= 600e3
+      : list.length >= VISITORS_MAX && now - Math.max(...list.map((v) => v.at)) < 60e3) return null;
     return [{ ip, country, ua, firstAt: known?.firstAt || now, at: now }, ...list.filter((v) => v !== known)]
       .sort((a, b) => b.at - a.at).slice(0, VISITORS_MAX);
   }
@@ -627,12 +630,15 @@ export class State {
     const now = Date.now(), id = String(userId);
     return [...this.d.passes.values()].filter((p) => p.userId === id && p.expiresAt > now);
   }
-  // More time on a link that still works, up to `maxMs` from now. Null: no such link; false: past the maximum.
-  extendPass(userId, id, ms, maxMs) {
+  // More time on a link that still works, up to `maxMs` from now. `from`: the end date the caller saw, so asking
+  // twice adds the time once. Null: no such link; 'max': past the maximum; 'changed': it ends at another time by now.
+  extendPass(userId, id, from, ms, maxMs) {
     const p = this.passesOf(userId).find((x) => x.id === id);
     if (!p) return null;
-    const expiresAt = p.expiresAt + ms;
-    if (expiresAt > Date.now() + maxMs) return false;
+    const expiresAt = from + ms;
+    if (p.expiresAt === expiresAt) return p;
+    if (p.expiresAt !== from) return 'changed';
+    if (expiresAt > Date.now() + maxMs) return 'max';
     this.#save('passes', p, { expiresAt });
     return p;
   }

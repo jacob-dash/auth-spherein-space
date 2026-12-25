@@ -23,9 +23,24 @@ test('a guest link remembers a bounded number of visitors, without a write for e
   for (let i = 0; i < 200; i++) st.touchPass(p, false, { ip: '203.0.113.1', country: 'NL', ua: `browser ${i}` });
   assert.equal(p.visitors.length, VISITORS_MAX);
   assert.equal(writes, VISITORS_MAX);
-  st.touchPass(p, true, { ip: '203.0.113.2', country: '', ua: 'opened' });   // an opening is always kept
+  p.visitors.forEach((v) => { v.at -= 61e3; });
+  st.touchPass(p, true, { ip: '203.0.113.2', country: '', ua: 'later' });
   assert.equal(p.visitors.length, VISITORS_MAX);
-  assert.ok(p.visitors.some((v) => v.ua === 'opened'));
+  assert.ok(p.visitors.some((v) => v.ua === 'later'), 'a full list takes one more a minute');
+  await st.close();
+});
+
+test('a guest link that ended is dead at once, but its record waits: another instance may have extended it', async () => {
+  const st = await State.open({ dataDir: tmp() });
+  const token = st.newPass('1', ['a.test'], '', 1000), p = st.pass(token), DAY = 86400e3;
+  p.expiresAt = Date.now() - 60e3;
+  st.prune();
+  assert.equal(st.pass(token), null);
+  assert.equal(st.extendPass('1', p.id, p.expiresAt, DAY, 90 * DAY), null, 'and cannot be extended');
+  assert.equal(st.counts().passes, 1);
+  p.expiresAt = Date.now() - DAY - 1000;
+  st.prune();
+  assert.equal(st.counts().passes, 0);
   await st.close();
 });
 
