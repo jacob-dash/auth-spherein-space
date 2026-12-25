@@ -116,6 +116,9 @@
     { "file": "rust/sphere_fleet.rs", "dest": "Hytale-V/meridian/orbi/src/sphere_fleet.rs" },
     { "file": "rust/sphere_fleet.rs", "dest": "Zenith/panel/src/sphere_fleet.rs" },
     { "file": "rust/sphere_history.rs", "dest": "Hytale-V/meridian/orbi/src/sphere_history.rs" },
-    { "file": "rust/sphere_history.rs", "dest": "Zenith/panel/src/sphere_history.rs" }
+    { "file": "rust/sphere_history.rs", "dest": "Zenith/panel/src/sphere_history.rs" },
+    { "file": "sphere-auth.mjs", "dest": "listen-spherein-space/server/sphere-auth.mjs" },
+    { "file": "sphere-kit.mjs", "dest": "listen-spherein-space/server/sphere-kit.mjs" },
+    { "file": "sphere-ui.css", "dest": "listen-spherein-space/web/sphere-ui.css" }
   ]
 }
