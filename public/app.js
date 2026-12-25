@@ -336,12 +336,14 @@
   // The browser's full user agent, one line until it is pressed.
   const uaLine = (ua) => (ua ? `<button type="button" class="ua" title="${esc(ua)}">${esc(ua)}</button>` : '');
   document.addEventListener('click', (e) => { const b = e.target.closest?.('.ua'); if (b) b.classList.toggle('open'); });
+  let seenRun = 0;
   async function seenDialog(title, query) {
-    const ul = $('seen');
+    const ul = $('seen'), run = ++seenRun;
     $('seen-title').textContent = title;
     ul.innerHTML = '<li class="empty">Loading…</li>';
     $('seen-dialog').showModal();
     const r = await getJson('/api/visitors?' + new URLSearchParams(query)).catch(() => null);
+    if (run !== seenRun) return;   // another list was opened meanwhile
     const empty = (text) => { ul.innerHTML = `<li class="empty">${esc(text)}</li>`; };
     if (!r?.ok) return empty(r?.data.error || 'Could not load this. Try again.');
     const when = (t) => new Date(t).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
@@ -365,7 +367,7 @@
     $('extend-form').onsubmit = async (e) => {
       e.preventDefault();
       msg.hidden = true; busy(okb, true);
-      const r = await post('/api/passes/extend', { id: p.id, hours: Number($('extend-hours').value) });
+      const r = await post('/api/passes/extend', { id: p.id, from: p.expiresAt, hours: Number($('extend-hours').value) });
       busy(okb, false);
       if (!r.ok) { msg.textContent = r.data.error || 'Could not extend the link.'; msg.hidden = false; return; }
       d.close(); toast(`Link extended: ${left(r.data.pass.expiresAt)}`); load();
@@ -390,9 +392,9 @@
     ul.innerHTML = me.passes.map((p) => `<li>
       <span class="row-icon">${I.link}</span>
       <span class="row-text"><b>${esc(p.site)}${p.label ? ` <span class="chip">${esc(p.label)}</span>` : ''}</b>
-        <span>${esc(left(p.expiresAt))} · ${p.uses ? `opened ${p.uses}×${p.visitors > 1 ? ` by ${p.visitors} browsers` : ''}, active ${esc(ago(p.seenAt))}` : 'not opened yet'}</span></span>
+        <span>${esc(left(p.expiresAt))} · ${p.uses ? `opened ${p.uses}×, active ${esc(ago(p.seenAt))}` : 'not opened yet'}</span></span>
       <span class="row-actions">
-        <button class="btn ghost icon" data-seen="${esc(p.id)}" title="Who used it" aria-label="Who used the link for ${esc(p.label || p.site)}">${I.person}</button>
+        <button class="btn ghost icon" data-seen="${esc(p.id)}" title="Who used it (${p.visitors})" aria-label="Who used the link for ${esc(p.label || p.site)}">${I.person}</button>
         <button class="btn sm ghost" data-extend="${esc(p.id)}">Extend</button>
         <button class="btn sm ghost quiet" data-pass="${esc(p.id)}">Turn off</button></span></li>`).join('');
     const passOf = (id) => me.passes.find((p) => p.id === id);

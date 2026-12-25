@@ -331,10 +331,14 @@ test('a guest link can be extended, and says who used it', async () => {
   assert.equal((await post('/api/passes/extend', { id: before.id, hours: 24 }, TOKENS.device)).status, 403);
   assert.equal((await post('/api/passes/extend', { id: before.id, hours: 5 }, TOKENS.key)).status, 400);
   assert.equal((await post('/api/passes/extend', { id: 'nope', hours: 24 }, TOKENS.key)).status, 404);
-  assert.equal((await post('/api/passes/extend', { id: before.id, hours: 24 }, TOKENS.key)).status, 200);
-  assert.equal((await listed()).expiresAt, before.expiresAt + 24 * 3600e3);
-  for (let i = 0; i < 2; i++) assert.equal((await post('/api/passes/extend', { id: before.id, hours: 720 }, TOKENS.key)).status, 200);
-  assert.equal((await post('/api/passes/extend', { id: before.id, hours: 720 }, TOKENS.key)).status, 400, '90 days ahead at most');
+  const extend = async (hours, from) => (await post('/api/passes/extend', { id: before.id, hours, from: from ?? (await listed()).expiresAt }, TOKENS.key)).status;
+  assert.equal(await extend(24, before.expiresAt), 200);
+  assert.equal(await extend(24, before.expiresAt), 200, 'asked again after a slow answer');
+  assert.equal((await listed()).expiresAt, before.expiresAt + 24 * 3600e3, '...it is added once');
+  assert.equal(await extend(1, before.expiresAt), 409, 'the page was behind');
+  assert.equal(await extend(24, 'x'), 409);
+  for (let i = 0; i < 2; i++) assert.equal(await extend(720), 200);
+  assert.equal(await extend(720), 400, '90 days ahead at most');
 
   const seen = (id, token) => request(AUTH, `/api/visitors?pass=${id}`, { headers: { cookie: `__Secure-sphere=${token}` } });
   assert.equal((await seen(before.id, TOKENS.device)).status, 403);

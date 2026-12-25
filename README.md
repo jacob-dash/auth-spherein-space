@@ -253,7 +253,7 @@ To let someone use one app with `"guests": true` without an account: right-click
 so it opens that site and nothing else: no portal, no other app. The link works on any number of devices until
 it expires or you press **Turn off** in the portal, which stops it on the next request. It is shown once; only its
 hash is stored. **Extend** adds time to a link that still works (up to 90 days from now) without changing it, and
-the person button next to it lists who used it: address, country and browser, the newest 50, kept until the link ends.
+the person button next to it lists who used it: address, country and browser, the newest 50, kept until the link is turned off or a day after it ends (the sign-in activity keeps each opening for 90 days).
 
 A link can cover several apps. It then opens on the portal, `https://<authHost>/pass/<token>`, a page with one
 button per app, each going to that app's own `/.sphere/pass/<token>`.

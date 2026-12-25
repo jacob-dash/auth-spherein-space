@@ -107,7 +107,7 @@ export async function twoGateways({ rows, env = {}, config = {} }) {
       procs.push(g.proc);
       g.proc.stdout.on('data', (d) => { g.output += d; });
       g.proc.stderr.on('data', (d) => { g.output += d; });
-      await until(`a gateway to start: ${g.output}`, () => { assert.equal(g.proc.exitCode, null, g.output); return g.output.includes('sphere-auth on'); }, 20e3);
+      await until(`a gateway to start: ${g.output}`, () => { assert.equal(g.proc.exitCode, null, g.output); return g.output.includes('sphere-auth on'); }, 120e3);   // starting is not what is tested, and a full PC is slow at it
     };
     // At once, as when a machine dies: nothing it still had queued is written.
     g.kill = () => new Promise((ok) => { g.proc.once('exit', ok); g.proc.kill('SIGKILL'); });
