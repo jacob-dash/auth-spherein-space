@@ -101,3 +101,12 @@ test('20 scans an hour per key', async () => {
   for (let i = 0; i < 20; i++) assert.equal((await req('/v1/subdomains/scans', { key: 'sph_bucket', body: '{"domain":"example.com"}' })).status, 200);
   assert.equal((await req('/v1/subdomains/scans', { key: 'sph_bucket', body: '{"domain":"example.com"}' })).status, 429);
 });
+
+test('a scan of many MB is not kept: every read asks the app', async () => {
+  const kept = createApps({ sites: [{ host: 'subdomainfinder.test', name: 'Subdomain Finder', upstream: `http://127.0.0.1:${app.address().port}`, mode: 'enforce' }], fresh: 60e3, assertFor: () => 'x' });
+  const ask = (p) => kept.route(p).run({ owner: '42' }, new URL(p, 'https://api.test'), {});
+  seen.length = 0;
+  await ask('/v1/subdomains/scans/7'); await ask('/v1/subdomains/scans/7');
+  await ask('/v1/subdomains/scans'); await ask('/v1/subdomains/scans');
+  assert.deepEqual(seen.map((s) => s.path.split('?')[0]), ['/api/jobs/7', '/api/jobs/7', '/api/scans']);
+});

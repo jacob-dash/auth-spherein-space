@@ -155,12 +155,12 @@ export function createApps({ sites, assertFor, sources = {}, log = () => {}, fre
     if (inflight.size > 200) for (const [ck, v] of inflight) if (Date.now() - v.at > v.ttl) inflight.delete(ck);
     return p;
   }
-  // One app endpoint, as the key's owner.
+  // One app endpoint, as the key's owner. ttl 0: never shared or kept, for answers of many MB.
   function call(label, path, k, ttl = fresh, opts) {
     const s = site(label);
     if (!s) return Promise.reject(new WebError('not_configured', 'That app is not set up on this server.', 404));
-    return shared(`${label} ${path}`, ttl, () => fetchJson(s.upstream, s.host.toLowerCase(), path, { 'x-sphere-auth': assertFor(s, k) }, opts)
-      .catch((e) => { throw upstreamError(s.name, e); }));
+    const ask = () => fetchJson(s.upstream, s.host.toLowerCase(), path, { 'x-sphere-auth': assertFor(s, k) }, opts).catch((e) => { throw upstreamError(s.name, e); });
+    return ttl === 0 ? ask() : shared(`${label} ${path}`, ttl, ask);
   }
   // A write: one POST to the app as the key's owner, amr ["api", "write"]. Never shared or cached,
   // never retried. `body` is a Buffer or string, sent as `type`.
@@ -469,7 +469,7 @@ export function createApps({ sites, assertFor, sources = {}, log = () => {}, fre
   };
   const scanOne = async (k, u, id) => {
     const limit = intParam(u, 'limit', 500, 1, 20000), offset = intParam(u, 'offset', 0, 0, 20000), up = boolParam(u, 'resolving');
-    const r = await call('subdomainfinder', `/api/jobs/${id}`, k, fresh, { maxBody: SCAN_BODY });
+    const r = await call('subdomainfinder', `/api/jobs/${id}`, k, 0, { maxBody: SCAN_BODY });
     const st = r.stats, p = r.progress, all = objs(r.results).filter((x) => !up || x.state === 'up');
     return { time: iso(Date.now()), ...scanHead(r),
       progress: p ? { step: text(p.step), names: int(p.names) ?? 0, looked_up: int(p.looked_up) ?? 0, to_look_up: int(p.to_look_up) ?? 0 } : null,
