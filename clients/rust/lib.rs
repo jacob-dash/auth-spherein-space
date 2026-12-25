@@ -5,6 +5,13 @@ pub mod sphere_auth;
 pub mod sphere_kit;
 #[path = "sphere_errors.rs"]
 pub mod sphere_errors;
+// Supervising bots (the noo panel and Orbi). sphere_history.rs needs sphere_pg.rs: clients/rust-pg.
+#[path = "sphere_proc.rs"]
+pub mod sphere_proc;
+#[path = "sphere_supervisor.rs"]
+pub mod sphere_supervisor;
+#[path = "sphere_fleet.rs"]
+pub mod sphere_fleet;
 
 // sphere_build.rs is include!d by apps' build.rs files, so it is tested the same way.
 #[cfg(test)]
