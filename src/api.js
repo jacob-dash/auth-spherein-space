@@ -15,7 +15,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { LOG_FILE_RE, readLog } from './telemetry.js';
+import { LOG_FILE_RE, answerMs, readLog } from './telemetry.js';
 import { GAMES, BOARDS, createGames } from './games.js';
 import { LEGACY, SERVER_INFO, VERSIONS, badArguments, conform, isId, mismatch, outputSchema, readRequest } from './mcp.js';
 import { spec } from './openapi.js';
@@ -178,14 +178,14 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
   function ingest(ev) {
     const t = Date.parse(ev.time);
     if (!(t > Date.now() - DAY)) return;
-    const slot = Math.floor(t / SLOT);
+    const slot = Math.floor(t / SLOT), ms = answerMs(ev);
     const id = idOfHost.get(ev['server.address']) || 'other';
     {
       const st = Number(ev['http.response.status_code']) || null, err = ev['error.type'] || null, ws = !!ev['sphere.websocket'];
-      const failed = st >= 500 || (err && err !== 'client_abort'), slow = !ws && ev.duration_ms >= SLOW_MS;
+      const failed = st >= 500 || (err && err !== 'client_abort'), slow = !ws && ms >= SLOW_MS;
       if (failed || slow) {
         const row = { at: t, service: id, method: ev['http.request.method'] || null, status: st, error: err,
-          duration_ms: Number.isFinite(ev.duration_ms) ? round(ev.duration_ms, 1) : null, outcome: ev['sphere.outcome'] || null,
+          duration_ms: Number.isFinite(ms) ? round(ms, 1) : null, outcome: ev['sphere.outcome'] || null,
           auth: ev['sphere.auth'] || null, websocket: ws, request_id: ev.trace_id || null };
         if (failed) remember(recent.errors, row);
         if (slow) remember(recent.slow, row);
@@ -208,9 +208,9 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
     if (st >= 500 || (err && err !== 'client_abort')) a[F.failed]++;
     a[F.kb] += (Number(ev['http.response.body.size']) || 0) / 1024;
     if (ev['sphere.websocket']) a[F.ws]++;
-    else if (Number.isFinite(ev.duration_ms)) {
+    else if (Number.isFinite(ms)) {
       a[F.timed]++;
-      let i = LAT.findIndex((b) => ev.duration_ms <= b);
+      let i = LAT.findIndex((b) => ms <= b);
       if (i < 0) i = LAT.length - 1;
       a[F.lat + i]++;
     }

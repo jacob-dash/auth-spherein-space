@@ -9,7 +9,7 @@
 //   add --json to any of these for machine-readable output (Nova reads it that way)
 import fs from 'node:fs';
 import path from 'node:path';
-import { LOG_FILE_RE, readLog } from '../src/telemetry.js';
+import { LOG_FILE_RE, answerMs, readLog } from '../src/telemetry.js';
 import { DATA_DIR } from '../src/store.js';
 
 const args = process.argv.slice(2);
@@ -78,7 +78,7 @@ if (id) {
     if (failed(e)) s.errors++;
     if (e['http.response.status_code'] >= 400 && e['http.response.status_code'] < 500) s.client4xx++;
     if (e['error.type']) s.errorTypes[e['error.type']] = (s.errorTypes[e['error.type']] || 0) + 1;
-    if (!e['sphere.websocket']) s.ms.push(e.duration_ms);
+    if (!e['sphere.websocket']) s.ms.push(answerMs(e));
     by.set(k, s);
   }
   const rows = [...by.values()].map(({ ms, ...s }) => {

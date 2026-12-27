@@ -199,6 +199,10 @@ export function begin(req, res) {
   return t;
 }
 
+// How long a request took to answer, ms: the whole of it, but for an event stream the time to its first answer.
+export const answerMs = (ev) => (ev['sphere.event_stream'] && Number.isFinite(ev['sphere.upstream_ms'])
+  ? ev['sphere.upstream_ms'] : ev.duration_ms);
+
 // The traceparent a site gets: the gateway's span is the parent of whatever the site does.
 export const traceparent = (t) => `00-${t.traceId}-${t.spanId}-01`;
 
@@ -225,6 +229,7 @@ export function finish(req, { host, secret, device, websocket = false, status, b
     'sphere.auth': t.auth,
     'sphere.upstream_ms': t.upstreamMs,
     'sphere.websocket': websocket || undefined,
+    'sphere.event_stream': t.eventStream,   // duration_ms is how long the page kept it open (src/proxy.js)
     // The attack pattern the full URL (query too) matches, by name only (src/threats.js); signed-out only.
     'sphere.threat': t.auth === 'none' ? classifyUrl(req.url) : undefined,
     'sphere.access_ended': t.accessEnded,   // cut because the visitor's access ended (src/live.js)

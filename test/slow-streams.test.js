@@ -1,0 +1,105 @@
+// "Site slow" and event streams, from a real request to the alert (src/proxy.js, telemetry.js, api.js,
+// traffic-alerts.js). On 2026-12-27 a page whose event stream had been open for a minute or two raised
+// "Site slow" for a site that answered everything in milliseconds.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { after, test } from 'node:test';
+import { createApi } from '../src/api.js';
+import { proxyHttp } from '../src/proxy.js';
+import * as telemetry from '../src/telemetry.js';
+import { trafficAlertSettings } from '../src/traffic-alerts.js';
+
+const HOLD = 2600;   // longer than the 2500 ms step of the figures, so what counts in full is far above LIMIT
+const LIMIT = 1000;
+const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slow-streams-'));
+const servers = [];
+after(() => {
+  for (const s of servers) { s.closeAllConnections(); s.close(); }
+  fs.rmSync(dataDir, { recursive: true, force: true });
+});
+const listen = (s) => new Promise((r) => { servers.push(s); s.listen(0, '127.0.0.1', () => r(s.address().port)); });
+
+const SSE = { 'content-type': 'text/event-stream; charset=utf-8' };
+const upstream = await listen(http.createServer((req, res) => {
+  req.resume();
+  const answer = (headers, wait, hold) => setTimeout(() => {
+    res.writeHead(200, headers);
+    res.write('data: 1\n\n');
+    setTimeout(() => res.end(), hold);
+  }, wait);
+  if (req.url === '/events') answer(SSE, 0, HOLD);             // answers at once, stays open
+  else if (req.url === '/late-events') answer(SSE, HOLD, 0);   // the first answer is late
+  else answer({ 'content-type': 'application/json' }, 0, HOLD);   // begins at once, then hangs
+}));
+
+const events = [];
+telemetry.onEvent((ev) => events.push(ev));
+const names = ['manga', 'west', 'crm', 'mcp', 'music'];
+const settings = trafficAlertSettings({ minRequests: 3, p95Ms: LIMIT });
+const api = createApi({ host: 'api.example.com', authOrigin: 'https://auth.example.com', state: {}, limits: {}, log: () => {},
+  sites: names.map((n) => ({ host: `${n}.example.com`, name: n, upstream: `http://127.0.0.1:${upstream}`, mode: 'enforce' })),
+  allowed: { has: () => true }, addrKey: () => '', probe: async () => ({ up: true, ms: 1 }), dataDir, onEvent: telemetry.onEvent,
+  root: dataDir, alert: async () => true, alertSettings: () => settings });
+await new Promise((r) => setTimeout(r, 50));   // the (empty) backfill
+// What each site usually takes: without it a site that is always slow raises nothing.
+for (const n of names) {
+  for (let i = 0; i < 300; i++) {
+    api.ingest({ time: new Date(Date.now() - 2 * 3600e3).toISOString(), 'server.address': `${n}.example.com`,
+      'http.response.status_code': 200, duration_ms: 5 });
+  }
+}
+
+const gateway = await listen(http.createServer((req, res) => {
+  const t = telemetry.begin(req, res);
+  res.on('close', () => telemetry.finish(req, { host: req.headers.host, status: res.statusCode, aborted: !res.writableFinished }));
+  proxyHttp(req, res, `http://127.0.0.1:${upstream}`, {}, null, t);
+}));
+
+// One request; `leave`: the visitor goes away after that many ms, whatever has come back.
+const ask = (host, p, { method = 'GET', leave = 0 } = {}) => new Promise((resolve) => {
+  const rq = http.request({ host: '127.0.0.1', port: gateway, path: p, method, agent: false, headers: { host } }, (r) => { r.resume(); r.on('close', resolve); });
+  rq.on('error', resolve);
+  rq.end();
+  if (leave) setTimeout(() => rq.destroy(), leave);
+});
+async function slowFor(name, p, options) {
+  const host = `${name}.example.com`;
+  await Promise.all([1, 2, 3, 4].map(() => ask(host, p, options)));
+  const mine = () => events.filter((e) => e['server.address'] === host);
+  for (const end = Date.now() + 60e3; mine().length < 4;) {   // the log line follows the answer
+    assert.ok(Date.now() < end, 'the requests never reached the request log');
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  const found = (await api.checkTraffic()).map((f) => f.key);
+  return { events: mine(), slow: found.includes(`traffic:slow:${name}`) };
+}
+
+test('an event stream that answered at once and stayed open is not slow', async () => {
+  const r = await slowFor('manga', '/events');
+  assert.ok(r.events.every((e) => e.duration_ms >= HOLD - 100), 'the log still says how long it was open');
+  assert.equal(r.slow, false);
+  assert.ok(r.events.every((e) => e['sphere.event_stream'] === true));
+});
+
+test('an event stream whose first answer is late is slow', async () => {
+  assert.equal((await slowFor('west', '/late-events')).slow, true);
+});
+
+test('a stream the visitor gives up on before any answer counts by the time they waited', async () => {
+  const r = await slowFor('music', '/late-events', { leave: HOLD - 1000 });
+  assert.ok(r.events.every((e) => e['error.type'] === 'client_abort' && !e['sphere.event_stream']));
+  assert.equal(r.slow, true);
+});
+
+test('an ordinary request that begins at once and then hangs is slow', async () => {
+  const r = await slowFor('crm', '/data');
+  assert.ok(r.events.every((e) => e['sphere.upstream_ms'] < HOLD - 100), 'it did begin before it hung');
+  assert.equal(r.slow, true);
+});
+
+test('a POST answered as an event stream counts in full: it ends when its answer is done', async () => {
+  assert.equal((await slowFor('mcp', '/events', { method: 'POST' })).slow, true);
+});

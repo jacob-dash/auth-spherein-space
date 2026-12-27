@@ -240,7 +240,7 @@ export function spec({ host, scopes, limits, dnsTypes, games = {}, boards = [] }
       '/v1/traffic/errors': { get: op('Traffic', 'Failed requests', "The latest failed requests (a 5xx, or the site behind the gateway did not answer), newest first. Each has its request id, to look it up in the gateway's log. No paths, visitors or addresses.", 'traffic', 'RecentRequests', {
         id: 'getTrafficErrors', parameters: [q('since', 'How far back, 5m to 24h.', { ...duration, default: '24h' }), q('service', 'Only this service id (also `auth`, `api`, `other`).', { type: 'string' }),
           q('limit', 'How many (1 to 200).', { type: 'integer', default: 50, minimum: 1, maximum: 200 })], responses: { 400: err('A parameter is not valid.') } }) },
-      '/v1/traffic/slow': { get: op('Traffic', 'Slow requests', 'The slowest requests (at least a second; websockets left out), slowest first.', 'traffic', 'RecentRequests', {
+      '/v1/traffic/slow': { get: op('Traffic', 'Slow requests', 'The slowest requests (at least a second; websockets left out, an event stream counts by its time to the first answer), slowest first.', 'traffic', 'RecentRequests', {
         id: 'getTrafficSlow', parameters: [q('since', 'How far back, 5m to 24h.', { ...duration, default: '24h' }), q('service', 'Only this service id.', { type: 'string' }),
           q('min_ms', 'At least this slow, ms (1000 to 600000).', { type: 'integer', default: 1000, minimum: 1000, maximum: 600000 }),
           q('limit', 'How many (1 to 200).', { type: 'integer', default: 50, minimum: 1, maximum: 200 })], responses: { 400: err('A parameter is not valid.') } }) },

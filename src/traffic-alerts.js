@@ -1,7 +1,9 @@
 // Alerts on what the gateway's traffic numbers say about each site (src/api.js keeps them in
 // 5-minute buckets): a high share of failed requests (a 5xx, or the site did not answer) or a slow
 // p95, over the last `windowMinutes`. Each instance judges the requests it saw itself; shares and
-// percentiles hold for a half as well as for the whole. The alert goes out like a sign-in alert
+// percentiles hold for a half as well as for the whole. A page's event stream counts by its time to the
+// first answer (answerMs in src/telemetry.js); every other request by its whole time, so one that starts
+// fast and then hangs still counts as slow. The alert goes out like a sign-in alert
 // (security.alert: the log, and the owner's DM through Nova's outbox), once an hour per site and
 // kind across instances. It names the service and the figures only: no paths, visitors or addresses.
 //

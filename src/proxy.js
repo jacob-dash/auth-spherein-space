@@ -176,6 +176,9 @@ export function proxyHttp(req, res, upstream, extra, fix, obs = {}, errorPage = 
       up.setTimeout(0);   // answering: from here a slow stream (a download, a long poll) is fine
       pass.done('ok');
       obs.upstreamMs = Math.round(performance.now() - t0);
+      // A page's event stream (EventSource, always a GET) stays open as long as the page: how long it took says
+      // nothing about the site. A POST answered as a stream ends when the answer is done, so it is no such stream.
+      if (req.method === 'GET' && /^\s*text\/event-stream\s*(;|$)/i.test(ur.headers['content-type'] || '')) obs.eventStream = true;
       res.writeHead(ur.statusCode, ur.statusMessage, responseHeaders(ur, fix));
       ur.pipe(res);
       // The site died mid-answer (crash, restart, reset): pipe() alone never ends `res`, so the
