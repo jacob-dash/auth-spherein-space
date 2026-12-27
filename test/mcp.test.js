@@ -240,7 +240,7 @@ test('bad arguments are tool errors the model can read; a malformed call is a pr
       assert.equal(e.code, 'bad_param');
       assert.match(e.message, text);
     }
-    for (const args of [['a'], 'x', 5]) refused(await call({ name: 'getService', arguments: args }), 200, -32602, /arguments/);
+    if (call === calls[0]) for (const args of [['a'], 'x', 5]) refused(await call({ name: 'getService', arguments: args }), 200, -32602, /arguments/);
     refused(await call({ name: 'nope', arguments: {} }), 200, -32602, /No tool/);
     refused(await call({ name: 'getMusic', arguments: {} }), 200, -32602, /No tool/);
     for (const name of [{ toString: 1, valueOf: 1 }, null, 7]) assert.equal((await call({ name, arguments: {} })).json.error.code, -32602);
@@ -272,11 +272,18 @@ test('a tool call counts once', async () => {
 });
 
 test('old client: an argument no tool has is ignored as before; a new client is told', async () => {
-  for (const args of [{ random_string: 'x' }, '', 0, false]) {
+  for (const args of [{ random_string: 'x' }, '', 0, false, '{}', 'x', 5, true, ['a']]) {
     const r = await send({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'getStatus', arguments: args } });
     assert.ok(r.json.result && !r.json.result.isError, JSON.stringify(r.json));
   }
   assert.equal((await modern('tools/call', { name: 'getStatus', arguments: { random_string: 'x' } })).json.result.isError, true);
+});
+
+test('an id that is not finite and a version header with odd whitespace are refused', async () => {
+  const r = await send('{"jsonrpc":"2.0","id":1e999,"method":"ping"}');
+  refused(r, 400, -32600);
+  assert.ok(!('id' in r.json));
+  refused(await modern('tools/list', {}, { headers: { 'mcp-protocol-version': `${NEW}\u00a0` } }), 400, -32020, /MCP-Protocol-Version/);
 });
 
 test('every tool reaches its own endpoint, and no other through its arguments', async () => {
