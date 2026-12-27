@@ -83,7 +83,7 @@ export function mcpTools(doc) {
 // share ({ shared, instance }, with several instances): /v1/traffic* adds the other instances'
 // numbers through the shared store (src/traffic-share.js).
 // appRoutes (tests only): extra app routes, passed to createApps as `extra`.
-export function createApi({ host, authOrigin, sites, state, limits, addrKey, allowed, probe, dataDir, onEvent, root, log, games: gamesCfg, assertFor, sources,
+export function createApi({ host, authOrigin, sites, state, limits, addrKey, allowed, probe, dataDir, onEvent, onStream = null, root, log, games: gamesCfg, assertFor, sources,
   alert = null, alertSettings = () => null, share: shareWith = null, appRoutes = null }) {
   // Everything below that comes from the config (the sites, the game databases, the app
   // sources) is made by derive() and can be replaced on a config reload: prepareConfig() builds
@@ -175,28 +175,41 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
     // The backfill adds older rows after newer live ones, so trim by time, not by arrival.
     if (list.length > KEEP_RECENT * 1.2) { list.sort((a, b) => b.at - a.at); list.length = KEEP_RECENT; }
   }
-  function ingest(ev) {
-    const t = Date.parse(ev.time);
-    if (!(t > Date.now() - DAY)) return;
-    const slot = Math.floor(t / SLOT), ms = answerMs(ev);
-    const id = idOfHost.get(ev['server.address']) || 'other';
-    {
-      const st = Number(ev['http.response.status_code']) || null, err = ev['error.type'] || null, ws = !!ev['sphere.websocket'];
-      const failed = st >= 500 || (err && err !== 'client_abort'), slow = !ws && ms >= SLOW_MS;
-      if (failed || slow) {
-        const row = { at: t, service: id, method: ev['http.request.method'] || null, status: st, error: err,
-          duration_ms: Number.isFinite(ms) ? round(ms, 1) : null, outcome: ev['sphere.outcome'] || null,
-          auth: ev['sphere.auth'] || null, websocket: ws, request_id: ev.trace_id || null };
-        if (failed) remember(recent.errors, row);
-        if (slow) remember(recent.slow, row);
-        share?.recentChanged();
-      }
-    }
+  const serviceOf = (ev) => idOfHost.get(ev['server.address']) || 'other';
+  function bucket(t, id) {
+    const slot = Math.floor(t / SLOT);
     share?.changed(slot);
     let m = slots.get(slot);
     if (!m) { m = new Map(); slots.set(slot, m); }
     let a = m.get(id);
     if (!a) { a = new Float64Array(WIDTH); m.set(id, a); }
+    return a;
+  }
+  const rowOf = (ev, t, ms) => ({ at: t, service: serviceOf(ev), method: ev['http.request.method'] || null,
+    status: Number(ev['http.response.status_code']) || null, error: ev['error.type'] || null,
+    duration_ms: Number.isFinite(ms) ? round(ms, 1) : null, outcome: ev['sphere.outcome'] || null,
+    auth: ev['sphere.auth'] || null, websocket: !!ev['sphere.websocket'], request_id: ev.trace_id || null });
+  // How long the site took to answer. An event stream is counted here as it begins, not when the page
+  // closes it: by then the alerts' window would be long past.
+  function ingestTime(ev) {
+    const t = Date.parse(ev.time), ms = answerMs(ev);
+    if (!(t > Date.now() - DAY) || !Number.isFinite(ms)) return;
+    if (ms >= SLOW_MS) { remember(recent.slow, rowOf(ev, t, ms)); share?.recentChanged(); }
+    const a = bucket(t, serviceOf(ev));
+    a[F.timed]++;
+    let i = LAT.findIndex((b) => ms <= b);
+    if (i < 0) i = LAT.length - 1;
+    a[F.lat + i]++;
+  }
+  // `timed`: its answer time was counted already (a live event stream).
+  function ingest(ev, timed = false) {
+    const t = Date.parse(ev.time);
+    if (!(t > Date.now() - DAY)) return;
+    if (ev['http.response.status_code'] >= 500 || (ev['error.type'] && ev['error.type'] !== 'client_abort')) {
+      remember(recent.errors, rowOf(ev, t, ev.duration_ms));
+      share?.recentChanged();
+    }
+    const a = bucket(t, serviceOf(ev));
     const st = Number(ev['http.response.status_code']) || 0, err = ev['error.type'];
     a[F.req]++;
     if (st >= 200 && st < 300) a[F.ok]++;
@@ -208,19 +221,15 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
     if (st >= 500 || (err && err !== 'client_abort')) a[F.failed]++;
     a[F.kb] += (Number(ev['http.response.body.size']) || 0) / 1024;
     if (ev['sphere.websocket']) a[F.ws]++;
-    else if (Number.isFinite(ms)) {
-      a[F.timed]++;
-      let i = LAT.findIndex((b) => ms <= b);
-      if (i < 0) i = LAT.length - 1;
-      a[F.lat + i]++;
-    }
+    else if (!timed) ingestTime(ev);
     if (Date.now() - lastPrune > SLOT) {
       lastPrune = Date.now();
       const old = Math.floor((Date.now() - DAY) / SLOT);
       for (const k of slots.keys()) if (k < old) slots.delete(k);
     }
   }
-  onEvent(ingest);
+  onStream?.(ingestTime);
+  onEvent((ev) => ingest(ev, !!onStream && !!ev['sphere.event_stream']));
   // The last 24 h from the log files, so a restart doesn't zero the numbers. Only events from
   // before this process started: everything since arrives through onEvent.
   (async () => {
@@ -799,5 +808,5 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
   }
 
   // route(path): the route a path resolves to (tests call its run() directly).
-  return { handle, prepareConfig, checkTraffic, ingest, flush, pullShared, route: resolve };
+  return { handle, prepareConfig, checkTraffic, trafficRows, ingest, flush, pullShared, route: resolve };
 }

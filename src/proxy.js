@@ -4,7 +4,8 @@
 // `extra` is merged over the request headers; `fix(headers)` may rewrite the site's
 // response headers (an object as Node parses it: set-cookie is an array) before they
 // go back to the visitor. `obs` (optional) is filled in for the request log: upstreamMs
-// (time to the site's first answer), error (its error code), status (upgrades only).
+// (time to the site's first answer), error (its error code), status (upgrades only), eventStream
+// (true: the answer is a page's event stream; `obs.onEventStream()`, if given, is called as it begins).
 //
 // Each upstream (host:port, so two sites on one app share it) has its own guard: at most
 // UPSTREAM.maxWaiting requests waiting for it to start answering, and a breaker that opens
@@ -178,8 +179,9 @@ export function proxyHttp(req, res, upstream, extra, fix, obs = {}, errorPage = 
       obs.upstreamMs = Math.round(performance.now() - t0);
       // A page's event stream (EventSource, always a GET) stays open as long as the page: how long it took says
       // nothing about the site. A POST answered as a stream ends when the answer is done, so it is no such stream.
-      if (req.method === 'GET' && /^\s*text\/event-stream\s*(;|$)/i.test(ur.headers['content-type'] || '')) obs.eventStream = true;
+      obs.eventStream = (req.method === 'GET' && /^\s*text\/event-stream\s*(;|$)/i.test(ur.headers['content-type'] || '')) || undefined;
       res.writeHead(ur.statusCode, ur.statusMessage, responseHeaders(ur, fix));
+      if (obs.eventStream) obs.onEventStream?.();
       ur.pipe(res);
       // The site died mid-answer (crash, restart, reset): pipe() alone never ends `res`, so the
       // visitor would wait on a half-sent answer for ever. Cut the connection instead: that is

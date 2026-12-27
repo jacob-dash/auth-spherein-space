@@ -1782,6 +1782,7 @@ function site(req, res, url, host, sitecfg) {
   const wp = wallPath(req);
   const edgeCache = sitecfg.mode === 'public' || (!s && (sitecfg.mode === 'sso' || (wp !== null && sitecfg.open.has(wp))));
   t.outcome = 'proxy';
+  t.onEventStream = () => telemetry.streamBegan(req, { host, status: res.statusCode });
   // An answer made for someone ends with their access too: an event stream or a download can last for hours.
   // One the site has not begun to answer gets the wall's answer instead of a dropped connection.
   let take = () => false;
@@ -1820,7 +1821,7 @@ function logged(req, host, extra) {
 // Its sites, game databases and sources follow config reloads (api.prepareConfig); the owner
 // list is read through C on every call.
 const api = API ? createApi({ host: API, authOrigin: ORIGIN, sites: C.siteList, state, limits, addrKey, allowed: { has: (id) => C.allowed.has(id) },
-  probe, dataDir: DATA_DIR, onEvent: telemetry.onEvent, root: ROOT, log, games: C.raw.games, sources: C.raw.apiSources,
+  probe, dataDir: DATA_DIR, onEvent: telemetry.onEvent, onStream: telemetry.onStream, root: ROOT, log, games: C.raw.games, sources: C.raw.apiSources,
   alert: security.alert, alertSettings: () => C.trafficAlerts,   // the per-site traffic alerts (src/traffic-alerts.js)
   // With several instances, /v1/traffic* counts them all (src/traffic-share.js). An instance is named
   // by its host and data folder: whose request log it counts, the same after a restart.

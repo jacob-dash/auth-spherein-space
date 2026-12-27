@@ -66,6 +66,9 @@ let log = () => {};
 const listeners = [];
 // Called with every finished event (even with the file log off): api.<domain> keeps its live traffic numbers this way.
 export const onEvent = (fn) => { listeners.push(fn); };
+// Called when an event stream begins to answer. Its event above comes only when the page closes it, hours later perhaps.
+const streamListeners = [];
+export const onStream = (fn) => { streamListeners.push(fn); };
 
 export function setup({ dataDir, days = 7, enabled = true, logger }) {
   if (logger) log = logger;
@@ -205,6 +208,16 @@ export const answerMs = (ev) => (ev['sphere.event_stream'] && Number.isFinite(ev
 
 // The traceparent a site gets: the gateway's span is the parent of whatever the site does.
 export const traceparent = (t) => `00-${t.traceId}-${t.spanId}-01`;
+
+// Tells the stream listeners that this request's event stream has begun: the fields its event will have, as far as known.
+export function streamBegan(req, { host, status } = {}) {
+  const t = req[TRACE];
+  if (!t || t.done) return;
+  const ev = { time: new Date(t.start).toISOString(), trace_id: t.traceId, 'server.address': host || undefined,
+    'http.request.method': safe(req.method, /^[A-Z]{1,16}$/), 'http.response.status_code': status, 'sphere.outcome': t.outcome || undefined,
+    'sphere.auth': t.auth, 'sphere.upstream_ms': t.upstreamMs, 'sphere.event_stream': true };
+  for (const fn of streamListeners) { try { fn(ev); } catch (e) { log(`request log listener: ${e.message}`); } }
+}
 
 // Writes the event once. `extra` overrides (status, bytes for upgrades).
 export function finish(req, { host, secret, device, websocket = false, status, bytes, aborted = false } = {}) {

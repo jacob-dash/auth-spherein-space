@@ -49,7 +49,7 @@ const pct = (sorted, p) => (sorted.length ? sorted[Math.min(sorted.length - 1, M
 const out = (v) => console.log(has('json') ? JSON.stringify(v, null, 2) : v);
 
 function line(e) {
-  return [e.time.slice(0, 19).replace('T', ' '), String(e['http.response.status_code']).padStart(3), `${e.duration_ms}ms`.padStart(9),
+  return [e.time.slice(0, 19).replace('T', ' '), String(e['http.response.status_code']).padStart(3), `${has('slow') ? answerMs(e) : e.duration_ms}ms`.padStart(9),
     e['http.request.method'], `${e['server.address']}${e['url.path']}`, e['error.type'] || '', e['sphere.outcome'] || '',
     e.trace_id].filter(Boolean).join('  ');
 }
@@ -65,9 +65,9 @@ if (id) {
   for await (const e of events()) {
     if (has('errors') && !failed(e)) continue;
     list.push(e);
-    if (has('slow') && list.length > n * 4) { list.sort((a, b) => b.duration_ms - a.duration_ms); list = list.slice(0, n); }
+    if (has('slow') && list.length > n * 4) { list.sort((a, b) => answerMs(b) - answerMs(a)); list = list.slice(0, n); }
   }
-  list = has('slow') ? list.sort((a, b) => b.duration_ms - a.duration_ms).slice(0, n) : list.slice(-n);
+  list = has('slow') ? list.sort((a, b) => answerMs(b) - answerMs(a)).slice(0, n) : list.slice(-n);
   out(has('json') ? list : list.map(line).join('\n') || 'Nothing in that window.');
 } else {
   const by = new Map();

@@ -14,7 +14,7 @@
 //   failedPercent  failed share that alerts, percent (15)
 //   p95Ms          p95 that alerts, ms (10000) ...
 //   p95Ratio       ... when it is also this many times the site's own p95 over 24 h (3), so a site
-//                  that is always slow (long model calls, streams) does not alert on its normal
+//                  that is always slow (long model calls) does not alert on its normal
 //   skip           service ids never alerted on ([])
 // Measured 2026-12-19..21 on both pods: no 15-minute window with 30+ requests reached a 15% failed
 // share; the only p95 over 10 s was a site whose usual p95 is about 25 s.
@@ -45,9 +45,9 @@ export function trafficFindings(rows, s) {
   if (!s?.enabled) return [];
   const out = [], mins = `${s.windowMinutes} minutes`;
   for (const r of rows) {
-    if (r.id === 'other' || s.skip.includes(r.id) || !(r.requests >= s.minRequests)) continue;
+    if (r.id === 'other' || s.skip.includes(r.id)) continue;
     const share = (r.failed / r.requests) * 100;
-    if (share >= s.failedPercent) {
+    if (r.requests >= s.minRequests && share >= s.failedPercent) {
       out.push({ key: `traffic:failed:${r.id}`,
         text: `**Site errors**: ${r.id} failed ${Math.round(share)}% of ${r.requests} requests in the last ${mins} (an error answer or no answer).` });
     }
