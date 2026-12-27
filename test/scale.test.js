@@ -447,7 +447,11 @@ test('two instances: limits are counted once, not per instance', two, async () =
 test('two instances: sign-in answers 503, not a half-made session, when Redis is away', two, async () => {
   await pair();
   const dir = tmp();
-  const env = { SPHERE_AUTH_DATABASE_URL: PG, SPHERE_AUTH_REDIS_URL: `redis://127.0.0.1:${await freePort()}/0` };
+  // The port stays ours and hangs up on everyone: a free port let go of may become another test file's link to the real Redis.
+  const away = net.createServer((s) => s.destroy());
+  await new Promise((resolve) => away.listen(0, '127.0.0.1', resolve));
+  after(() => away.close());
+  const env = { SPHERE_AUTH_DATABASE_URL: PG, SPHERE_AUTH_REDIS_URL: `redis://127.0.0.1:${away.address().port}/0` };
   const g = await gateway(dir, env);
   const r = await post(g, '/webauthn/login/options', {});
   assert.equal(r.status, 503, r.body);
