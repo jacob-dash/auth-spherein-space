@@ -268,3 +268,19 @@ test('portal: probes and walls from outside show up live; inside traffic does no
   assert.ok(text.includes('"sphere.threat":"injection"'));
   assert.ok(!text.includes('union'));
 });
+
+// Node 26 hands such an upgrade over as a wrapper around the connection, which counts no bytes.
+test('a websocket request whose body is still arriving is refused, and logged with its size', async () => {
+  const answer = await new Promise((resolve, reject) => {
+    let b = '';
+    const c = net.connect(port, '127.0.0.1', () => c.write(`GET /half-body HTTP/1.1\r\nHost: ${SITE}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nContent-Length: 50\r\n\r\nabc`));
+    c.on('data', (d) => { b += d; }); c.on('error', reject); c.on('close', () => resolve(b));
+  });
+  assert.match(answer, /^HTTP\/1\.1 400 /);
+  const file = path.join(dir, 'requests', `${new Date().toISOString().slice(0, 10)}.jsonl`);
+  let line;
+  for (const end = Date.now() + 60e3; !line && Date.now() < end; await new Promise((r) => setTimeout(r, 100))) {
+    try { line = fs.readFileSync(file, 'utf8').split('\n').find((l) => l.includes('/half-body')); } catch { /* not yet */ }
+  }
+  assert.equal(JSON.parse(line)['http.response.body.size'], Buffer.byteLength(answer));
+});

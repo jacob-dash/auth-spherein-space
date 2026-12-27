@@ -1992,8 +1992,9 @@ server.on('upgrade', async (req, socket, head) => {
   socket.on('error', () => socket.destroy());
   const host = String(req.headers.host || '').toLowerCase().replace(/:\d+$/, '');
   const t = telemetry.begin(req);
-  const written = socket.bytesWritten;
-  socket.once('close', () => logged(req, host, { websocket: true, status: t.status ?? 0, bytes: socket.bytesWritten - written }));
+  // Counted on the connection itself: since Node 26 `socket` is a wrapper without bytesWritten when the request has a body.
+  const conn = req.socket, written = conn.bytesWritten;
+  socket.once('close', () => logged(req, host, { websocket: true, status: t.status ?? 0, bytes: conn.bytesWritten - written }));
   try {
     const sitecfg = C.sites.get(host);
     if (sitecfg) routedBy.set(req, sitecfg);
