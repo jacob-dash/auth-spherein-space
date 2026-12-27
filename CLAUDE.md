@@ -3,7 +3,7 @@
 The single sign-on gateway for every `*.spherein.space` site: GitHub + security key (WebAuthn) sign-in,
 then a reverse proxy that hands each site a signed `X-Sphere-Auth` (v2, Ed25519) assertion. It also
 answers api.spherein.space itself (`src/api.js`), and runs guest links, People, API keys and the
-Anubis gate. Node 22, ES modules, no build step. Machine specifics (ports, cluster, data folders,
+Anubis gate. Node 26 in the image (22.13 or newer works), ES modules, no build step. Machine specifics (ports, cluster, data folders,
 secrets) are in the owner's private notes (SPHERE.md), not here.
 
 ## Layout
@@ -14,8 +14,7 @@ secrets) are in the owner's private notes (SPHERE.md), not here.
 - `sphere.config.example.json` shows the config shape.
 
 ## Running and tests
-- `npm start` / `npm test`. Both pass `--experimental-sqlite`: a bare `node src/server.js` exits at
-  once on Node 22 (node:sqlite). Tests that spawn the server add the flag themselves.
+- `npm start` / `npm test`. `node:sqlite` needs no flag from Node 22.13 on.
 - `npm test` is safe to run anywhere: every suite uses temp folders, free ports and its own config
   (`SPHERE_AUTH_CONFIG`, `SPHERE_AUTH_DATA`). Never point a test or script at the live config or
   data folder.

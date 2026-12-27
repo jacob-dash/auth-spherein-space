@@ -10,14 +10,14 @@
 # Needs at run time: the config (SPHERE_AUTH_CONFIG), a writable data folder (SPHERE_AUTH_DATA:
 # signing.pub, request logs, github.json), and the three secrets as *_FILE variables. See the
 # README ("What it keeps, and running more than one").
-# Pinned by digest (the multi-arch index of node:22-alpine, checked 2026-12-09). To bump:
-# docker buildx imagetools inspect node:22-alpine, and replace both digests.
-FROM node:22-alpine@sha256:9b3daf9d7e9859e656fbee474011092d9235b866b0f845f6da7134b799d05518 AS deps
+# Pinned by digest (the multi-arch index of node:26-alpine, 26.15.1, checked 2026-12-27; Node 26 is supported
+# until 2029-04-30). To bump: docker buildx imagetools inspect node:26-alpine, and replace both digests.
+FROM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
 
-FROM node:22-alpine@sha256:9b3daf9d7e9859e656fbee474011092d9235b866b0f845f6da7134b799d05518
+FROM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33
 ENV NODE_ENV=production \
     SPHERE_AUTH_DATA=/data \
     SPHERE_AUTH_CONFIG=/config/sphere.config.json
@@ -35,8 +35,7 @@ EXPOSE 8700
 # (SPHERE_AUTH_BIND: one fixed address in the compose file, 127.0.0.1 by default).
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
   CMD node -e "const c=JSON.parse(require('fs').readFileSync(process.env.SPHERE_AUTH_CONFIG));require('http').get({host:(process.env.SPHERE_AUTH_BIND||'0.0.0.0')==='0.0.0.0'?'127.0.0.1':process.env.SPHERE_AUTH_BIND,port:c.port,path:'/healthz',headers:{host:c.authHost},timeout:2500},r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"
-# --experimental-sqlite is a no-op where node:sqlite needs no flag; it keeps one command for every Node 22.
-CMD ["node", "--experimental-sqlite", "--disable-warning=ExperimentalWarning", "src/server.js"]
+CMD ["node", "src/server.js"]
 # Build identity for /healthz (scripts/build.sh in sphere-server/k8s passes it). It changes with every build, so it
 # comes last and busts no cached layer.
 ARG SPHERE_BUILD

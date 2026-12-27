@@ -4,7 +4,7 @@
 
 A self-hosted single sign-on gateway: one sign-in (GitHub plus a security key, or the key alone) in front of every site on a domain.
 
-![Node.js 22.5+](https://img.shields.io/badge/node-%3E%3D22.5-339933?logo=nodedotjs&logoColor=white)
+![Node.js 22.13+](https://img.shields.io/badge/node-%3E%3D22.13-339933?logo=nodedotjs&logoColor=white)
 ![WebAuthn](https://img.shields.io/badge/auth-WebAuthn%20%2B%20GitHub-555)
 ![Self-hosted](https://img.shields.io/badge/self--hosted-Cloudflare%20Tunnel-F38020?logo=cloudflare&logoColor=white)
 
@@ -115,8 +115,8 @@ sequenceDiagram
 
 ## Requirements
 
-- Node.js 22.5 or newer. The record store uses `node:sqlite`, which needs no flag from 22.13 and
-  `--experimental-sqlite` on 22.5 to 22.12; `npm start` and `npm test` pass the flag either way.
+- Node.js 22.13 or newer (the record store uses `node:sqlite`, which needed a flag before that). The Docker image
+  runs Node 26.
 - A domain on Cloudflare with a Cloudflare Tunnel (`cloudflared`) whose hostnames point at the gateway.
 - A GitHub OAuth app (callback `https://<authHost>/auth/github/callback`).
 - A security key or passkey that supports discoverable credentials.
@@ -525,7 +525,7 @@ run different config revs for two checks in a row (with Redis) each raise an ale
 
 ### Docker
 
-The [`Dockerfile`](Dockerfile) builds a production image on `node:22-alpine` (pinned by digest), running as the
+The [`Dockerfile`](Dockerfile) builds a production image on `node:26-alpine` (pinned by digest), running as the
 `node` user with `SPHERE_AUTH_DATA=/data` and `SPHERE_AUTH_CONFIG=/config/sphere.config.json`.
 
 ```sh

@@ -125,7 +125,7 @@ export const VISITORS_MAX = 50;
 export async function openSqlite(dbFile) {
   let DatabaseSync;
   try { ({ DatabaseSync } = await import('node:sqlite')); } catch {
-    throw new Error('node:sqlite is not available: start node with --experimental-sqlite (Node 22.5 to 22.12) or use Node 22.13 or newer');
+    throw new Error('node:sqlite is not available: use Node 22.13 or newer');
   }
   fs.mkdirSync(path.dirname(dbFile), { recursive: true });
   fs.closeSync(fs.openSync(dbFile, 'a', 0o600));   // made owner-only before SQLite opens it

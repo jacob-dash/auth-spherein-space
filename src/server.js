@@ -2063,7 +2063,7 @@ server.on('error', (e) => { log(`server error: ${e.stack || e}`); process.exit(1
 // The tunnel (cloudflared) keeps its connections here open for about 90 s between requests.
 // Closing one sooner races a request it is just sending on it, and that request fails (502).
 server.keepAliveTimeout = 120e3;
-// From a request's first byte to the end of its headers (slow-header attacks). On Node 22 it
+// From a request's first byte to the end of its headers (slow-header attacks). On Node 22 and 26 it
 // does not run while a kept-alive connection sits idle (checked), so it can stay well below
 // keepAliveTimeout.
 server.headersTimeout = 30000;
