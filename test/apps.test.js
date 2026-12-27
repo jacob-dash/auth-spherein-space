@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { after, before, test } from 'node:test';
 import { createApps } from '../src/apps.js';
+import { fits } from './fits.mjs';
 
 const now = Math.floor(Date.now() / 1000);
 const seen = [];   // { host, path, auth }
@@ -98,7 +99,7 @@ const answers = {
 let server, port, apps;
 const K = { id: 'k1', owner: '42' };
 const url = (p) => new URL(`https://api.test${p}`);
-const run = (p) => { const u = url(p); const r = apps.route(u.pathname); assert.ok(r, `no route ${u.pathname}`); return r.run(K, u); };
+const run = (p) => { const u = url(p); const r = apps.route(u.pathname); assert.ok(r, `no route ${u.pathname}`); return fits(u.pathname, r.run(K, u)); };
 
 before(async () => {
   server = http.createServer((req, res) => {

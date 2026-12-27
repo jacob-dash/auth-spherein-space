@@ -17,6 +17,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { LOG_FILE_RE, readLog } from './telemetry.js';
 import { GAMES, BOARDS, createGames } from './games.js';
+import { LEGACY, SERVER_INFO, VERSIONS, badArguments, conform, isId, mismatch, outputSchema, readRequest } from './mcp.js';
 import { spec } from './openapi.js';
 import { APP_BUCKETS, APP_SCOPES, WRITE_MAX_BODY, createApps } from './apps.js';
 import { DNS_TYPES, WebError, bodyText, fetchPublic, lookup, readHtml } from './web.js';
@@ -67,9 +68,11 @@ export function mcpTools(doc) {
       props[prm.name] = { ...prm.schema, description: prm.description };
       if (prm.required) required.push(prm.name);
     }
+    const answer = op.responses?.[200]?.content?.['application/json']?.schema;
     tools.push({ tpl, scope: op['x-scope'] || null, path: (op.parameters || []).filter((x) => x.in === 'path').map((x) => x.name),
       def: { name: op.operationId, title: op.summary, description: `${op.summary}. ${String(op.description || '').split('\n\nScope:')[0]}`,
         inputSchema: { type: 'object', properties: props, ...(required.length ? { required } : {}), additionalProperties: false },
+        ...(answer ? { outputSchema: outputSchema(doc, answer) } : {}),
         annotations: { readOnlyHint: true, openWorldHint: op.tags?.[0] === 'Web' } } });
   }
   return tools;
@@ -615,15 +618,19 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
   }
 
   // ---------- MCP: the same endpoints as tools ----------
-  // Streamable HTTP, stateless: POST /mcp with one JSON-RPC message, a JSON answer back. Tools are
-  // made from the OpenAPI document (one per GET operation, named by its operationId), and the
-  // list a key sees holds only the tools its scopes allow. A tool call runs the endpoint exactly
-  // as a GET would (scope, limits, use count), so MCP adds no second set of rules.
-  const MCP_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
+  // Streamable HTTP, stateless: POST /mcp with one JSON-RPC message, a JSON answer back, for the
+  // 2026-07-28 revision and for older clients that start with `initialize` (src/mcp.js tells them
+  // apart). Tools are made from the OpenAPI document (one per GET operation, named by its
+  // operationId), and the list a key sees holds only the tools its scopes allow. A tool call runs the
+  // endpoint exactly as a GET would (scope, limits, use count), so MCP adds no second set of rules.
   const MCP_MAX_BODY = 64 * 1024;
   const specDoc = JSON.parse(specJson);
   const tools = mcpTools(specDoc);
   const toolByName = new Map(tools.map((t) => [t.def.name, t]));
+  const MCP_SERVER = { name: 'sphere-api', title: 'Sphere API', version: specDoc.info.version };
+  const MCP_ABOUT = { capabilities: { tools: { listChanged: false } },
+    instructions: 'Read-only views of the self-hosted apps: service health and traffic, fares and hotel/car prices, news, media lists, VPN, resources, game proxies and player data, tracked threads and web tools. Times are ISO 8601 UTC. Hotel and car searches are slow (up to a minute) and limited per hour: ask only when the user wants prices.' };
+  const mismatched = new Set();   // tools whose answer did not match their outputSchema: logged once each
   // A request body as a Buffer, at most `max` bytes. 15 s for the whole body (60 s past 1 MB): the
   // server has no request timeout of its own, and a body that never finishes would otherwise hold
   // this request (and its socket) for ever.
@@ -641,8 +648,12 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
     });
   }
   const rpc = (id, result) => ({ jsonrpc: '2.0', id, result });
-  const rpcError = (id, code, message, data) => ({ jsonrpc: '2.0', id: id ?? null, error: { code, message, ...(data ? { data } : {}) } });
+  const rpcError = (id, code, message, data) => ({ jsonrpc: '2.0', ...(isId(id) ? { id } : {}), error: { code, message, ...(data ? { data } : {}) } });
   async function mcp(req, res, trace) {
+    // A page of any other site may not call it, not even with a key (DNS rebinding). Programs send no Origin.
+    const { origin } = req.headers;
+    if (origin !== undefined && origin !== `https://${host}`) return fail(res, 403, 'bad_origin', 'MCP does not answer pages of other sites.');
+    if (req.method === 'OPTIONS') { res.writeHead(204, BASE); return res.end(); }
     if (req.method !== 'POST') return fail(res, 405, 'method_not_allowed', 'MCP takes POST (no event stream here).', { allow: 'POST, OPTIONS' });
     const a = await authorize(req, trace);
     if (a.error) return fail(res, a.error[0], a.error[1], a.error[2], a.error[3]);
@@ -655,49 +666,67 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
     if (!msg || typeof msg !== 'object' || Array.isArray(msg) || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
       return json(res, 400, rpcError(msg?.id, -32600, 'One JSON-RPC 2.0 message per request.'));
     }
-    // Notifications and answers to us need nothing back.
-    if (msg.id === undefined || msg.id === null) { res.writeHead(202, BASE); return res.end(); }
+    if (msg.id !== undefined && msg.id !== null && !isId(msg.id)) return json(res, 400, rpcError(null, -32600, 'The id must be a string or a number.'));
+    const era = readRequest(req.headers, msg);
+    // Notifications need nothing back (an old client's null id counts as one).
+    if (msg.id === undefined || (msg.id === null && era.modern === false)) { res.writeHead(202, BASE); return res.end(); }
     const lim = await rate(k, 'all');
     const rl = { 'ratelimit-limit': String(lim.limit), 'ratelimit-remaining': String(lim.remaining), 'ratelimit-reset': String(lim.reset) };
-    if (lim.over) return json(res, 429, rpcError(msg.id, -32000, 'Rate limit reached. Try again in a minute.'), { ...rl, 'retry-after': String(lim.reset) });
+    // -32000 is what old clients know; the new revision asks for codes outside JSON-RPC's own range.
+    if (lim.over) return json(res, 429, rpcError(msg.id, era.modern === false ? -32000 : 429, 'Rate limit reached. Try again in a minute.'), { ...rl, 'retry-after': String(lim.reset) });
+    if (era.code) return json(res, era.status, rpcError(msg.id, era.code, era.message, era.data), rl);
     const p = msg.params || {};
-    switch (msg.method) {
-      case 'initialize': {
-        const version = MCP_VERSIONS.includes(p.protocolVersion) ? p.protocolVersion : MCP_VERSIONS[0];
-        return json(res, 200, rpc(msg.id, { protocolVersion: version, capabilities: { tools: { listChanged: false } },
-          serverInfo: { name: 'sphere-api', title: 'Sphere API', version: specDoc.info.version },
-          instructions: 'Read-only views of the self-hosted apps: service health and traffic, fares and hotel/car prices, news, media lists, VPN, resources, game proxies and player data, tracked threads and web tools. Times are ISO 8601 UTC. Hotel and car searches are slow (up to a minute) and limited per hour: ask only when the user wants prices.' }), rl);
+    // `hints`: how long a client may keep the answer, and whether only for this key.
+    const done = (result, hints, headers) => json(res, 200, rpc(msg.id, era.modern
+      ? { resultType: 'complete', ...result, ...hints, _meta: { [SERVER_INFO]: MCP_SERVER } } : result), { ...rl, ...headers });
+    const refuse = (code, message, status = 200) => json(res, status, rpcError(msg.id, code, message), rl);
+    // In the new revision only these three exist; `initialize` and `ping` are the old clients'.
+    switch (`${era.modern ? 'modern' : 'legacy'} ${msg.method}`) {
+      case 'modern server/discover':
+        return done({ supportedVersions: VERSIONS, ...MCP_ABOUT }, { ttlMs: 3600e3, cacheScope: 'public' });
+      case 'legacy initialize':
+        return done({ protocolVersion: LEGACY.includes(p.protocolVersion) ? p.protocolVersion : LEGACY[0], serverInfo: MCP_SERVER, ...MCP_ABOUT });
+      case 'legacy ping': return done({});
+      case 'modern tools/list':
+      case 'legacy tools/list': {
+        if (era.modern && p.cursor !== undefined) return refuse(-32602, 'The list has one page: no cursor is valid.');
+        // Private: which tools there are depends on the key's scopes.
+        return done({ tools: tools.filter((t) => !t.scope || k.scopes.includes(t.scope)).map((t) => t.def) }, { ttlMs: 300e3, cacheScope: 'private' });
       }
-      case 'ping': return json(res, 200, rpc(msg.id, {}), rl);
-      case 'tools/list':
-        return json(res, 200, rpc(msg.id, { tools: tools.filter((t) => !t.scope || k.scopes.includes(t.scope)).map((t) => t.def) }), rl);
-      case 'tools/call': {
+      case 'modern tools/call':
+      case 'legacy tools/call': {
+        if (typeof p.name !== 'string') return refuse(-32602, 'params.name is required.');
         const t = toolByName.get(p.name);
-        if (!t || (t.scope && !k.scopes.includes(t.scope))) return json(res, 200, rpcError(msg.id, -32602, `No tool named ${String(p.name).slice(0, 60)} for this key.`), rl);
-        const args = p.arguments && typeof p.arguments === 'object' ? p.arguments : {};
+        if (!t || (t.scope && !k.scopes.includes(t.scope))) return refuse(-32602, `No tool named ${p.name.slice(0, 60)} for this key.`);
+        // Some older clients write "no arguments" as an empty list.
+        const args = !era.modern && Array.isArray(p.arguments) && !p.arguments.length ? {} : p.arguments ?? {};
+        if (typeof args !== 'object' || Array.isArray(args)) return refuse(-32602, 'arguments must be an object.');
+        // What is wrong with the arguments goes to the model as a tool error, so it can correct itself.
+        const toolError = (code, message, headers) => done({ content: [{ type: 'text', text: JSON.stringify({ error: { code, message } }) }], isError: true }, null, headers);
+        const wrong = badArguments(t, args);
+        if (wrong) return toolError('bad_param', wrong);
         let pathname = t.tpl;
-        for (const name of t.path) {
-          if (args[name] === undefined || args[name] === '') return json(res, 200, rpcError(msg.id, -32602, `${name} is required.`), rl);
-          pathname = pathname.replace(`{${name}}`, encodeURIComponent(String(args[name])));
-        }
+        for (const name of t.path) pathname = pathname.replace(`{${name}}`, encodeURIComponent(String(args[name])));
         const u = new URL(`https://${host}${pathname}`);
         for (const [name, v] of Object.entries(args)) if (!t.path.includes(name) && v !== undefined && v !== null) u.searchParams.set(name, Array.isArray(v) ? v.join(',') : String(v));
         const route = resolve(u.pathname);
-        if (!route) return json(res, 200, rpcError(msg.id, -32602, 'No such endpoint.'), rl);
+        // A value such as game "status" would lead to another endpoint than the tool's own.
+        if (route?.name !== t.tpl) return toolError('not_found', 'No such endpoint: check the arguments.');
         const r = await execute(k, route, u, trace, { counted: lim });
-        const result = r.error
-          ? { content: [{ type: 'text', text: JSON.stringify({ error: { code: r.error[0], message: r.error[1] } }) }], isError: true }
-          : { content: [{ type: 'text', text: JSON.stringify(r.body) }], structuredContent: r.body };
-        return json(res, 200, rpc(msg.id, result), { ...rl, ...r.headers });
+        if (r.error) return toolError(r.error[0], r.error[1], r.headers);
+        // A strict client refuses a whole answer for one field of the wrong type: that field is null for it, the text has it as it is.
+        const off = t.def.outputSchema ? mismatch(t.def.outputSchema, r.body) : null;
+        if (off && !mismatched.has(t.def.name)) { mismatched.add(t.def.name); log?.(`mcp: the answer of ${t.def.name} does not match its outputSchema at ${off} (src/openapi.js)`); }
+        return done({ content: [{ type: 'text', text: JSON.stringify(r.body) }], structuredContent: off ? conform(t.def.outputSchema, r.body) : r.body }, null, r.headers);
       }
-      default: return json(res, 200, rpcError(msg.id, -32601, `Unknown method ${msg.method.slice(0, 60)}.`), rl);
+      default: return refuse(-32601, `Unknown method ${msg.method.slice(0, 60)}.`, era.modern ? 404 : 200);
     }
   }
 
   async function handle(req, res, url, trace) {
     const p = url.pathname;
-    if (req.method === 'OPTIONS') { res.writeHead(204, BASE); return res.end(); }
     if (p === '/mcp') return mcp(req, res, trace);
+    if (req.method === 'OPTIONS') { res.writeHead(204, BASE); return res.end(); }
     // Writes: POST to a write route only (src/apps.js "Writes"); a GET path never takes POST.
     if (req.method === 'POST') {
       const w = resolve(p, 'POST');

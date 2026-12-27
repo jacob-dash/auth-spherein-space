@@ -41,6 +41,9 @@ export class WebError extends Error {
 }
 
 const HOSTNAME = /^(?=.{1,253}$)([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$/;
+// A name in a certificate as text. A certificate may repeat a field, and Node gives a list then.
+export const nameText = (v) => [].concat(v ?? []).join(', ') || null;
+
 export function cleanName(name) {
   const ascii = domainToASCII(String(name || '').trim().replace(/\.$/, '').toLowerCase());
   return ascii && HOSTNAME.test(ascii) ? ascii : null;
@@ -115,7 +118,7 @@ function once(u, target, deadline, maxBytes) {
         const c = res.socket.getPeerCertificate();
         if (c && c.valid_to) {
           const to = Date.parse(c.valid_to);
-          tls = { protocol: res.socket.getProtocol?.() || null, issuer: c.issuer?.O || c.issuer?.CN || null, subject: c.subject?.CN || null,
+          tls = { protocol: res.socket.getProtocol?.() || null, issuer: nameText(c.issuer?.O) || nameText(c.issuer?.CN), subject: nameText(c.subject?.CN),
             valid_from: new Date(Date.parse(c.valid_from)).toISOString(), valid_to: new Date(to).toISOString(),
             days_left: Math.floor((to - Date.now()) / 86400e3), alt_names: String(c.subjectaltname || '').split(', ').map((s) => s.replace(/^DNS:/, '')).filter(Boolean).slice(0, 20) };
         }

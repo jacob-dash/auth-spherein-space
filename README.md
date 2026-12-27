@@ -401,9 +401,13 @@ is down is a 503, never its last answer.
 
 ### MCP
 
-`POST /mcp` with a key is a stateless MCP server (Streamable HTTP, JSON answers, protocol versions 2025-06-18,
-2025-03-26 and 2024-11-05). Tools are generated from the OpenAPI document (one read-only tool per GET, named by
+`POST /mcp` with a key is a stateless MCP server (Streamable HTTP, JSON answers). It speaks revision 2026-07-28, where
+every request carries its version, and answers `initialize` for older clients (2025-11-25, 2025-06-18, 2025-03-26 and
+2024-11-05); `src/mcp.js` tells them apart. A request with an `Origin` other than the API's own is a 403; programs send
+none. Tools are generated from the OpenAPI document (one read-only tool per GET, named by
 `operationId`; write endpoints are never tools), `tools/list` shows only the key's scopes, and `tools/call` runs the endpoint exactly like a GET.
+Each tool publishes an `outputSchema` made from its OpenAPI answer, and the endpoint tests check their answers against
+it (`test/fits.mjs`). Bad arguments come back as tool errors, so a model can correct itself.
 Each MCP request counts once toward the limit. For Claude Code:
 
 ```sh

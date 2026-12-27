@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { fits } from './fits.mjs';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const AUTH = 'auth.test.local', ENF = 'enf.test.local', SSO = 'sso.test.local', PANEL = 'panel.test.local', DOWN = 'down.test.local', PASS = 'pass.test.local';
@@ -777,7 +778,11 @@ test('people are managed from a key session only, and removing someone ends thei
   assert.equal((await request(ENF, '/secret', { headers: asMember })).status, 401);
 });
 
-const api = (p, headers = {}) => request(API, p, { headers });
+const api = async (p, headers = {}) => {
+  const r = await request(API, p, { headers });
+  if (r.status === 200 && p.startsWith('/v1/')) await fits(p, JSON.parse(r.body));
+  return r;
+};
 const bearer = (k) => ({ authorization: `Bearer ${k}` });
 async function newKey(scopes, days = 30) {
   const r = await post('/api/apikeys/create', { name: `t-${scopes.join('-')}`, scopes, days }, TOKENS.key);

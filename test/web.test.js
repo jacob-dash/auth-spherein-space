@@ -1,7 +1,7 @@
 // The web tools' building blocks: which addresses are off limits, and reading HTML.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { blocked, cleanName, decodeEntities, parseUrl, readHtml } from '../src/web.js';
+import { blocked, cleanName, decodeEntities, nameText, parseUrl, readHtml } from '../src/web.js';
 
 test('private, loopback and reserved addresses are blocked; public ones are not', () => {
   for (const ip of ['127.0.0.1', '10.1.2.3', '172.16.0.1', '172.31.255.255', '192.168.4.118', '169.254.169.254', '100.64.0.1', '0.0.0.0',
@@ -45,4 +45,10 @@ test('HTML becomes title, meta, headings, text and links', () => {
 
 test('entities decode without throwing on junk', () => {
   assert.equal(decodeEntities('&lt;a&gt; &#x1F600; &#0; &bogus; &#xD800;'), '<a> \u{1F600} &#0; &bogus; &#xD800;');
+});
+
+test('a certificate that repeats a name gives text, not a list', () => {
+  assert.equal(nameText(['Org A', 'Org B']), 'Org A, Org B');
+  assert.equal(nameText('Org'), 'Org');
+  for (const none of [undefined, null, '']) assert.equal(nameText(none), null);
 });

@@ -6,13 +6,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { after, before, test } from 'node:test';
 import { createGames, gameUrl, parseUuid } from '../src/games.js';
+import { fits } from './fits.mjs';
 
 const URL_ = process.env.SPHERE_TEST_GAMES_URL || '';
 const U1 = '069a79f4-44e9-4726-a5be-fca90e38aaf5', U2 = '61699b2e-d327-4a01-9f1e-0ea8c3f06bc6';
 const now = Math.floor(Date.now() / 1000);
 let games, client;
 const url = (q = '') => new URL(`https://api.test/x${q}`);
-const run = (rest, q) => games.run('minecraft', rest, url(q));
+const run = (rest, q) => fits(`/v1/minecraft${rest}`, games.run('minecraft', rest, url(q)));
 const dbTest = (name, fn) => test(name, { skip: !URL_ && 'SPHERE_TEST_GAMES_URL not set' }, fn);
 
 async function seed(instance, server, players, names, messages) {

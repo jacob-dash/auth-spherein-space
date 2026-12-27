@@ -12,6 +12,7 @@ import { after, before, test } from 'node:test';
 import { createApi, mcpTools, SCOPES } from '../src/api.js';
 import { APP_SCOPES, createApps } from '../src/apps.js';
 import { spec } from '../src/openapi.js';
+import { fits } from './fits.mjs';
 
 const seen = [];   // { method, path, host, auth, type, body }
 let down = false, busy = false;
@@ -76,7 +77,7 @@ function req(p, { method = null, key = 'sph_full', body = null, type = 'image/pn
       headers: { ...(key ? { authorization: `Bearer ${key}` } : {}), ...(data ? { 'content-type': type, 'content-length': data.length } : {}) } }, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
-      res.on('end', () => { let json = null; try { json = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { /* empty */ } resolve({ status: res.statusCode, headers: res.headers, json }); });
+      res.on('end', () => { let json = null; try { json = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { /* empty */ } const out = { status: res.statusCode, headers: res.headers, json }; if (method === 'GET' && res.statusCode === 200) fits(p, json).then(() => resolve(out), reject); else resolve(out); });
     });
     r.on('error', reject);
     r.end(data || undefined);

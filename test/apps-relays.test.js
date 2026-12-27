@@ -12,6 +12,7 @@ import { after, before, test } from 'node:test';
 import { createApi, mcpTools, SCOPES } from '../src/api.js';
 import { APP_SCOPES, createApps } from '../src/apps.js';
 import { spec } from '../src/openapi.js';
+import { fits } from './fits.mjs';
 
 const seen = [];   // { method, path, host, auth }
 let down = false;
@@ -49,7 +50,7 @@ let app, apps, server, port, dataDir;
 const K = { id: 'k1', owner: '42' };
 const assertFor = (s, k, { write = false } = {}) => `v2.${write ? 'write' : 'read'}.${s.host}.${k.owner}`;
 const sites = () => [{ host: 'relays.test', name: 'Relays', upstream: `http://127.0.0.1:${app.address().port}`, mode: 'enforce' }];
-const run = (p) => { const u = new URL(`https://api.test${p}`); const r = apps.route(u.pathname); assert.ok(r, `no route ${u.pathname}`); return r.run(K, u); };
+const run = (p) => { const u = new URL(`https://api.test${p}`); const r = apps.route(u.pathname); assert.ok(r, `no route ${u.pathname}`); return fits(u.pathname, r.run(K, u)); };
 const KEYS = { sph_rl: { id: 'k-rl', name: 'rl', owner: '42', scopes: ['relays'] }, sph_other: { id: 'k-o', name: 'o', owner: '42', scopes: ['eve', 'write'] } };
 const counters = new Map();
 const limits = { hit: async (k) => { const n = (counters.get(k) || 0) + 1; counters.set(k, n); return n; }, count: async (k) => counters.get(k) || 0 };

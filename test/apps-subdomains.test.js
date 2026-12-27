@@ -9,6 +9,7 @@ import { after, before, test } from 'node:test';
 import { createApi, mcpTools, SCOPES } from '../src/api.js';
 import { createApps } from '../src/apps.js';
 import { spec } from '../src/openapi.js';
+import { fits } from './fits.mjs';
 
 const seen = [];
 const HEAD = { id: 7, domain: 'example.com', status: 'done', url: 'https://subdomainfinder.test/2026-12-25T02-31-07Z/example.com', path: '/x', started_at: '2026-12-25T02:31:07.000Z',
@@ -53,7 +54,9 @@ after(() => { server?.close(); app?.close(); if (dataDir) fs.rmSync(dataDir, { r
 
 async function req(p, { key = 'sph_full', body } = {}) {
   const r = await fetch(`http://127.0.0.1:${port}${p}`, { method: body === undefined ? 'GET' : 'POST', headers: { authorization: `Bearer ${key}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) }, body });
-  return { status: r.status, json: await r.json() };
+  const json = await r.json();
+  if (body === undefined && r.status === 200) await fits(p, json);
+  return { status: r.status, json };
 }
 
 test('a scan is started with a write key, as amr write, with checked fields only', async () => {
