@@ -231,8 +231,8 @@ test('bad arguments are tool errors the model can read; a malformed call is a pr
   const calls = [(p) => modern('tools/call', p), (p) => send({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: p })];
   for (const call of calls) {
     for (const [args, text] of [[{}, /id is required/], [undefined, /id is required/], [null, /id is required/], [{ id: '' }, /id is required/], [{ id: null }, /id is required/],
-      [{ id: 'one', nope: 1 }, /nope/], [{ id: { a: 1 } }, /id/], [{ id: '..' }, /id/], [{ id: '.' }, /id/],
-      [{ id: '\ud800' }, /id/], [{ id: [{ toString: 1, valueOf: 1 }] }, /id/], [{ id: [['a']] }, /id/], [{ constructor: 1 }, /constructor/]]) {
+      [{ id: { a: 1 } }, /id/], [{ id: '..' }, /id/], [{ id: '.' }, /id/],
+      [{ id: '\ud800' }, /id/], [{ id: [{ toString: 1, valueOf: 1 }] }, /id/], [{ id: [['a']] }, /id/], ...(call === calls[0] ? [[{ id: 'one', nope: 1 }, /nope/], [{ constructor: 1 }, /constructor/]] : [])]) {
       const r = await call({ name: 'getService', arguments: args });
       assert.equal(r.status, 200, r.text);
       assert.equal(r.json.result?.isError, true, r.text);
@@ -269,6 +269,14 @@ test('a tool call counts once', async () => {
   await modern('tools/call', { name: 'getStatus' });
   await send({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'getStatus' } });
   assert.equal([...counters].filter(([k]) => k.startsWith('api:k1:all:')).reduce((n, [, v]) => n + v, 0), 2);
+});
+
+test('old client: an argument no tool has is ignored as before; a new client is told', async () => {
+  for (const args of [{ random_string: 'x' }, '', 0, false]) {
+    const r = await send({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'getStatus', arguments: args } });
+    assert.ok(r.json.result && !r.json.result.isError, JSON.stringify(r.json));
+  }
+  assert.equal((await modern('tools/call', { name: 'getStatus', arguments: { random_string: 'x' } })).json.result.isError, true);
 });
 
 test('every tool reaches its own endpoint, and no other through its arguments', async () => {

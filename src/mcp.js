@@ -13,7 +13,7 @@ const META = 'io.modelcontextprotocol/';
 export const SERVER_INFO = `${META}serverInfo`;
 
 // An id an answer may carry back. The new revision asks for a whole number.
-export const isId = (v) => typeof v === 'string' || typeof v === 'number';
+export const isId = (v) => typeof v === 'string' || Number.isFinite(v);
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
 // Mcp-Name as text: plain ASCII, or =?base64?...?= around UTF-8. null: not a valid value.
@@ -31,7 +31,7 @@ export function readRequest(headers, msg) {
   const meta = isObject(msg.params) && isObject(msg.params._meta) ? msg.params._meta : {};
   const asked = meta[`${META}protocolVersion`];
   // Sent twice (a proxy's doing), Node joins the values with a comma.
-  const header = [...new Set(String(headers['mcp-protocol-version'] ?? '').split(',').map((v) => v.trim()))].join(', ') || undefined;
+  const header = [...new Set(String(headers['mcp-protocol-version'] ?? '').split(',').map((v) => v.replace(/^[ \t]+|[ \t]+$/g, '')))].join(', ') || undefined;
   const mismatched = (message) => ({ status: 400, code: -32020, message });
   const invalid = (message) => ({ status: 400, code: -32602, message });
   const unsupported = (requested) => ({ status: 400, code: -32022, message: 'Unsupported protocol version.', data: { supported: VERSIONS, requested } });

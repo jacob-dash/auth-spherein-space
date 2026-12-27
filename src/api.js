@@ -698,9 +698,12 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
         if (typeof p.name !== 'string') return refuse(-32602, 'params.name is required.');
         const t = toolByName.get(p.name);
         if (!t || (t.scope && !k.scopes.includes(t.scope))) return refuse(-32602, `No tool named ${p.name.slice(0, 60)} for this key.`);
-        // Some older clients write "no arguments" as an empty list.
-        const args = !era.modern && Array.isArray(p.arguments) && !p.arguments.length ? {} : p.arguments ?? {};
+        // Some older clients write "no arguments" as [] or "".
+        const none = p.arguments == null || (!era.modern && (!p.arguments || (Array.isArray(p.arguments) && !p.arguments.length)));
+        let args = none ? {} : p.arguments;
         if (typeof args !== 'object' || Array.isArray(args)) return refuse(-32602, 'arguments must be an object.');
+        // Old clients were never told of an argument the tool does not have (one sends a dummy to a tool that takes none).
+        if (!era.modern) args = Object.fromEntries(Object.entries(args).filter(([name]) => Object.hasOwn(t.def.inputSchema.properties, name)));
         // What is wrong with the arguments goes to the model as a tool error, so it can correct itself.
         const toolError = (code, message, headers) => done({ content: [{ type: 'text', text: JSON.stringify({ error: { code, message } }) }], isError: true }, null, headers);
         const wrong = badArguments(t, args);
