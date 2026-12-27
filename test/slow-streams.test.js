@@ -39,7 +39,7 @@ const upstream = await listen(http.createServer((req, res) => {
 const events = [], began = [];
 telemetry.onEvent((ev) => events.push(ev));
 telemetry.onStream((ev) => began.push(ev));
-const names = ['manga', 'west', 'crm', 'mcp', 'music', 'anime'];
+const names = ['manga', 'west', 'crm', 'mcp', 'music', 'anime', 'jobs'];
 const settings = trafficAlertSettings({ minRequests: 3, p95Ms: LIMIT });
 const api = createApi({ host: 'api.example.com', authOrigin: 'https://auth.example.com', state: {}, limits: {}, log: () => {},
   sites: names.map((n) => ({ host: `${n}.example.com`, name: n, upstream: `http://127.0.0.1:${upstream}`, mode: 'enforce' })),
@@ -57,7 +57,7 @@ for (const n of names) {
 const gateway = await listen(http.createServer((req, res) => {
   const t = telemetry.begin(req, res);
   res.on('close', () => telemetry.finish(req, { host: req.headers.host, status: res.statusCode, aborted: !res.writableFinished }));
-  t.onEventStream = () => telemetry.streamBegan(req, { host: req.headers.host, status: res.statusCode });   // as src/server.js does
+  if (req.headers.host !== 'jobs.example.com') t.onEventStream = () => telemetry.streamBegan(req, { host: req.headers.host, status: res.statusCode });   // as src/server.js does
   proxyHttp(req, res, `http://127.0.0.1:${upstream}`, {}, null, t);
 }));
 
@@ -88,6 +88,7 @@ const runs = {
   hang: slowFor('crm', '/data'),
   post: slowFor('mcp', '/events', { method: 'POST' }),
   cut: slowFor('anime', '/cut-events'),
+  untold: slowFor('jobs', '/events'),
 };
 
 test('an event stream that answered at once and stayed open is not slow', async () => {
@@ -118,6 +119,12 @@ test('an ordinary request that begins at once and then hangs is slow', async () 
 
 test('a POST answered as an event stream counts in full: it ends when its answer is done', async () => {
   assert.equal((await runs.post).slow, true);
+});
+
+test('a stream nobody told of as it began is counted when it closes', async () => {
+  const r = await runs.untold;
+  assert.equal(r.timed, 4);
+  assert.equal(r.slow, false);
 });
 
 test('a stream the site cuts off is a failure, not a slow answer', async () => {

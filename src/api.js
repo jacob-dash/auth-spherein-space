@@ -229,7 +229,7 @@ export function createApi({ host, authOrigin, sites, state, limits, addrKey, all
     }
   }
   onStream?.(ingestTime);
-  onEvent((ev) => ingest(ev, !!onStream && !!ev['sphere.event_stream']));
+  onEvent((ev, began) => ingest(ev, !!onStream && !!began));
   // The last 24 h from the log files, so a restart doesn't zero the numbers. Only events from
   // before this process started: everything since arrives through onEvent.
   (async () => {

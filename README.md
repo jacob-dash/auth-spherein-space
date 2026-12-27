@@ -348,7 +348,7 @@ change a key's name and scopes in place.
 | GET | `/v1/summary[?only=...]` | any key | Headline of every part the key's scopes allow; a part that fails or takes over 8 s is `null` and listed under `unavailable` |
 | GET | `/v1/status`, `/v1/overview`, `/v1/services`, `/v1/services/{id}` | `health` | Up/down, response time, uptime (checked every minute, 24 h kept in memory) |
 | GET | `/v1/traffic?since=&step=&service=` | `traffic` | Requests, status classes, failures, p50/p95/p99, per service and over time (5-minute buckets for 24 h) |
-| GET | `/v1/traffic/errors`, `/v1/traffic/slow?min_ms=` | `traffic` | Last 500 failed and 500 slow requests: time, service, status, duration, request id |
+| GET | `/v1/traffic/errors`, `/v1/traffic/slow?min_ms=` | `traffic` | Last 500 failed and 500 slow requests: time, service, status, duration (an event stream in the slow list: time to its first answer), request id |
 | GET | `/v1/web/read` | `web` | Title, meta, headings, readable text and links of a public page |
 | GET | `/v1/web/check` | `web` | Status, redirects, TLS certificate, security headers |
 | GET | `/v1/web/dns` | `web` | DNS lookup (A, AAAA, CNAME, MX, TXT, NS, CAA, SOA, SRV) |
@@ -454,7 +454,8 @@ Every request (and websocket, logged when it closes) becomes one JSON line in `r
 data folder, with OpenTelemetry field names: time, duration, trace and span id, host, method, path, status,
 bytes, client address and country, `Cf-Ray`, a short device label, the gateway's decision (`sphere.outcome`:
 proxy, wall, redirect, portal, guest_link, refused, rate_limited, unknown_host), who it was for (`sphere.auth`),
-the site's time to first byte, and an `error.type`. Finished days are gzipped.
+the site's time to first byte, `sphere.event_stream` for a page's event stream (its duration is how long the page
+kept it open; the traffic figures and the "Site slow" alert use its time to first byte), and an `error.type`. Finished days are gzipped.
 
 - Never written: query strings, cookies, `Authorization`, bodies, full user agents. Token-shaped path segments
   become `:token`, and guest-link tokens and `openFile` paths are hidden. An unknown `Host` is logged as `unknown`.
@@ -466,7 +467,7 @@ the site's time to first byte, and an `error.type`. Finished days are gzipped.
 ```sh
 npm run requests                         # per-site summary, last hour (--since 15m|6h|2d, --host <host>)
 npm run requests -- --errors 20          # latest failing requests
-npm run requests -- --slow 20            # slowest requests
+npm run requests -- --slow 20            # slowest requests (event streams by their first answer)
 npm run requests -- --id <X-Request-Id>  # one request
 ```
 

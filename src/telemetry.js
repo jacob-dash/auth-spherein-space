@@ -65,6 +65,7 @@ let buf = [], bufDay = null, timer = null, writing = false, dropped = 0, lastErr
 let log = () => {};
 const listeners = [];
 // Called with every finished event (even with the file log off): api.<domain> keeps its live traffic numbers this way.
+// The second argument is true when the stream listeners below were already told of it.
 export const onEvent = (fn) => { listeners.push(fn); };
 // Called when an event stream begins to answer. Its event above comes only when the page closes it, hours later perhaps.
 const streamListeners = [];
@@ -212,7 +213,8 @@ export const traceparent = (t) => `00-${t.traceId}-${t.spanId}-01`;
 // Tells the stream listeners that this request's event stream has begun: the fields its event will have, as far as known.
 export function streamBegan(req, { host, status } = {}) {
   const t = req[TRACE];
-  if (!t || t.done) return;
+  if (!t || t.done || t.began) return;
+  t.began = true;
   const ev = { time: new Date(t.start).toISOString(), trace_id: t.traceId, 'server.address': host || undefined,
     'http.request.method': safe(req.method, /^[A-Z]{1,16}$/), 'http.response.status_code': status, 'sphere.outcome': t.outcome || undefined,
     'sphere.auth': t.auth, 'sphere.upstream_ms': t.upstreamMs, 'sphere.event_stream': true };
@@ -248,6 +250,6 @@ export function finish(req, { host, secret, device, websocket = false, status, b
     'sphere.access_ended': t.accessEnded,   // cut because the visitor's access ended (src/live.js)
     'error.type': t.error || (aborted ? 'client_abort' : undefined),
   };
-  for (const fn of listeners) { try { fn(ev); } catch (e) { log(`request log listener: ${e.message}`); } }
+  for (const fn of listeners) { try { fn(ev, !!t.began); } catch (e) { log(`request log listener: ${e.message}`); } }
   write(ev);
 }
